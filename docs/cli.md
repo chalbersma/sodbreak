@@ -75,6 +75,19 @@ one. See [targets](targets.md) for the file format and the maturity ladder.
 :prog: sodbreak targets
 ```
 
+## sodbreak council
+
+`run` scores one target. `sweep` compares a grid of shapes against the labeled golden set.
+Pass `--models test` for a run that needs no key and opens no socket. See
+[councils](councils.md) for the protocol and [the council experiment](experiment.md) for the
+sweep columns.
+
+```{argparse}
+:module: sodbreak.cli.council_cmd
+:func: get_argparse
+:prog: sodbreak council
+```
+
 ## sodbreak storage
 
 Both actions repeat safely, so a deployment hook runs `init` on every upgrade. See

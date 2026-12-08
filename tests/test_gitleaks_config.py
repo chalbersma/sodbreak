@@ -250,3 +250,18 @@ class TestTheScanner:
         """
         toothless = "AKIA" + "Q" * 16
         assert scan(scratch_repo, "app/client.py", f"key_id = {toothless}\n") == 0
+
+    def test_compiled_bytecode_is_allowed(self, scratch_repo: Path) -> None:
+        """This file holds fake keys, and Python compiles it into bytecode.
+
+        The word allowlist exempts a key that names itself fake. A ``.pyc`` holds the key
+        bytes without the surrounding words, so ``gitleaks dir`` found three leaks in
+        ``tests/__pycache__`` after every test run and ``make secrets`` failed on a clean
+        tree. ``.gitignore`` covers ``__pycache__/``, so no bytecode reaches a commit.
+        """
+        path = "tests/__pycache__/test_thing.cpython-314.pyc"
+        assert scan(scratch_repo, path, f"key_id = {FAKE_KEY_ID}\n") == 0
+
+    def test_the_same_key_in_the_source_file_is_still_a_finding(self, scratch_repo: Path) -> None:
+        """The bytecode entry is a path rule, so it must not reach the source tree."""
+        assert scan(scratch_repo, "tests/test_thing.py", f"key_id = {FAKE_KEY_ID}\n") == 1

@@ -81,9 +81,33 @@ Two honest limits in the phase 3 work. Both are worth fixing, and neither blocks
   `GoldenCase` for the later format, and no current case sets it. So the sweep cannot compute
   its `direction_acc` column from this set, and the column stays empty rather than wrong.
   A paired case would hold two `## Files` sections, or name a sibling case as its baseline.
+- Correct the target ids in the implementation plan's verification section. The plan names
+  2021-edition ids such as `owasp-a03-injection`, and the shipped library follows the 2025
+  edition, where injection is `owasp-a05-injection`. So a plan command copied as written
+  exits 2 with `unknown target`. The library is right and the plan text is stale.
 
 ## Councils and the experiment
 
+Four limits come out of the phase 4 work. The first two bound what a sweep can measure today.
+
+- Add a control member axis to `shape_grid`. The grid varies the member count, the round
+  count, the election strategy, the aggregator, and the model mix. It does not vary
+  `control_member`, so a sweep cannot vary the one input `control_delta` measures. The column
+  computes for every row and it compares nothing. A one member row also turns the control off
+  by itself, because `CouncilShape` rejects a control on a council of one, so the axis needs
+  that repair to stay in place.
+- Replace `LocalGatherer` with a read-only harness agent, or add one beside it. The plan asks
+  for `DockerContainer` plus `FileSystem(read_only=True, tools=['read_file', 'list_files',
+  'grep'])` plus `PlanMode()`, with no `Coder` and no `Shell`. A glob and a grep list cannot
+  follow a call into a helper, and a near miss case is exactly the case that needs that.
+  `Gatherer` is a Protocol for this reason, so the swap needs no change to the session. Keep
+  `LocalGatherer` as the cheap default, because a sweep across 25 cases runs it hundreds of
+  times.
+- Set `PYDANTIC_AI_NO_BANNER=1` around a `TestModel` run, or stop setting it and say why.
+  pydantic-ai prints a banner on every `TestModel` run, and nothing in sodbreak suppresses it.
+  The banner reaches the terminal during `sodbreak council run --models test`, so a reader may
+  mistake it for sodbreak output. Confirm the variable name against the installed version
+  before relying on it.
 - Add a replay mode that reruns a logged council against a new model mix. The transcript holds
   every prompt, so a comparison needs no new model call on the old side.
 - Grow the golden set from real cycles. Every verdict a human disagreed with is a candidate

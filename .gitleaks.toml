@@ -80,10 +80,23 @@ regexes = [
 ]
 
 [[allowlists]]
-description = "Lock files and build output hold hashes, not secrets"
+description = """
+Lock files and build output hold hashes, not secrets.
+
+Compiled bytecode belongs here for one specific reason. `tests/test_gitleaks_config.py` holds
+fake credentials on purpose, and the word allowlist above exempts them because each one names
+itself fake. Python then compiles that file, and the `.pyc` holds the key bytes without the
+words around them. So `gitleaks dir` reports three findings in `tests/__pycache__` after any
+test run, and `make secrets` fails on a clean tree.
+
+Excluding bytecode loses no coverage. `.gitignore` covers `__pycache__/`, so a `.pyc` cannot
+reach a commit, and the `gitleaks git` pass in `make secrets` reads the history anyway.
+"""
 paths = [
   '''uv\.lock$''',
   '''mise\..*\.lock$''',
   '''docs/_build/''',
   '''\.venv/''',
+  '''__pycache__/''',
+  '''\.pyc$''',
 ]

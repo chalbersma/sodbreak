@@ -13,6 +13,8 @@ Subpackages
    :maxdepth: 4
 
    sodbreak.cli
+   sodbreak.councils
+   sodbreak.llm
    sodbreak.models
    sodbreak.storage
    sodbreak.targets

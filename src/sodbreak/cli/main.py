@@ -53,6 +53,11 @@ SUBCOMMANDS: tuple[Subcommand, ...] = (
         help="Show the configuration this process resolved, with every secret masked.",
     ),
     Subcommand(
+        name="council",
+        module="council_cmd",
+        help="Score one target with a council, or sweep a grid of council shapes.",
+    ),
+    Subcommand(
         name="storage",
         module="storage_cmd",
         help="Create or inspect the record table and the blob bucket.",
