@@ -36,8 +36,9 @@ jobs:
       - uses: jdx/mise-action@v3
         with:
           experimental: true
-      - name: Scan the history for secrets
-        run: gitleaks detect --config .gitleaks.toml --redact --verbose
+      - name: Scan the history and the working tree for secrets
+        # `detect` is the deprecated name for `git`. Use the current name.
+        run: make secrets
 
   lint:
     name: lint

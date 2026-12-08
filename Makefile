@@ -69,8 +69,12 @@ test-fast: ## Run the test suite with no coverage report
 	$(UV) run pytest -q
 
 .PHONY: secrets
-secrets: ## Scan the whole repository and its history for secrets
-	gitleaks detect --config .gitleaks.toml --redact --verbose
+secrets: ## Scan the git history and the working tree for secrets
+	# Two passes, because neither one covers the other. `git` reads the commit history and
+	# sees no uncommitted file. `dir` reads the files on disk, including an untracked one,
+	# which `pre-commit run --all-files` skips.
+	gitleaks git --config .gitleaks.toml --redact --verbose
+	gitleaks dir --config .gitleaks.toml --redact --verbose
 
 .PHONY: precommit
 precommit: ## Run every pre-commit hook against every file

@@ -66,6 +66,57 @@ Three layers guard this.
 Confirm the hook works rather than trusting it. Write a fake AWS key into a scratch file,
 stage it, and check that the commit fails. Then delete the file.
 
+### Write the test key correctly
+
+A badly shaped fake key passes the scan, and that reads as a broken hook. Two rules make the
+test honest. Both come from the default `aws-access-token` rule.
+
+1. **Use the base32 alphabet after the prefix.** The rule needs `AKIA` and then 16 characters
+   from `A-Z` and `2-7`. A real key uses that alphabet. A key holding `0`, `1`, `8`, or `9`
+   never matches, so it proves nothing.
+2. **Keep the entropy above 3.** The rule carries an entropy floor. `AKIA` and 16 repeated
+   characters scores 0, so it passes the scan. Use 16 random characters.
+
+This command writes a key that satisfies both rules.
+
+```console
+$ python3 -c "import random,string
+b32 = string.ascii_uppercase + '234567'
+print('key_id = AKIA' + ''.join(random.choice(b32) for _ in range(16)))" > scratch_leak.txt
+$ git add scratch_leak.txt
+$ git commit -m "test: this commit must be blocked"
+```
+
+The hook rejects the commit. Then run `git reset HEAD scratch_leak.txt` and delete the file.
+
+:::{note}
+This page spells no key as a literal. The scanner reads this page too, and the allowlist no
+longer exempts a bare key under `docs/`. `tests/test_gitleaks_config.py` joins its test key
+from two pieces for the same reason. Copy that habit in a new fixture.
+:::
+
+### Two traps in the allowlist
+
+`.gitleaks.toml` exempts a credential that names itself fake, such as `changeme` or
+`not-a-real-key`. Two details control that, and both fail quietly.
+
+**The regex matches the secret, not the line.** So `fake_key = <a real key>` stays a finding,
+because the key itself carries no listed word. This is what keeps the word list narrow, and
+`regexTarget = "line"` would remove it.
+
+**No allowlist mixes a path rule with a regex rule.** Two conditions in one block need
+`condition = "AND"`, because the gitleaks default is `"OR"`. Two things then go wrong.
+
+1. gitleaks drops an unknown key with no warning. `matchCondition` is the plausible
+   misspelling, and it leaves the block matching on the path alone. Every finding under that
+   path disappears and the scan still reports success.
+2. Version 8.30.1 honors `condition` in `gitleaks git` and in `gitleaks protect`, and it
+   ignores the key in `gitleaks dir`. A mixed block is then strict in the pre-commit hook and
+   loose in `make secrets`, which reports a clean tree for a file the hook blocks.
+
+`tests/test_gitleaks_config.py` holds both rules. It reads the file, and it runs the binary in
+both scan modes against a staged key. A disagreement between the two modes fails the suite.
+
 ## Tests
 
 `pytest` runs the suite and `coverage` measures it. The floor is 85 percent, enforced by

@@ -48,12 +48,34 @@ paths = ['''^\.envrc\.example$''']
 
 [[allowlists]]
 description = """
-Test fixtures and documentation use obviously fake credentials. moto needs a syntactically
-valid AWS key to build a client, and the standard fake key is the one every moto example uses.
+The two standard moto credentials. moto needs a syntactically valid AWS key to build a client,
+and these two strings are the ones every moto example uses. They are published, so they carry
+no risk anywhere in the tree.
 """
 regexes = [
   '''AKIAIOSFODNN7EXAMPLE''',
   '''wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY''',
+]
+
+[[allowlists]]
+description = """
+A fixture or a documentation page may name a credential that says it is fake in its own text.
+This entry carries no `paths` key on purpose. Read both paragraphs before you add one.
+
+What makes this narrow is the match target, not a path. gitleaks matches an allowlist regex
+against the detected secret, not against the whole line. So `fake_key = <a real key>` stays a
+finding, because the key itself holds no listed word. Only a secret that names itself fake
+gets out. Setting regexTarget = "line" would widen this to the whole file, so do not.
+
+Do not add a `paths` key beside these regexes. Two conditions in one allowlist need
+`condition = "AND"`, because the gitleaks default is "OR". Version 8.30.1 honors that key in
+`gitleaks git` and in `gitleaks protect`, and it ignores the key in `gitleaks dir`. A path
+restricted allowlist is then strict in the pre-commit hook and loose in `make secrets`, which
+reports a clean tree for a file the hook blocks. gitleaks also drops an unknown key with no
+warning, so the `matchCondition` misspelling reads as a clean configuration and silently
+removes the regex half. `tests/test_gitleaks_config.py` asserts every rule in this paragraph.
+"""
+regexes = [
   '''(?i)\b(testing|not-a-real|fake|dummy|placeholder|example|changeme|redacted)\b''',
 ]
 

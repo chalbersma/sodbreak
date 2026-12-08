@@ -46,6 +46,25 @@ k3d. Two pre-commit hooks wait on those directories too: `cfn-lint` on the templ
   transcript in the blob store already holds the readable copy. DynamoDB deletes an expired
   item at no cost.
 
+## Secret scanning
+
+The hook blocks a commit, and `tests/test_gitleaks_config.py` proves it. Three limits remain.
+
+- The default `aws-access-token` rule carries an entropy floor near 3. A low entropy secret
+  passes it. A weak password, a short shared token, or a repeated character key all read as
+  clean. The custom rules in `.gitleaks.toml` cover the named variables, and nothing covers an
+  unnamed low entropy value. Consider a rule for a quoted assignment to any name holding
+  `token`, `secret`, or `password`, then measure the false positive rate before enabling it.
+- The word allowlist still exempts a secret whose own text holds `example`, `fake`, or one of
+  the other six words, anywhere in the tree. It cannot be narrowed by path, because gitleaks
+  8.30.1 ignores `condition = "AND"` in `gitleaks dir` and so a path restricted allowlist
+  behaves differently per scan mode. The tighter form lists each fixture credential by value
+  instead. Do that once the fixture set stops changing, or once gitleaks fixes the mode
+  difference. `tests/test_gitleaks_config.py` fails if someone adds the path rule back.
+- No pre-receive or server side scan exists. The hook runs on a developer machine, and
+  `--no-verify` skips it. The CI job catches it on the next push, which is after the fact. A
+  forge side push rule is the only control that cannot be skipped, and it waits on phase 7.
+
 ## Targets and the golden set
 
 Two honest limits in the phase 3 work. Both are worth fixing, and neither blocks a council.
