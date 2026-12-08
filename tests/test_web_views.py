@@ -1,0 +1,619 @@
+"""Cover the HTML pages.
+
+The tests assert on rendered text rather than on a handler return value. A page can hold a
+template that raises, a ``url_for`` call that names a blueprint nobody registered, or a
+field that no longer exists on a model. None of those show in a return value, and all three
+reach a person as a 500.
+
+Two pages write. The question page answers a question, and the dashboard decides a maturity
+proposal. Both arrive as a form post, and :class:`TestCsrf` proves the token is checked.
+
+The application builder lives in ``tests/test_web_api.py``, so a page and an endpoint read
+one configuration and one seeded store.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from sodbreak.models.score import MaturityMove
+from sodbreak.models.work import QuestionStatus
+from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
+from sodbreak.web.reader import StoreReader
+from sodbreak.web.views import VIEW_MODULES
+from test_web_api import make_app
+from test_web_reader import (
+    ANSWERED_QUESTION_ID,
+    COUNCIL_ID,
+    CYCLE_ID,
+    ISSUE_KEY,
+    OLD_CYCLE_ID,
+    OPEN_QUESTION_ID,
+    PROJECT_ID,
+    STANDALONE_COUNCIL_ID,
+    TARGET_IDS,
+    make_registry,
+    make_state,
+    seed,
+)
+
+if TYPE_CHECKING:
+    from flask import Flask
+    from flask.testing import FlaskClient
+
+    from sodbreak.targets.registry import TargetRegistry
+
+#: Every page a navigation link reaches. A link to a 500 is worse than no link.
+PAGES = (
+    "/",
+    "/targets/",
+    f"/targets/{TARGET_IDS[0]}",
+    "/cycles/",
+    f"/cycles/{CYCLE_ID}",
+    f"/councils/{COUNCIL_ID}",
+    f"/councils/{COUNCIL_ID}/transcript",
+    "/work/",
+    f"/work/{ISSUE_KEY}",
+    "/questions/",
+    f"/questions/{ISSUE_KEY}/{OPEN_QUESTION_ID}",
+)
+
+
+@pytest.fixture
+def records() -> MemoryRecordStore:
+    """Return an empty record store.
+
+    :returns: The store.
+    """
+    return MemoryRecordStore()
+
+
+@pytest.fixture
+def blobs() -> MemoryBlobStore:
+    """Return an empty blob store.
+
+    :returns: The store.
+    """
+    return MemoryBlobStore()
+
+
+@pytest.fixture
+def registry() -> TargetRegistry:
+    """Return the target library the web tests read.
+
+    :returns: The registry.
+    """
+    return make_registry()
+
+
+@pytest.fixture
+def app(
+    records: MemoryRecordStore,
+    blobs: MemoryBlobStore,
+    registry: TargetRegistry,
+    no_config_file: Any,
+) -> Flask:
+    """Return an application over the seeded stores, with CSRF off.
+
+    :param records: The record store.
+    :param blobs: The blob store.
+    :param registry: The target library.
+    :param no_config_file: Keeps a developer's own config file out of the test.
+    :returns: The application.
+    """
+    seed(records, blobs)
+    return make_app(records, blobs, registry)
+
+
+@pytest.fixture
+def client(app: Flask) -> FlaskClient:
+    """Return a client over the seeded application.
+
+    :param app: The application.
+    :returns: The client.
+    """
+    return app.test_client()
+
+
+@pytest.fixture
+def bare(
+    records: MemoryRecordStore,
+    blobs: MemoryBlobStore,
+    registry: TargetRegistry,
+    no_config_file: Any,
+) -> FlaskClient:
+    """Return a client over two empty stores.
+
+    :param records: The record store.
+    :param blobs: The blob store.
+    :param registry: The target library.
+    :param no_config_file: Keeps a developer's own config file out of the test.
+    :returns: The client.
+    """
+    return make_app(records, blobs, registry).test_client()
+
+
+def page(client: FlaskClient, path: str, **query: Any) -> str:
+    """Render one page and return its text.
+
+    :param client: The test client.
+    :param path: The path.
+    :param query: The query arguments.
+    :returns: The rendered page.
+    """
+    response = client.get(path, query_string=query)
+    assert response.status_code == 200, response.text
+    return response.text
+
+
+class TestEveryPageRenders:
+    @pytest.mark.parametrize("path", PAGES)
+    def test_a_seeded_page_renders(self, client: FlaskClient, path: str) -> None:
+        """A template that raises reaches a person as a 500, not as a return value."""
+        assert page(client, path) != ""
+
+    @pytest.mark.parametrize("path", ["/", "/targets/", "/cycles/", "/work/", "/questions/"])
+    def test_a_listing_renders_before_anything_is_recorded(
+        self,
+        bare: FlaskClient,
+        path: str,
+    ) -> None:
+        """A new install shows an empty page rather than an error."""
+        assert page(bare, path) != ""
+
+    def test_every_view_module_registers_a_blueprint(self, app: Flask) -> None:
+        """A module added to the tuple and never registered would 404 every page it owns."""
+        registered = set(app.blueprints)
+        assert set(VIEW_MODULES) <= registered
+
+    def test_every_page_carries_the_navigation(self, client: FlaskClient) -> None:
+        """One broken ``url_for`` in the header would break every page at once."""
+        body = page(client, "/")
+        for href in ("/targets/", "/cycles/", "/work/", "/questions/"):
+            assert href in body
+
+
+class TestDashboard:
+    def test_the_page_shows_one_row_per_maturity_band(self, client: FlaskClient) -> None:
+        """A band rather than one average, so a promotion does not read as a collapse."""
+        body = page(client, "/")
+        assert "maturity=1" in body
+        assert "maturity=5" in body
+
+    def test_the_heading_shows_the_project_maturity(self, client: FlaskClient) -> None:
+        """It is the one number the whole loop steers."""
+        assert "Maturity 2" in page(client, "/")
+
+    def test_the_page_shows_the_waiting_proposal(self, client: FlaskClient) -> None:
+        """Promotion is the one decision with no undo that matters."""
+        body = page(client, "/")
+        assert "Confirm the change" in body
+        assert "Leave the maturity alone" in body
+
+    def test_the_page_offers_no_decision_when_none_waits(self, bare: FlaskClient) -> None:
+        """A button that decides nothing is a button that confuses somebody."""
+        assert "Confirm the change" not in page(bare, "/")
+
+    def test_the_page_lists_the_recent_cycles(self, client: FlaskClient) -> None:
+        """A person reads the cycle list before reading one cycle."""
+        body = page(client, "/")
+        assert CYCLE_ID in body
+        assert OLD_CYCLE_ID in body
+
+    def test_the_header_counts_the_open_questions(self, client: FlaskClient) -> None:
+        """A blocked cycle clears only when a person answers, so the count is the prompt."""
+        assert 'class="badge"' in page(client, "/")
+
+    def test_the_header_hides_a_zero_count(self, bare: FlaskClient) -> None:
+        """A badge reading zero is noise."""
+        assert 'class="badge"' not in page(bare, "/")
+
+
+class TestProposalDecision:
+    def test_a_confirm_raises_the_maturity(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The dashboard is where a person carries out the promotion."""
+        response = client.post("/project/proposal", data={"confirm": "Confirm the change"})
+        assert response.status_code == 302
+        reader = StoreReader(records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID)
+        assert reader.project().maturity == 3
+
+    def test_a_refusal_leaves_the_maturity_alone(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A refusal is recorded too, because the next cycle may raise it again."""
+        client.post("/project/proposal", data={"reject": "Leave the maturity alone"})
+        reader = StoreReader(records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID)
+        state = reader.project()
+        assert state.maturity == 2
+        assert state.proposal is not None
+        assert state.proposal.move is MaturityMove.HOLD
+
+    def test_a_refusal_stops_the_dashboard_asking(self, client: FlaskClient) -> None:
+        """An answered question should not keep asking itself."""
+        client.post("/project/proposal", data={"reject": "Leave the maturity alone"})
+        assert "Confirm the change" not in page(client, "/")
+
+    def test_a_post_that_names_no_button_decides_nothing(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A replayed form with no button value must not promote anything."""
+        client.post("/project/proposal", data={})
+        reader = StoreReader(records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID)
+        assert reader.project().maturity == 2
+
+    def test_a_decision_with_no_project_record_flashes_the_reason(
+        self,
+        bare: FlaskClient,
+    ) -> None:
+        """A person reads one sentence rather than a traceback."""
+        bare.post("/project/proposal", data={"confirm": "Confirm the change"})
+        assert "no project record exists" in page(bare, "/")
+
+    def test_a_second_confirm_is_refused(self, client: FlaskClient) -> None:
+        """The proposal applied once, and a repeat must not raise the maturity twice."""
+        client.post("/project/proposal", data={"confirm": "Confirm the change"})
+        client.post("/project/proposal", data={"confirm": "Confirm the change"})
+        assert "already applied" in page(client, "/")
+
+
+class TestTargets:
+    def test_the_listing_shows_every_target(self, client: FlaskClient) -> None:
+        """The library loads at startup, so this page reads no record."""
+        body = page(client, "/targets/")
+        for target_id in TARGET_IDS:
+            assert target_id in body
+
+    def test_a_maturity_filter_narrows_the_listing(self, client: FlaskClient) -> None:
+        """The filter links on the page carry it, so a person needs no form."""
+        body = page(client, "/targets/", maturity=2)
+        assert TARGET_IDS[2] not in body
+
+    def test_a_tag_filter_narrows_the_listing(self, client: FlaskClient) -> None:
+        """A Target is unhashable, so this filter has to match on the id."""
+        body = page(client, "/targets/", tag="operations")
+        assert TARGET_IDS[2] in body
+        assert TARGET_IDS[0] not in body
+
+    def test_the_two_filters_combine(self, client: FlaskClient) -> None:
+        """A tag and a maturity together can match nothing, which is a page not an error."""
+        assert TARGET_IDS[2] not in page(client, "/targets/", maturity=2, tag="operations")
+
+    def test_a_bad_maturity_value_is_ignored(self, client: FlaskClient) -> None:
+        """A hand edited query string must not 500 a page."""
+        assert page(client, "/targets/", maturity="nonsense") != ""
+
+    def test_a_detail_page_shows_the_rubric_and_the_verdict(self, client: FlaskClient) -> None:
+        """The rubric is what a ballot picks a level from."""
+        body = page(client, f"/targets/{TARGET_IDS[0]}")
+        assert "all" in body
+        assert "src/demo.py" in body
+
+    def test_a_detail_page_renders_the_body_as_text(self, client: FlaskClient) -> None:
+        """A later phase may load a target from a repository under development."""
+        assert "## Intent" in page(client, f"/targets/{TARGET_IDS[0]}")
+
+    def test_an_unknown_target_renders_the_error_page(self, client: FlaskClient) -> None:
+        """A 404 page keeps the navigation, so a person is not stranded."""
+        response = client.get("/targets/nope")
+        assert response.status_code == 404
+        assert "Dashboard" in response.text
+
+
+class TestCycles:
+    def test_the_listing_shows_both_cycles(self, client: FlaskClient) -> None:
+        """The page reads the status index, one status at a time."""
+        body = page(client, "/cycles/")
+        assert CYCLE_ID in body
+        assert OLD_CYCLE_ID in body
+
+    def test_a_status_filter_narrows_the_listing(self, client: FlaskClient) -> None:
+        """The status values come from the enum, so no page lists a status that cannot be."""
+        body = page(client, "/cycles/", status="failed")
+        assert OLD_CYCLE_ID in body
+        assert CYCLE_ID not in body
+
+    def test_a_status_the_enum_does_not_hold_is_ignored(self, client: FlaskClient) -> None:
+        """A hand edited query string must not 500 a page."""
+        assert CYCLE_ID in page(client, "/cycles/", status="nonsense")
+
+    def test_a_detail_page_shows_the_four_stages(self, client: FlaskClient) -> None:
+        """A person reads what each stage did before reading what it cost."""
+        body = page(client, f"/cycles/{CYCLE_ID}")
+        for stage in ("improve", "plan", "act", "observe"):
+            assert stage in body
+
+    def test_a_detail_page_shows_both_scorecards(self, client: FlaskClient) -> None:
+        """Observe records under its own cycle id, so the two never collide."""
+        body = page(client, f"/cycles/{CYCLE_ID}")
+        assert "Improve" in body
+        assert "Observe" in body
+
+    def test_a_detail_page_shows_the_plan(self, client: FlaskClient) -> None:
+        """A plan step names the targets it advances."""
+        body = page(client, f"/cycles/{CYCLE_ID}")
+        assert "step-1" in body
+        assert "step-2" in body
+
+    def test_a_detail_page_links_the_pull_request(self, client: FlaskClient) -> None:
+        """A human review is the last gate, so the link belongs on the page."""
+        assert "https://example.invalid/pull/7" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_cycle_with_no_plan_still_renders(self, client: FlaskClient) -> None:
+        """The failed cycle never reached the Plan stage."""
+        assert page(client, f"/cycles/{OLD_CYCLE_ID}") != ""
+
+    def test_an_unknown_cycle_renders_the_error_page(self, client: FlaskClient) -> None:
+        """A typed cycle id is easy to get wrong."""
+        assert client.get("/cycles/nope").status_code == 404
+
+
+class TestCouncils:
+    def test_the_detail_page_shows_both_rounds(self, client: FlaskClient) -> None:
+        """Round one is the honest signal, and the final round shows what talk moved."""
+        body = page(client, f"/councils/{COUNCIL_ID}")
+        assert "Round 1" in body
+        assert "Round 2" in body
+
+    def test_the_page_shows_the_control_member(self, client: FlaskClient) -> None:
+        """Its final ballot is what the discussion was worth."""
+        assert "m-3" in page(client, f"/councils/{COUNCIL_ID}")
+
+    def test_the_page_shows_the_shape_that_ran(self, client: FlaskClient) -> None:
+        """The shape is the experiment, so it belongs beside the result."""
+        assert "default" in page(client, f"/councils/{COUNCIL_ID}")
+
+    def test_the_page_shows_the_transcript(self, client: FlaskClient) -> None:
+        """A reviewer reads the discussion, not only the verdict."""
+        body = page(client, f"/councils/{COUNCIL_ID}")
+        assert "nomination" in body
+        assert "dissent" in body
+
+    def test_the_fragment_renders_alone(self, client: FlaskClient) -> None:
+        """The page swaps this fragment in, so it must not carry a page frame."""
+        body = page(client, f"/councils/{COUNCIL_ID}/transcript")
+        assert "<!doctype html>" not in body
+        assert "nomination" in body
+
+    def test_the_fragment_keeps_polling_itself(self, client: FlaskClient) -> None:
+        """A swapped fragment that drops the poll attribute stops updating."""
+        assert "hx-get" in page(client, f"/councils/{COUNCIL_ID}/transcript")
+
+    def test_a_standalone_council_renders(self, client: FlaskClient) -> None:
+        """A standalone run belongs to no cycle, and it collected no ballot."""
+        assert page(client, f"/councils/{STANDALONE_COUNCIL_ID}") != ""
+
+    @pytest.mark.parametrize("path", ["/councils/nope", "/councils/nope/transcript"])
+    def test_an_unknown_council_is_a_404(self, client: FlaskClient, path: str) -> None:
+        """The page and the fragment answer the same way."""
+        assert client.get(path).status_code == 404
+
+
+class TestWork:
+    def test_the_listing_shows_the_issue_and_its_lease(self, client: FlaskClient) -> None:
+        """A stuck item is almost always a lease that has not lapsed yet."""
+        body = page(client, "/work/")
+        assert ISSUE_KEY in body
+        assert "worker-1" in body
+
+    def test_a_status_filter_narrows_the_listing(self, client: FlaskClient) -> None:
+        """The seeded item is running, so the queued listing holds nothing."""
+        assert ISSUE_KEY not in page(client, "/work/", status="queued")
+
+    def test_the_detail_page_shows_the_questions_and_the_cycles(
+        self,
+        client: FlaskClient,
+    ) -> None:
+        """A reader follows an issue to the cycle that worked it."""
+        body = page(client, f"/work/{ISSUE_KEY}")
+        assert CYCLE_ID in body
+        assert OPEN_QUESTION_ID in body
+
+    def test_untrusted_text_renders_escaped(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """Anyone who can comment on an issue can write into a summary."""
+        from test_web_reader import make_work_item, put_work
+
+        seed(records, blobs)
+        put_work(
+            records,
+            make_work_item().model_copy(update={"summary": "<script>alert(1)</script>"}),
+        )
+        body = make_app(records, blobs, registry).test_client().get("/work/").text
+        assert "<script>alert(1)</script>" not in body
+        assert "&lt;script&gt;" in body
+
+    def test_an_unknown_issue_is_a_404(self, client: FlaskClient) -> None:
+        """Jira holds the issue. This store holds only what the loop claimed."""
+        assert client.get("/work/SOD-999").status_code == 404
+
+
+class TestQuestions:
+    def test_the_listing_opens_on_the_open_questions(self, client: FlaskClient) -> None:
+        """Those are the ones that hold a cycle."""
+        body = page(client, "/questions/")
+        assert OPEN_QUESTION_ID in body
+        assert ANSWERED_QUESTION_ID not in body
+
+    def test_a_status_filter_finds_the_answered_question(self, client: FlaskClient) -> None:
+        """A reader checks what was already decided."""
+        assert ANSWERED_QUESTION_ID in page(client, "/questions/", status="answered")
+
+    def test_an_approval_question_renders_its_options(self, client: FlaskClient) -> None:
+        """An approval gate asks a closed question."""
+        body = page(client, f"/questions/{ISSUE_KEY}/{OPEN_QUESTION_ID}")
+        assert "<option" in body
+
+    def test_an_answered_question_renders_its_answer(self, client: FlaskClient) -> None:
+        """An answer releases a blocked cycle, so it is worth attributing."""
+        body = page(client, f"/questions/{ISSUE_KEY}/{ANSWERED_QUESTION_ID}")
+        assert "Push it." in body
+        assert "a person" in body
+
+    def test_an_unknown_question_is_a_404(self, client: FlaskClient) -> None:
+        """The id comes from the loop, so a typed one is easy to get wrong."""
+        assert client.get(f"/questions/{ISSUE_KEY}/nope").status_code == 404
+
+
+class TestAnswerAQuestion:
+    def _answer(self, client: FlaskClient, text: str, question_id: str) -> Any:
+        """Post one answer.
+
+        :param client: The test client.
+        :param text: The answer.
+        :param question_id: The question id.
+        :returns: The response.
+        """
+        return client.post(
+            f"/questions/{ISSUE_KEY}/{question_id}/answer",
+            data={"answer": text},
+            follow_redirects=True,
+        )
+
+    def test_an_offered_option_is_recorded(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The loop reads the record on its next poll."""
+        response = self._answer(client, "yes", OPEN_QUESTION_ID)
+        assert "the answer is recorded" in response.text
+        reader = StoreReader(records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID)
+        question = reader.question(ISSUE_KEY, OPEN_QUESTION_ID)
+        assert question is not None
+        assert question.status is QuestionStatus.ANSWERED
+        assert question.answer == "yes"
+
+    def test_an_answer_outside_the_options_is_refused(self, client: FlaskClient) -> None:
+        """The option check sits in the channel, so a hand built post fails closed too."""
+        response = self._answer(client, "maybe", OPEN_QUESTION_ID)
+        assert "was refused" in response.text
+
+    def test_a_second_answer_is_refused(self, client: FlaskClient) -> None:
+        """The first answer may already have changed what the loop did."""
+        response = self._answer(client, "Push it again.", ANSWERED_QUESTION_ID)
+        assert "was refused" in response.text
+
+    def test_an_empty_answer_is_refused(self, client: FlaskClient) -> None:
+        """The form validator catches this one before the channel sees it."""
+        response = self._answer(client, "", OPEN_QUESTION_ID)
+        assert "did not arrive" in response.text
+
+    def test_an_answer_to_an_unknown_question_is_refused(self, client: FlaskClient) -> None:
+        """The post route answers rather than 404ing, so the flash says why."""
+        response = self._answer(client, "yes", "nope")
+        assert "was refused" in response.text
+
+    def test_an_answer_needs_no_jira_credential(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """A web process with no Jira token still answers. The channel writes the record."""
+        seed(records, blobs)
+        app = make_app(records, blobs, registry)
+        from sodbreak.web.context import EXTENSION_KEY
+
+        assert app.extensions[EXTENSION_KEY].feedback.client is None
+        response = app.test_client().post(
+            f"/questions/{ISSUE_KEY}/{OPEN_QUESTION_ID}/answer",
+            data={"answer": "no"},
+            follow_redirects=True,
+        )
+        assert "the answer is recorded" in response.text
+
+
+class TestCsrf:
+    @pytest.fixture
+    def guarded(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> FlaskClient:
+        """Return a client over an application with CSRF checking on.
+
+        :param records: The record store.
+        :param blobs: The blob store.
+        :param registry: The target library.
+        :param no_config_file: Keeps a developer's own config file out of the test.
+        :returns: The client.
+        """
+        seed(records, blobs)
+        app = make_app(records, blobs, registry)
+        app.config.update(WTF_CSRF_ENABLED=True)
+        return app.test_client()
+
+    @pytest.mark.parametrize(
+        ("path", "data"),
+        [
+            ("/project/proposal", {"confirm": "Confirm the change"}),
+            (f"/questions/{ISSUE_KEY}/{OPEN_QUESTION_ID}/answer", {"answer": "yes"}),
+        ],
+    )
+    def test_a_post_with_no_token_is_refused(
+        self,
+        guarded: FlaskClient,
+        path: str,
+        data: dict[str, str],
+    ) -> None:
+        """This is why both human writes arrive through a form rather than through the API."""
+        assert guarded.post(path, data=data).status_code == 400
+
+    def test_the_form_checks_the_token_too(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """Two layers guard the write, and this test removes the outer one.
+
+        ``CSRFProtect`` refuses the request before the handler runs, so the handler's own
+        check never runs while both layers are on. Exempting the route proves the inner
+        check still refuses, and that a person reads one sentence rather than a traceback.
+        """
+        seed(records, blobs)
+        app = make_app(records, blobs, registry)
+        app.config.update(WTF_CSRF_ENABLED=True)
+        app.extensions["csrf"].exempt("sodbreak.web.views.dashboard.decide")
+        response = app.test_client().post(
+            "/project/proposal",
+            data={"confirm": "Confirm the change"},
+            follow_redirects=True,
+        )
+        assert "that form is stale" in response.text
+        reader = StoreReader(records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID)
+        assert reader.project().maturity == make_state().maturity
+
+    def test_a_form_renders_its_token(self, guarded: FlaskClient) -> None:
+        """A form with no token field could never be submitted."""
+        response = guarded.get("/")
+        assert "csrf_token" in response.text
+
+    def test_a_refused_post_changes_nothing(
+        self,
+        guarded: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A refused promotion must leave the maturity where it was."""
+        guarded.post("/project/proposal", data={"confirm": "Confirm the change"})
+        reader = StoreReader(records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID)
+        assert reader.project().maturity == make_state().maturity

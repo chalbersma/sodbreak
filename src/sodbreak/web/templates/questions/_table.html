@@ -1,0 +1,31 @@
+{# One line per question. The dashboard, the work page, and the queue all include this. #}
+<table>
+  <thead>
+    <tr>
+      <th>Issue</th>
+      <th>Question</th>
+      <th>Kind</th>
+      <th>Status</th>
+      <th>Asked</th>
+      <th>Answer</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for question in questions %}
+      <tr class="status-{{ question.status }}">
+        <td><a href="{{ url_for('work.detail', issue_key=question.issue_key) }}">{{ question.issue_key }}</a></td>
+        <td>
+          <a href="{{ url_for('questions.detail', issue_key=question.issue_key, question_id=question.id) }}">
+            {{ question.text }}
+          </a>
+        </td>
+        <td>{{ question.kind }}</td>
+        <td>{{ question.status }}</td>
+        <td>{{ question.created_at or 'not recorded' }}</td>
+        <td>{{ question.answer or '' }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="6">Nothing waits on a person.</td></tr>
+    {% endfor %}
+  </tbody>
+</table>

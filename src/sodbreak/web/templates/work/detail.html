@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}{{ item.key }}{% endblock %}
+{% block heading %}{{ item.key }}{% endblock %}
+
+{% block content %}
+  <p class="lead">{{ item.summary }}</p>
+
+  <dl class="pairs">
+    <dt>Status</dt><dd>{{ item.status }}</dd>
+    <dt>Jira status</dt><dd>{{ item.jira_status or 'not recorded' }}</dd>
+    <dt>Type</dt><dd>{{ item.issue_type or 'not recorded' }}</dd>
+    <dt>Priority</dt><dd>{{ item.priority or 'not recorded' }}</dd>
+    <dt>Labels</dt><dd>{{ item.labels | join(', ') or 'none' }}</dd>
+    <dt>Issue</dt>
+    <dd>
+      {% if item.url %}
+        <a href="{{ item.url }}" rel="noopener noreferrer">{{ item.url }}</a>
+      {% else %}
+        no URL recorded
+      {% endif %}
+    </dd>
+    <dt>Branch</dt><dd>{{ item.branch or 'none yet' }}</dd>
+    <dt>Workspace</dt><dd>{{ item.workspace or 'none right now' }}</dd>
+    <dt>Lease</dt>
+    <dd>
+      {% if item.lease %}
+        {{ item.lease.owner }} holds it until {{ item.lease.expires_at }}.
+        {{ '%.0f'|format(item.lease.seconds_left(now)) }} seconds remain.
+      {% else %}
+        free
+      {% endif %}
+    </dd>
+    <dt>Claimable</dt><dd>{{ 'yes' if item.is_claimable(now) else 'no' }}</dd>
+  </dl>
+
+  <section>
+    <h2>Description</h2>
+    <p class="note">
+      This text comes from Jira, so the loop treats it as untrusted input. It renders as
+      plain text here for the same reason.
+    </p>
+    <pre class="body">{{ item.description }}</pre>
+  </section>
+
+  <section>
+    <h2>Cycles</h2>
+    <ul>
+      {% for cycle_id in item.cycle_ids %}
+        <li><a href="{{ url_for('cycles.detail', cycle_id=cycle_id) }}">{{ cycle_id }}</a></li>
+      {% else %}
+        <li>No cycle has run against this issue.</li>
+      {% endfor %}
+    </ul>
+  </section>
+
+  <section>
+    <h2>Questions</h2>
+    {% include "questions/_table.html" %}
+  </section>
+{% endblock %}

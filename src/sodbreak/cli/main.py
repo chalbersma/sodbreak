@@ -14,8 +14,10 @@ Each subcommand module exposes two functions.
     Builds a standalone parser for that command. `sphinx-argparse` reads this, so every
     command gets its own documentation page with its own help text.
 
-Import of a subcommand module is lazy. ``sodbreak --help`` therefore does not import
-boto3, Flask, or the harness, which keeps the help output fast.
+The dispatcher imports every subcommand module when it builds the parser, because each
+module owns its own arguments. So a subcommand module must keep its own imports cheap. A
+heavy import, such as Flask or the harness, belongs inside the ``run`` function rather than
+at the top of the module. That keeps ``sodbreak --help`` fast.
 
 :var SUBCOMMANDS: The registered commands, in the order the help output lists them.
 """
@@ -61,6 +63,11 @@ SUBCOMMANDS: tuple[Subcommand, ...] = (
         name="cycle",
         module="cycle_cmd",
         help="Run one cycle of the loop, read one back, or report its verdicts as SARIF.",
+    ),
+    Subcommand(
+        name="serve",
+        module="serve_cmd",
+        help="Serve the dashboard and the read-only JSON API.",
     ),
     Subcommand(
         name="storage",

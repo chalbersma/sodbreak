@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Cycles{% endblock %}
+{% block heading %}Cycles{% endblock %}
+
+{% block content %}
+  <p class="lead">
+    One cycle runs Improve, Plan, Act, and Observe, in that order. A blocked cycle waits on
+    a person, and the question queue is how it clears.
+  </p>
+
+  <nav class="filters">
+    <a href="{{ url_for('cycles.index') }}" class="{{ 'on' if not status }}">every status</a>
+    {% for value in statuses %}
+      <a href="{{ url_for('cycles.index', status=value.value) }}"
+         class="{{ 'on' if status == value }}">{{ value }}</a>
+    {% endfor %}
+  </nav>
+
+  {% include "cycles/_table.html" %}
+{% endblock %}

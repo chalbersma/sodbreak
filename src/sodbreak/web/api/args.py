@@ -1,0 +1,123 @@
+"""The query argument schemas.
+
+These sit apart from :mod:`sodbreak.web.api.schemas` because they describe a request and
+not a domain model. Nothing here round trips, and nothing here has a pydantic twin.
+
+Every listing takes a limit, and the limit has a ceiling. A caller that asks for ten
+thousand cycles would make the record store sweep one query per status with that limit,
+which is a cost a query string should not be able to choose.
+
+:var MAX_LIMIT: The largest number of rows one listing returns.
+"""
+
+from __future__ import annotations
+
+import marshmallow as ma
+
+from sodbreak.models.cycle import CycleStatus, Stage
+from sodbreak.models.work import QuestionStatus, WorkItemStatus
+from sodbreak.web.reader import DEFAULT_LIMIT
+
+__all__ = [
+    "MAX_LIMIT",
+    "CycleListArgs",
+    "QuestionListArgs",
+    "StageArgs",
+    "TargetListArgs",
+    "WorkListArgs",
+]
+
+#: The largest number of rows one listing returns.
+MAX_LIMIT = 200
+
+
+class _Args(ma.Schema):
+    """The shared base for a query argument schema."""
+
+    class Meta:
+        """Schema options."""
+
+        unknown = ma.EXCLUDE
+
+
+class _Limited(_Args):
+    """A listing argument schema."""
+
+    limit = ma.fields.Integer(
+        load_default=DEFAULT_LIMIT,
+        validate=ma.validate.Range(min=1, max=MAX_LIMIT),
+        metadata={"description": "How many rows to return, newest first."},
+    )
+
+
+class CycleListArgs(_Limited):
+    """Filter a cycle listing."""
+
+    status = ma.fields.Enum(
+        CycleStatus,
+        by_value=True,
+        load_default=None,
+        allow_none=True,
+        metadata={"description": "One cycle status. Absent returns every status."},
+    )
+
+
+class WorkListArgs(_Limited):
+    """Filter a work queue listing."""
+
+    status = ma.fields.Enum(
+        WorkItemStatus,
+        by_value=True,
+        load_default=None,
+        allow_none=True,
+        metadata={"description": "One work item status. Absent returns every status."},
+    )
+
+
+class QuestionListArgs(_Limited):
+    """Filter a question listing."""
+
+    status = ma.fields.Enum(
+        QuestionStatus,
+        by_value=True,
+        load_default=None,
+        allow_none=True,
+        metadata={"description": "One question status. Absent returns every status."},
+    )
+    issue_key = ma.fields.String(
+        load_default=None,
+        allow_none=True,
+        metadata={"description": "One Jira issue. Absent reads across every issue."},
+    )
+
+
+class StageArgs(_Args):
+    """Pick which scoring stage to read.
+
+    Improve and Observe both score the project, and they record separately. So a scorecard
+    read names a stage rather than guessing.
+    """
+
+    stage = ma.fields.Enum(
+        Stage,
+        by_value=True,
+        load_default=Stage.IMPROVE,
+        validate=ma.validate.OneOf([Stage.IMPROVE, Stage.OBSERVE]),
+        metadata={"description": "improve or observe. The other two stages score nothing."},
+    )
+
+
+class TargetListArgs(_Args):
+    """Filter a target listing."""
+
+    tag = ma.fields.String(
+        load_default=None,
+        allow_none=True,
+        metadata={"description": "Return the targets carrying this tag."},
+    )
+    maturity = ma.fields.Integer(
+        load_default=None,
+        allow_none=True,
+        validate=ma.validate.Range(min=1, max=10),
+        metadata={"description": "Return the targets active at this project maturity."},
+    )

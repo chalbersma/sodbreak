@@ -65,6 +65,7 @@ councils
 experiment
 loop
 act
+web
 cli
 development
 ```

@@ -30,7 +30,8 @@ Tests need nothing
 
 The web UI needs no cluster
 : `sodbreak serve` is a Flask process. Point it at a seeded or mocked store and the dashboard
-  renders.
+  renders. `make dev` does that against the memory backend, so the store starts empty and it
+  empties again on exit. See [the web UI and the API](web.md).
 
 The real topology needs the chart
 : The worker, the sandbox pods, the ingress, and the service wiring only prove out in
@@ -44,6 +45,7 @@ $ make help        # list every target
 $ make lint        # ruff check and ruff format --check
 $ make format      # fix what ruff can fix
 $ make test        # pytest with coverage, failing under 85 percent
+$ make dev         # serve the dashboard and the API on port 8000
 $ make secrets     # gitleaks across the whole history
 $ make docs        # sphinx-build -W, so a warning fails the build
 $ make check       # everything CI runs

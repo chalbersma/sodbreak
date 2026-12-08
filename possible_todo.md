@@ -188,6 +188,64 @@ later reader does not read it as an oversight.
   `git rev-parse HEAD` exits non-zero on a repository with no commit, so the error path runs
   first and the empty string branch is unreachable in practice.
 
+## The web UI and the API
+
+Work worth doing, then notes from the phase 6 build.
+
+- Add a write path to the API, behind a token. Every endpoint is a `GET` today, and the two
+  writes arrive as a CSRF guarded form instead. A form needs a session, and a session needs a
+  browser, so a script cannot confirm a maturity proposal. A token authenticated `POST` would
+  fix that, and it needs an authentication design first. The `api-authn-authz` target scores
+  that work, so the target is the specification.
+- Vendor htmx, or name a URL and a hash. `web.htmx_url` and `web.htmx_integrity` default to
+  empty, so no page loads a script and the council transcript does not refresh itself. A
+  deployment sets `SODBREAK_WEB__HTMX_URL` and `SODBREAK_WEB__HTMX_INTEGRITY`, or it drops the
+  file into `src/sodbreak/web/static/`. An empty default beats a public CDN default, because
+  an unchecked third party script is the failure `owasp-a08-integrity-failures` scores.
+- Give `StoreWriter.confirm_proposal` a conditional write. It reads the project record, then
+  writes it back. Two people who confirm one proposal at the same moment both read the same
+  record, so the second write wins. The window is small and the damage is one duplicate
+  maturity change. The DynamoDB version attribute in the platform section fixes this and the
+  Jira lease together.
+- Note that `web/context.py` exists to break an import cycle. The views and the API blueprints
+  need the reader and the writer, and `web/app.py` builds both. A blueprint that imported the
+  factory would close the loop. So the factory stores its objects on `app.extensions`, and
+  `context()` reads them back. It raises on an application that is not a sodbreak one, which
+  turns a wiring mistake into one sentence.
+- Note that the reader repeats no verdict to score mapping. `StoreReader` imports
+  `scorecard_from` from the loop. A dashboard that mapped a verdict itself would hold a second
+  copy of the promotion rule, and the page and the API would disagree the first time the rule
+  changed.
+- Note that the HTML error page handler reads `request.path`. flask-smorest registers one
+  handler for every `HTTPException`, and a handler registered for a specific status code beats
+  it. A plain 404 page would therefore answer the API's own 404, and a JSON client would read
+  markup. `_register_error_pages` delegates to the flask-smorest handler for an API path. Keep
+  that check. One test asserts each half, because the registration reads as ordinary.
+- Note that the API blueprints carry an `api-` name prefix. One application holds the pages and
+  the API, so the two share one blueprint namespace. flask-smorest uses the Flask blueprint
+  name as the OpenAPI tag, so the tags read `api-targets` and so on.
+- Note that the API blueprint modules declare `__all__ = ["blp"]`, so autodoc renders the
+  module docstring and not the `MethodView` classes. Every module in this project declares
+  `__all__`, and the docs build raises no warning, so the API reference describes each
+  blueprint in prose. Drop the declaration on those six modules to render the view classes.
+- Note that a web process imports `loop.stages`, and therefore pydantic-ai. The import arrives
+  through `scorecard_from`. So the web image carries the model stack even though no page makes
+  a model call. Move the scorecard mapping to `models/` to break that, which would shrink the
+  web image and leave one copy of the rule.
+- Note that `make dev` runs the memory backend and sets no session key. The store starts empty
+  and it empties again on exit, so every page renders what a fresh install looks like. Point
+  `SODBREAK_STORAGE__BACKEND` at `dynamo` to read a real store instead.
+- Note why `make dev` sets no session key. A literal in the Makefile trips the
+  `sodbreak-env-assignment` gitleaks rule, and the self naming word allowlist cannot exempt it.
+  That rule captures the variable name as the secret, so gitleaks matches the allowlist against
+  `SODBREAK_WEB_SECRET_KEY` rather than against the value. A value holding `changeme` therefore
+  still fails `make secrets`. So the dev target lets the process generate a key and log its
+  warning. Wrap the value half of that regex in a capture group and set `secretGroup` to it, so
+  the allowlist reads the value. An assignment that only names another variable would then read
+  as the reference it is. Extend `tests/test_gitleaks_config.py` with that case. Write the new
+  case with a `# gitleaks:allow` comment, because a test for this rule holds the pattern the
+  rule blocks.
+
 ## Compliance and reporting
 
 - Adopt `compliance-trestle` for real OSCAL assessment results. Version 5.2.1 shipped
@@ -216,6 +274,10 @@ later reader does not read it as an oversight.
   `requests` transport adapter for the one path that must prove the real URL and the real
   headers. `respx` still covers both forges, because those call `httpx` directly. Revisit
   this if `atlassian-python-api` gains an `httpx` transport.
+- Note that `FeedbackChannel` takes the record store first and the Jira client second, and the
+  client accepts `None`. The web UI answers a question by writing the record alone, and the
+  worker reads that record on its next poll. So a deployment that serves the dashboard and runs
+  no worker needs no Jira token.
 - Note that `@respx.mock` as a class decorator skips the class without a word. A test class
   that needs a route must take the `respx_mock: respx.MockRouter` fixture parameter instead.
   A silently skipped test reads as a passing test, so this one is worth remembering.

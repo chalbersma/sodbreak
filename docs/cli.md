@@ -105,6 +105,23 @@ suits a CI job.
 :prog: sodbreak cycle
 ```
 
+## sodbreak serve
+
+The command serves the dashboard and the JSON API from one process. It runs the Werkzeug
+development server, which serves one developer well and a cluster badly. A container runs
+`gunicorn sodbreak.web.wsgi:application` instead.
+
+The default host is `127.0.0.1`, so the port refuses a connection from another host. Pass
+`--host 0.0.0.0` to open it. Pass `--check` to build the application, print every route as
+JSON, and exit. A deployment runs that as a readiness check, because a blueprint that fails
+to register then shows up before a pod serves traffic. See [the web UI and the API](web.md).
+
+```{argparse}
+:module: sodbreak.cli.serve_cmd
+:func: get_argparse
+:prog: sodbreak serve
+```
+
 ## sodbreak storage
 
 Both actions repeat safely, so a deployment hook runs `init` on every upgrade. See

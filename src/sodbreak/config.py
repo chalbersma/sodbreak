@@ -394,7 +394,17 @@ class StorageSettings(BaseModel):
 
 
 class WebSettings(BaseModel):
-    """The Flask application and the API."""
+    """The Flask application and the API.
+
+    :attr:`htmx_url` is empty on purpose. htmx swaps the page fragments, and an empty value
+    loads no script at all. Every page still works without it. The council transcript stops
+    refreshing itself, and the page offers a refresh link instead.
+
+    An empty default is the safe one. A default pointing at a public CDN would load a third
+    party script on every page with nothing checking what arrived, which is the failure the
+    ``owasp-a08-integrity-failures`` target scores. So a deployment names the URL, and
+    :attr:`htmx_integrity` names the hash the browser checks it against.
+    """
 
     host: str = "127.0.0.1"
     port: int = Field(default=8000, ge=1, le=65535)
@@ -403,6 +413,14 @@ class WebSettings(BaseModel):
     api_version: str = "v1"
     openapi_version: str = "3.1.0"
     debug: bool = False
+    htmx_url: str = Field(
+        default="",
+        description="Where the pages load htmx from. Empty loads no script.",
+    )
+    htmx_integrity: str = Field(
+        default="",
+        description="The subresource integrity hash of that script. Empty omits the check.",
+    )
 
 
 class ForgeSettings(BaseModel):

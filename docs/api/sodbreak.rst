@@ -22,6 +22,7 @@ Subpackages
    sodbreak.models
    sodbreak.storage
    sodbreak.targets
+   sodbreak.web
    sodbreak.worker
 
 Submodules

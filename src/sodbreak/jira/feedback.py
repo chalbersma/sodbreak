@@ -93,25 +93,31 @@ def _now() -> dt.datetime:
 class FeedbackChannel:
     """Ask a person a question, and collect the answer.
 
-    :ivar client: The Jira client.
+    The record store is the required part and the Jira client is not. The web UI answers a
+    question by writing the record, and it holds no Jira credential. So
+    :attr:`client` accepts ``None``, and the two methods that reach Jira,
+    :meth:`ask` and :meth:`poll`, check it first. Every other method works on the record
+    store alone.
+
     :ivar records: The record store that holds the question.
+    :ivar client: The Jira client, or ``None`` for a process that cannot reach Jira.
     :ivar comment_on_question: Post a Jira comment as well as storing the record. A dry
         run turns this off, so a test never writes to a real board.
     """
 
-    client: JiraClient
     records: RecordStore
+    client: JiraClient | None = None
     comment_on_question: bool = True
 
     @classmethod
     def from_settings(
-        cls, settings: Settings, *, client: JiraClient, records: RecordStore
+        cls, settings: Settings, *, records: RecordStore, client: JiraClient | None = None
     ) -> FeedbackChannel:
         """Build the channel from the resolved settings.
 
         :param settings: The resolved settings.
-        :param client: The Jira client.
         :param records: The record store.
+        :param client: The Jira client. ``None`` builds a channel that never posts.
         :returns: The channel.
         """
         return cls(
@@ -205,7 +211,7 @@ class FeedbackChannel:
             expires_at=None if expires_in is None else now + dt.timedelta(seconds=expires_in),
         )
         self.records.put(self._record(question))
-        if self.comment_on_question:
+        if self.comment_on_question and self.client is not None:
             comment_id = self.client.add_comment(issue_key, self.comment_body(question))
             if comment_id:
                 question = question.model_copy(update={"jira_comment_id": comment_id})
@@ -303,7 +309,7 @@ class FeedbackChannel:
         :returns: The questions this call answered. An empty list means nothing changed.
         """
         waiting = self.open_questions(issue_key)
-        if not waiting:
+        if not waiting or self.client is None:
             return []
         comments = self.client.comments(issue_key)
         bodies = [

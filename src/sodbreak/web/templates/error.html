@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}{{ code }}{% endblock %}
+{% block heading %}{{ code }}{% endblock %}
+
+{% block content %}
+  <p class="lead">
+    {% if code == 404 %}
+      That page holds nothing. The record may not exist yet, or the id may hold a typo.
+    {% else %}
+      The server could not finish that request. The log line holds the reason.
+    {% endif %}
+  </p>
+  <p><a href="{{ url_for('dashboard.index') }}">Go back to the dashboard</a></p>
+{% endblock %}

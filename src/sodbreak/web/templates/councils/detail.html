@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block title %}Council {{ run.council_id }}{% endblock %}
+{% block heading %}Council {{ run.council_id }}{% endblock %}
+
+{% block content %}
+  <dl class="pairs">
+    <dt>Target</dt>
+    <dd><a href="{{ url_for('targets.detail', target_id=run.target_id) }}">{{ run.target_id }}</a></dd>
+    <dt>Cycle</dt>
+    <dd>
+      {% if run.cycle_id %}
+        <a href="{{ url_for('cycles.detail', cycle_id=run.cycle_id) }}">{{ run.cycle_id }}</a>
+      {% else %}
+        a standalone run, so no cycle holds it
+      {% endif %}
+    </dd>
+    <dt>Shape</dt><dd>{{ run.shape_name }}</dd>
+    <dt>Members</dt><dd>{{ run.members }}</dd>
+    <dt>Rounds</dt><dd>{{ run.rounds }}</dd>
+    <dt>Model mix</dt><dd>{{ run.model_mix | join(', ') or 'none recorded' }}</dd>
+    <dt>Control member</dt><dd>{{ run.control_member_id or 'none' }}</dd>
+    <dt>Ballots</dt><dd>{{ run.ballots }}</dd>
+    <dt>Elapsed</dt><dd>{{ '%.1f'|format(run.elapsed_seconds) }} seconds</dd>
+    <dt>Cost</dt>
+    <dd>
+      {{ run.usage.requests }} requests, {{ run.usage.total_tokens }} tokens,
+      {{ '$%.4f'|format(run.usage.usd) }}
+    </dd>
+  </dl>
+
+  <section>
+    <h2>Ballots</h2>
+    <p class="note">
+      Round one is the honest disagreement signal, because no member has read another
+      ballot yet. A control member votes in round one and skips the discussion, so its
+      final ballot shows what the discussion was worth.
+    </p>
+    {% for round_number in rounds %}
+      <h3>Round {{ round_number }}</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Member</th>
+            <th>Role</th>
+            <th>Level</th>
+            <th>Direction</th>
+            <th>Confidence</th>
+            <th>Revised from</th>
+            <th>Control</th>
+            <th>Rationale</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for ballot in ballots if ballot.round == round_number %}
+            <tr>
+              <td>{{ ballot.member_id }}</td>
+              <td>{{ ballot.role }}</td>
+              <td>{{ ballot.level }}</td>
+              <td>{{ ballot.direction }}</td>
+              <td>{{ '%.2f'|format(ballot.confidence) }}</td>
+              <td>{{ ballot.revised_from if ballot.is_revision() else '' }}</td>
+              <td>{{ 'yes' if ballot.is_control else '' }}</td>
+              <td>{{ ballot.rationale }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p>This council recorded no ballot.</p>
+    {% endfor %}
+  </section>
+
+  <section>
+    <h2>Transcript</h2>
+    {% include "councils/_transcript.html" %}
+  </section>
+{% endblock %}

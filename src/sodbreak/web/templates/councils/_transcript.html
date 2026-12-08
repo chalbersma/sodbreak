@@ -1,0 +1,36 @@
+{#
+  The transcript fragment. htmx polls this URL and swaps it in place.
+
+  The fragment carries the poll attributes itself, so the swapped content keeps polling.
+  The outer div keeps its id, because htmx replaces the element that matches it.
+#}
+<div id="transcript"
+     hx-get="{{ url_for('councils.transcript', council_id=run.council_id) }}"
+     hx-trigger="every {{ poll_seconds }}s"
+     hx-swap="outerHTML">
+  <p class="note">
+    {{ events | length }} events. The file is JSON Lines, so it grows while the council
+    runs. A half written last line is skipped and arrives on the next read.
+    {% if not htmx_url %}
+      This page does not refresh itself, because no htmx source is configured.
+      <a href="{{ url_for('councils.detail', council_id=run.council_id) }}">Reload</a>.
+    {% endif %}
+  </p>
+  <ol class="transcript">
+    {% for event in events %}
+      <li class="event {{ event.type }}">
+        <span class="when">{{ event.at }}</span>
+        <span class="what">{{ event.type }}</span>
+        {% if event.round %}<span class="tag">round {{ event.round }}</span>{% endif %}
+        {% if event.member_id %}<span class="who">{{ event.member_id }}</span>{% endif %}
+        <dl class="payload">
+          {% for key, value in event.payload.items() | sort %}
+            <dt>{{ key }}</dt><dd>{{ value }}</dd>
+          {% endfor %}
+        </dl>
+      </li>
+    {% else %}
+      <li>The blob store holds no transcript for this council yet.</li>
+    {% endfor %}
+  </ol>
+</div>

@@ -88,6 +88,7 @@ __all__ = [
     "apply_proposal",
     "needs_fresh_scoring",
     "new_cycle_id",
+    "project_record",
 ]
 
 LOGGER = logging.getLogger(__name__)
@@ -265,6 +266,26 @@ def apply_proposal(state: ProjectState) -> ProjectState:
     )
 
 
+def project_record(state: ProjectState) -> Record:
+    """Build the record that holds the project state.
+
+    Two writers exist. The engine writes it after a cycle, and the web UI writes it when a
+    person confirms a maturity change. One builder keeps the ``status`` attribute the same
+    in both, which matters because the status index is how a reader finds the record.
+
+    :param state: The state to store.
+    :returns: The record.
+    """
+    pk, sk = project_key(state.project_id)
+    return Record(
+        pk=pk,
+        sk=sk,
+        kind=RecordKind.PROJECT,
+        data=state.model_dump(mode="json"),
+        status=str(state.maturity),
+    )
+
+
 @dataclass(slots=True)
 class CycleResult:
     """What one cycle produced.
@@ -371,16 +392,7 @@ class CycleEngine:
         """
         if self.records is None:
             return
-        pk, sk = project_key(state.project_id)
-        self.records.put(
-            Record(
-                pk=pk,
-                sk=sk,
-                kind=RecordKind.PROJECT,
-                data=state.model_dump(mode="json"),
-                status=str(state.maturity),
-            )
-        )
+        self.records.put(project_record(state))
 
     # --- the cycle record --------------------------------------------------------------
 

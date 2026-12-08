@@ -723,3 +723,78 @@ class TestExpiringAQuestion:
             traveller.move_to(START + dt.timedelta(seconds=61))
             channel.expire("SOD-1")
             assert channel.answer("SOD-1", "q1", "yes") is None
+
+
+class TestAChannelWithNoJiraClient:
+    """What the web process runs on.
+
+    The web UI answers a question, and it holds no Jira credential. So the record store is
+    the required collaborator and the client is not. Every method still answers, and the
+    two that reach Jira skip that call rather than raising.
+    """
+
+    @pytest.fixture
+    def channel(self, records: MemoryRecordStore) -> FeedbackChannel:
+        """Build a channel with no client.
+
+        :param records: The record store.
+        :returns: The channel.
+        """
+        return FeedbackChannel(records=records)
+
+    def test_the_records_arrive_first(self, records: MemoryRecordStore) -> None:
+        """The record store is positional, so the web process needs no keyword."""
+        assert FeedbackChannel(records).client is None
+
+    def test_asking_writes_the_record(
+        self,
+        channel: FeedbackChannel,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A question with no comment still blocks a cycle, which is the point of it."""
+        asked = channel.ask("SOD-1", "Which database?", question_id="q1")
+        pk, sk = question_key("SOD-1", "q1")
+        assert records.get(pk, sk) is not None
+        assert asked.status is QuestionStatus.OPEN
+
+    def test_asking_posts_no_comment(self, channel: FeedbackChannel) -> None:
+        """No client means no call, so the comment id stays empty."""
+        assert channel.ask("SOD-1", "Which database?", question_id="q1").jira_comment_id is None
+
+    def test_answering_works(self, channel: FeedbackChannel) -> None:
+        """This is the path the web form takes."""
+        channel.ask("SOD-1", "Which database?", question_id="q1")
+        answered = channel.answer("SOD-1", "q1", "DynamoDB", by="a person")
+        assert answered is not None
+        assert answered.status is QuestionStatus.ANSWERED
+        assert answered.answered_by == "a person"
+
+    def test_an_answer_outside_the_options_is_refused(self, channel: FeedbackChannel) -> None:
+        """The check sits here, so a hand built form post fails closed too."""
+        channel.ask("SOD-1", "Push it?", options=["yes", "no"], question_id="q1")
+        assert channel.answer("SOD-1", "q1", "maybe") is None
+
+    def test_polling_answers_nothing(self, channel: FeedbackChannel) -> None:
+        """A poll with no client returns an empty list rather than raising."""
+        channel.ask("SOD-1", "Which database?", question_id="q1")
+        assert channel.poll("SOD-1") == []
+
+    def test_polling_leaves_the_question_open(self, channel: FeedbackChannel) -> None:
+        """A skipped poll must not close anything, because nobody answered."""
+        channel.ask("SOD-1", "Which database?", question_id="q1")
+        channel.poll("SOD-1")
+        assert len(channel.open_questions("SOD-1")) == 1
+
+    def test_expiring_still_works(self, channel: FeedbackChannel) -> None:
+        """The expiry reads the clock and the store, so it needs no client at all."""
+        with time_machine.travel(START, tick=False) as traveller:
+            channel.ask("SOD-1", "Run this command?", expires_in=60, question_id="q1")
+            traveller.move_to(START + dt.timedelta(seconds=61))
+            expired = channel.expire("SOD-1")
+        assert [question.answer for question in expired] == [DENIAL]
+
+    def test_the_settings_factory_takes_no_client(self, no_config_file: Path) -> None:
+        """``create_app`` calls it this way, with the records and nothing else."""
+        settings = load_settings(None)
+        channel = FeedbackChannel.from_settings(settings, records=MemoryRecordStore())
+        assert channel.client is None

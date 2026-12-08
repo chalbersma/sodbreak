@@ -1,0 +1,166 @@
+{% extends "base.html" %}
+{% block title %}Cycle {{ cycle.id }}{% endblock %}
+{% block heading %}Cycle {{ cycle.id }}{% endblock %}
+
+{% block content %}
+  <dl class="pairs">
+    <dt>Status</dt><dd>{{ cycle.status }}</dd>
+    <dt>Maturity</dt><dd>{{ cycle.maturity }}</dd>
+    <dt>Issue</dt>
+    <dd>
+      {% if cycle.work_item_key %}
+        <a href="{{ url_for('work.detail', issue_key=cycle.work_item_key) }}">{{ cycle.work_item_key }}</a>
+      {% else %}
+        scheduled, so no issue supplied it
+      {% endif %}
+    </dd>
+    <dt>Branch</dt><dd>{{ cycle.branch or 'none' }}</dd>
+    <dt>Pull request</dt>
+    <dd>
+      {% if cycle.pull_request_url %}
+        <a href="{{ cycle.pull_request_url }}" rel="noopener noreferrer">{{ cycle.pull_request_url }}</a>
+      {% else %}
+        none opened
+      {% endif %}
+    </dd>
+    <dt>Dry run</dt><dd>{{ 'yes' if cycle.dry_run else 'no' }}</dd>
+    {% set usage = cycle.usage() %}
+    <dt>Cost</dt>
+    <dd>
+      {{ usage.requests }} requests, {{ usage.total_tokens }} tokens,
+      {{ '$%.4f'|format(usage.usd) }}
+    </dd>
+  </dl>
+
+  <section>
+    <h2>Stages</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Stage</th>
+          <th>Status</th>
+          <th>Summary</th>
+          <th>Seconds</th>
+          <th>Output</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for record in cycle.stages %}
+          <tr class="status-{{ record.status }}">
+            <td>{{ record.stage }}</td>
+            <td>{{ record.status }}</td>
+            <td>{{ record.error or record.summary }}</td>
+            <td>{{ '%.1f'|format(record.elapsed_seconds()) if record.elapsed_seconds() is not none else '' }}</td>
+            <td>
+              {% for label in record.blob_keys | sort %}
+                <code>{{ label }}</code>{% if not loop.last %}, {% endif %}
+              {% endfor %}
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="5">No stage has run yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Scorecards</h2>
+    <p class="note">
+      Observe records under its own cycle id, so its councils never overwrite what Improve
+      wrote. That is why two rows appear here rather than one.
+    </p>
+    <table>
+      <thead>
+        <tr>
+          <th>Stage</th>
+          <th>Targets</th>
+          <th>Quorum at level {{ pass_level }}</th>
+          <th>Mean score</th>
+          <th>Blocking failures</th>
+          <th>Fresh</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for name, card in [('improve', improve), ('observe', observe)] %}
+          <tr>
+            <td>{{ name }}</td>
+            {% if card %}
+              <td>{{ card.scores | length }}</td>
+              <td>{{ '%.2f'|format(card.quorum(pass_level)) }}</td>
+              <td>{{ '%.1f'|format(card.mean_score()) }}</td>
+              <td>{{ card.blocking_failures() | length }}</td>
+              <td>{{ 'yes' if card.is_fresh() else 'no' }}</td>
+            {% else %}
+              <td colspan="5">that stage recorded no verdict</td>
+            {% endif %}
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Plan</h2>
+    {% if plan %}
+      <p class="reason">{{ plan.rationale }}</p>
+      <ol class="steps">
+        {% for step in plan.steps %}
+          <li>
+            <strong>{{ step.id }}</strong> &mdash; {{ step.intent }}
+            <span class="tag">risk {{ step.risk }}</span>
+            {% if step.targets %}
+              <div class="meta">
+                advances
+                {% for target_id in step.targets %}
+                  <a href="{{ url_for('targets.detail', target_id=target_id) }}">{{ target_id }}</a>{% if not loop.last %}, {% endif %}
+                {% endfor %}
+              </div>
+            {% endif %}
+            {% if step.acceptance %}
+              <ul class="acceptance">
+                {% for line in step.acceptance %}<li>{{ line }}</li>{% endfor %}
+              </ul>
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ol>
+    {% else %}
+      <p>The Plan stage recorded no plan.</p>
+    {% endif %}
+  </section>
+
+  <section>
+    <h2>Verdicts from Improve</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Target</th>
+          <th>Level</th>
+          <th>Status</th>
+          <th>Direction</th>
+          <th>Spread round 1</th>
+          <th>Spread final</th>
+          <th>Cached</th>
+          <th>Council</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for verdict in verdicts %}
+          <tr class="status-{{ verdict.status }}">
+            <td><a href="{{ url_for('targets.detail', target_id=verdict.target_id) }}">{{ verdict.target_id }}</a></td>
+            <td>{{ verdict.level }}</td>
+            <td>{{ verdict.status }}</td>
+            <td>{{ verdict.direction }}</td>
+            <td>{{ '%.2f'|format(verdict.spread_r1) }}</td>
+            <td>{{ '%.2f'|format(verdict.spread_final) }}</td>
+            <td>{{ 'yes' if verdict.cached else 'no' }}</td>
+            <td><a href="{{ url_for('councils.detail', council_id=verdict.council_id) }}">{{ verdict.council_id }}</a></td>
+          </tr>
+        {% else %}
+          <tr><td colspan="8">The Improve stage recorded no verdict.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+{% endblock %}

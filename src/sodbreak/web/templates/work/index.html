@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block title %}Work{% endblock %}
+{% block heading %}Work queue{% endblock %}
+
+{% block content %}
+  <p class="lead">
+    Jira supplies the work and the record store holds the claim. A lease stops two workers
+    from running one issue, and it carries a timeout, so a crashed worker releases its
+    issue.
+  </p>
+
+  <nav class="filters">
+    <a href="{{ url_for('work.index') }}" class="{{ 'on' if not status }}">every status</a>
+    {% for value in statuses %}
+      <a href="{{ url_for('work.index', status=value.value) }}"
+         class="{{ 'on' if status == value }}">{{ value }}</a>
+    {% endfor %}
+  </nav>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Issue</th>
+        <th>Summary</th>
+        <th>Status</th>
+        <th>Jira status</th>
+        <th>Lease</th>
+        <th>Branch</th>
+        <th>Cycles</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in items %}
+        <tr class="status-{{ item.status }}">
+          <td><a href="{{ url_for('work.detail', issue_key=item.key) }}">{{ item.key }}</a></td>
+          <td>{{ item.summary }}</td>
+          <td>{{ item.status }}</td>
+          <td>{{ item.jira_status or 'not recorded' }}</td>
+          <td>
+            {% if item.lease %}
+              {{ item.lease.owner }} holds it for
+              {{ '%.0f'|format(item.lease.seconds_left(now)) }} seconds
+            {% else %}
+              free
+            {% endif %}
+          </td>
+          <td>{{ item.branch or '' }}</td>
+          <td>{{ item.cycle_ids | length }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="7">The queue holds no item with that status.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+{% endblock %}
