@@ -1,0 +1,10 @@
+# The tools `make docs` needs to render diagrams, on top of mise.toml: MISE_ENV=docs loads both, and the
+# Dockerfile's docs stage loads this file alone. mise.docs.lock records each download's checksum; regenerate it
+# with `make tools-lock` after a change here. Graphviz (for PlantUML's class and component diagrams) isn't
+# packaged for mise: brew install graphviz, or apt in the Dockerfile.
+[tools]
+java = "temurin-21.0.13+9.0.LTS" # runs PlantUML
+# The jar, not the native builds: those skip macos-x64. docs/conf.py runs it with `java -jar`.
+"github:plantuml/plantuml" = { version = "1.2026.10", asset_pattern = "plantuml-[0-9]*[0-9].jar", bin = "plantuml.jar" }
+# Renders Mermaid in Rust, with no browser or Node. docs/conf.py runs its mmdc-compatible subcommand.
+"github:Latias94/merman" = { version = "0.12.0", bin = "merman-cli" }

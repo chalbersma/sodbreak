@@ -1,0 +1,61 @@
+# Command line tools
+
+One console script holds every command.
+
+```{argparse}
+:module: sodbreak.cli.main
+:func: get_argparse
+:prog: sodbreak
+```
+
+## How the help output stays readable
+
+Every CLI module exposes one function with this shape.
+
+```python
+def get_argparse(color: bool = False, prog: str = "sodbreak-council") -> argparse.ArgumentParser:
+    """Build the parser for the council command.
+
+    :param color: Color the help output. sphinx-argparse relies on the ``False`` default.
+    :param prog: The program name that the help output shows.
+    :returns: The configured parser.
+    """
+    parser = argparse.ArgumentParser(prog=prog, description="...", color=color)
+    parser.add_argument(...)
+    return parser
+
+
+def main() -> int:
+    parser = get_argparse(color=True)
+    ...
+```
+
+Two callers use the function, and they want different output.
+
+1. `sphinx-argparse` calls it with the defaults. `color=False` then keeps this page readable,
+   because an ANSI escape sequence in a help string renders as noise.
+2. `main` calls it with `color=True`. A person who runs `--help` in a terminal gets a colored
+   message.
+
+The `color` keyword arrived in `argparse` in Python 3.14, which is why 3.14 is the floor for
+this project rather than a preference.
+
+## Adding a command
+
+Two edits, in two files.
+
+1. Write a module beside `src/sodbreak/cli/main.py`. Give it `add_arguments(parser)` and
+   `get_argparse(color=False, prog=...)`.
+2. Add one `Subcommand` entry to `SUBCOMMANDS` in `sodbreak.cli.main`.
+
+The dispatcher imports a subcommand module only when the parser builds, and it builds every
+subparser from `add_arguments`. So the arguments stay defined once and `sphinx-argparse` can
+read each command on its own.
+
+## sodbreak config
+
+```{argparse}
+:module: sodbreak.cli.config_cmd
+:func: get_argparse
+:prog: sodbreak config
+```

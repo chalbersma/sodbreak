@@ -1,0 +1,571 @@
+"""Configuration for sodbreak.
+
+Three sources supply a value. A TOML file holds the defaults. The environment overrides
+the file. A keyword argument overrides both. This order lets the Helm chart set everything
+through a ConfigMap and a Secret, and it lets a test override one field.
+
+Every environment variable carries the ``SODBREAK_`` prefix. A nested field uses a double
+underscore, so ``SODBREAK_COUNCIL__DEFAULT__MEMBERS=7`` sets the default council size.
+
+Secrets never enter the TOML file. :class:`SecretDeniedTomlSource` drops a secret key if a
+file supplies one, so a committed configuration file cannot carry a credential. Read
+secrets from the environment, which `direnv` populates from an uncommitted ``.envrc``.
+
+:var DEFAULT_CONFIG_PATHS: The files :func:`load_settings` reads when the caller names none.
+"""
+
+from __future__ import annotations
+
+import enum
+import itertools
+import os
+from pathlib import Path
+from typing import Any, ClassVar
+
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+    TomlConfigSettingsSource,
+)
+
+# autodoc documents the names listed here and nothing else. Without the list it would also
+# document every imported name, such as pydantic's Field, and then try to resolve that
+# library's own forward references. That fails and raises a warning, which fails the docs
+# build. So this list is load bearing, not decoration.
+__all__ = [
+    "DEFAULT_CONFIG_PATHS",
+    "SECRET_FIELD_NAMES",
+    "ActSettings",
+    "Aggregator",
+    "BudgetSettings",
+    "CouncilShape",
+    "ElectionStrategy",
+    "ForgeSettings",
+    "GoldenSettings",
+    "JiraSettings",
+    "LoggingSettings",
+    "PermissionsMode",
+    "ProjectSettings",
+    "Sandbox",
+    "SecretDeniedTomlSource",
+    "Settings",
+    "StorageSettings",
+    "WebSettings",
+    "default_config_paths",
+    "load_settings",
+]
+
+#: Files that supply defaults, in increasing order of precedence.
+DEFAULT_CONFIG_PATHS: tuple[Path, ...] = (
+    Path("config/sodbreak.toml"),
+    Path("sodbreak.toml"),
+)
+
+#: Field names that a TOML file must never supply. See :class:`SecretDeniedTomlSource`.
+SECRET_FIELD_NAMES: frozenset[str] = frozenset(
+    {
+        "jira_user",
+        "jira_token",
+        "github_token",
+        "bitbucket_token",
+        "web_secret_key",
+    }
+)
+
+
+class Aggregator(enum.StrEnum):
+    """How a council turns a set of ballots into one recorded score.
+
+    ``MEDIAN`` is the default because a president is one sample, and one sample adds
+    variance for nothing. The sweep tool measures both against the golden set, so the
+    data settles which one a project should use.
+    """
+
+    MEDIAN = "median"
+    PRESIDENT = "president"
+
+
+class ElectionStrategy(enum.StrEnum):
+    """How a council picks the member that writes the final rationale."""
+
+    PLURALITY = "plurality"
+    MEDIAN_BALLOT = "median_ballot"
+    HIGHEST_CONFIDENCE = "highest_confidence"
+    ROTATING = "rotating"
+
+
+class Sandbox(enum.StrEnum):
+    """Which workspace capability the Act stage uses.
+
+    ``LOCAL`` runs with no isolation. It exists for a test and for a trusted repository
+    only. The harness documentation states that its own allowlists are not a security
+    boundary, so an unattended run against untrusted input uses ``DOCKER`` or
+    ``KUBERNETES``.
+    """
+
+    DOCKER = "docker"
+    KUBERNETES = "kubernetes"
+    LOCAL = "local"
+
+
+class PermissionsMode(enum.StrEnum):
+    """How the Act stage handles a command that needs approval."""
+
+    FULL = "full"
+    AUTO = "auto"
+    READ_ONLY = "read-only"
+
+
+class ProjectSettings(BaseModel):
+    """The project under development, and the rule that raises its maturity.
+
+    A target becomes active when its ``maturity`` value is at or below
+    :attr:`maturity`. So a project at maturity 1 scores against a handful of targets,
+    which keeps the first cycles cheap.
+
+    The promotion rule is a quorum with hysteresis, not a unanimity requirement. A
+    unanimity requirement lets one hard target freeze the project forever.
+    """
+
+    id: str = "sodbreak"
+    maturity: int = Field(default=1, ge=1, le=10)
+    pass_level: int = Field(
+        default=4,
+        ge=1,
+        le=5,
+        description="The rubric level that counts as a pass.",
+    )
+    promote_quorum: float = Field(
+        default=0.9,
+        ge=0.0,
+        le=1.0,
+        description="Share of active targets that must pass before maturity may rise.",
+    )
+    promote_cycles: int = Field(
+        default=2,
+        ge=1,
+        description="Consecutive cycles that must meet the quorum.",
+    )
+    promote_blocking_fail: int = Field(
+        default=0,
+        ge=0,
+        description="Targets in outright FAIL that block a promotion whatever the quorum says.",
+    )
+    promote_confirm: bool = Field(
+        default=True,
+        description="Raise a proposal for a human instead of promoting automatically.",
+    )
+    demote_cycles: int = Field(
+        default=3,
+        ge=1,
+        description="Consecutive cycles below the quorum that raise a demotion proposal.",
+    )
+
+
+class CouncilShape(BaseModel):
+    """One council shape. This is the thing the central experiment varies.
+
+    The member count, the round count, the election strategy, the aggregator, and the
+    model mix are all configuration. No shape is hard coded anywhere, because the right
+    shape is unknown and ``sodbreak council sweep`` has to be able to vary it.
+    """
+
+    members: int = Field(default=5, ge=1)
+    rounds: int = Field(default=2, ge=1)
+    election: ElectionStrategy = ElectionStrategy.PLURALITY
+    aggregator: Aggregator = Aggregator.MEDIAN
+    control_member: bool = Field(
+        default=True,
+        description="Hold one member out of the discussion, to measure what the discussion did.",
+    )
+    cache_verdicts: bool = Field(
+        default=True,
+        description="Skip a council when the evidence hash matches the last verdict.",
+    )
+    model_mix: list[str] = Field(
+        default_factory=lambda: [
+            "councilor.fast",
+            "councilor.fast",
+            "councilor.deep",
+            "councilor.deep",
+            "councilor.contrarian",
+        ],
+        description="Role names from the [models] table. The list cycles to fill `members`.",
+    )
+
+    @field_validator("model_mix")
+    @classmethod
+    def _mix_is_not_empty(cls, value: list[str]) -> list[str]:
+        """Reject an empty model mix.
+
+        An empty mix would leave the member builder with no role to resolve, and the
+        failure would appear deep inside a council run rather than at startup.
+
+        :param value: The configured role names.
+        :raises ValueError: The list is empty.
+        :returns: The unchanged list.
+        """
+        if not value:
+            raise ValueError("model_mix must name at least one role from the [models] table")
+        return value
+
+    @model_validator(mode="after")
+    def _control_member_needs_a_quorum(self) -> CouncilShape:
+        """Reject a control member on a council too small to have one.
+
+        A control member skips the discussion. With one member there is no discussion to
+        skip, so the flag would silently do nothing.
+
+        :raises ValueError: The council holds fewer than two members.
+        :returns: The unchanged model.
+        """
+        if self.control_member and self.members < 2:
+            raise ValueError("control_member needs at least 2 members")
+        return self
+
+    def roles(self) -> list[str]:
+        """Return one role name per member.
+
+        The model mix cycles when it is shorter than the member count. This lets a sweep
+        vary the member count without rewriting the mix for every step of the grid.
+
+        :returns: Exactly :attr:`members` role names.
+        """
+        return list(itertools.islice(itertools.cycle(self.model_mix), self.members))
+
+    def discussion_members(self) -> int:
+        """Return how many members take part in the discussion rounds.
+
+        :returns: The member count, less one when a control member is held out.
+        """
+        return self.members - 1 if self.control_member else self.members
+
+
+class JiraSettings(BaseModel):
+    """The Jira work queue.
+
+    The JQL query is configuration because the queue is a filter over an existing board.
+    A project that marks work ready with a label needs a different query than one that
+    uses a status.
+    """
+
+    url: str = ""
+    project_key: str = "SOD"
+    jql: str = "project = SOD AND status = 'Ready for Agent' ORDER BY priority DESC"
+    lease_seconds: int = Field(default=3600, ge=60)
+    page_size: int = Field(default=50, ge=1, le=100)
+    comment_on_question: bool = Field(
+        default=True,
+        description="Post a Jira comment when the loop needs a human answer.",
+    )
+
+
+class ActSettings(BaseModel):
+    """The Act stage sandbox and its command allowlist.
+
+    :attr:`allowed_commands` matches the first token of a command only. The harness
+    splits a compound command on ``;``, ``&&``, ``||``, ``|``, and ``&`` before it
+    matches. A command holding ``$``, a backtick, a brace, a subshell, or a heredoc gets
+    no allowlist coverage at all. So the allowlist is one layer, and the container
+    sandbox is the boundary.
+    """
+
+    sandbox: Sandbox = Sandbox.DOCKER
+    allowed_commands: list[str] = Field(
+        default_factory=lambda: ["git", "python", "uv", "pytest", "ruff", "make"]
+    )
+    permissions_mode: PermissionsMode = PermissionsMode.AUTO
+    shell_timeout: float = Field(default=120.0, gt=0.0)
+    container_image: str = "python:3.14-slim-trixie"
+    working_dir: str = "/work"
+    sub_agents: bool = Field(
+        default=False,
+        description="Off by default. A sub agent bypasses Permissions without shared wiring.",
+    )
+
+    @model_validator(mode="after")
+    def _allowlist_is_not_empty(self) -> ActSettings:
+        """Reject an empty command allowlist.
+
+        An empty list does not mean "allow nothing" in the harness. It selects
+        allow-everything mode. So an empty list here is almost always a mistake, and a
+        silent one.
+
+        :raises ValueError: The allowlist is empty.
+        :returns: The unchanged model.
+        """
+        if not self.allowed_commands:
+            raise ValueError(
+                "act.allowed_commands must not be empty: the harness reads an empty "
+                "allowlist as allow-all, not as deny-all"
+            )
+        return self
+
+
+class BudgetSettings(BaseModel):
+    """Spend and step ceilings.
+
+    The ``act_*`` values map onto harness ``UsageLimits`` fields, so the harness enforces
+    them inside one run. The ``max_cycle_*`` values span several runs, which the harness
+    cannot see, so :mod:`sodbreak.loop.budget` enforces those itself.
+
+    Note that ``UsageLimits.request_limit`` defaults to 50 even when a caller passes
+    nothing. :attr:`act_request_limit` therefore sets it on purpose.
+    """
+
+    max_cycle_tokens: int = Field(default=2_000_000, gt=0)
+    max_cycle_usd: float = Field(default=25.0, gt=0.0)
+    max_act_runs: int = Field(default=3, ge=1)
+    act_request_limit: int = Field(default=200, gt=0)
+    act_tool_calls_limit: int = Field(default=400, gt=0)
+    act_run_usd: float = Field(default=5.0, gt=0.0)
+    council_run_usd: float = Field(default=2.0, gt=0.0)
+
+
+class StorageSettings(BaseModel):
+    """The DynamoDB table and the object store bucket.
+
+    No endpoint URL appears here. boto3 reads ``AWS_ENDPOINT_URL_DYNAMODB`` and
+    ``AWS_ENDPOINT_URL_S3`` from the environment, and the Helm chart sets them on the
+    local path only. So the application code is identical locally and in the cloud.
+    """
+
+    backend: str = Field(default="dynamo", description="dynamo | memory")
+    table_name: str = "sodbreak"
+    bucket: str = "sodbreak-artifacts"
+    region: str = "us-east-1"
+    status_index: str = "gsi_status"
+
+
+class WebSettings(BaseModel):
+    """The Flask application and the API."""
+
+    host: str = "127.0.0.1"
+    port: int = Field(default=8000, ge=1, le=65535)
+    api_prefix: str = "/api/v1"
+    api_title: str = "sodbreak"
+    api_version: str = "v1"
+    openapi_version: str = "3.1.0"
+    debug: bool = False
+
+
+class ForgeSettings(BaseModel):
+    """The git forge that holds the repository under development."""
+
+    kind: str = Field(default="github", description="github | bitbucket")
+    base_url: str = ""
+    org: str = ""
+    repo: str = ""
+    default_branch: str = "main"
+    branch_prefix: str = "sodbreak/"
+    mirror_root: Path = Path("var/mirrors")
+
+
+class LoggingSettings(BaseModel):
+    """Log output. JSON by default, because a cluster ships JSON."""
+
+    level: str = "INFO"
+    # Named json_output rather than json, because a field named json shadows a
+    # BaseModel attribute and pydantic warns about it.
+    json_output: bool = True
+
+
+class GoldenSettings(BaseModel):
+    """The labeled cases that give the council experiment its ground truth.
+
+    :attr:`require_reviewed` is the review gate. While any case carries
+    ``reviewed: false`` the sweep prints its table with a warning banner and writes no
+    result file. This keeps an unreviewed label from quietly becoming the benchmark.
+    """
+
+    root: Path = Path("tests/golden")
+    require_reviewed: bool = True
+
+
+class SecretDeniedTomlSource(TomlConfigSettingsSource):
+    """A TOML settings source that refuses to supply a secret.
+
+    A configuration file belongs in git. A credential does not. So this source drops any
+    key in :data:`SECRET_FIELD_NAMES` rather than trusting a reviewer to notice one.
+    Read secrets from the environment instead.
+    """
+
+    def __call__(self) -> dict[str, Any]:
+        """Read the TOML file and remove every denied key.
+
+        :returns: The file contents, with no secret field.
+        """
+        data = super().__call__()
+        for name in SECRET_FIELD_NAMES:
+            data.pop(name, None)
+        return data
+
+
+class Settings(BaseSettings):
+    """The resolved configuration for one sodbreak process.
+
+    Build this with :func:`load_settings` rather than calling the constructor, because
+    the helper wires the TOML source to the right path.
+
+    :ivar project: The project under development and its promotion rule.
+    :ivar council: Named council shapes. ``default`` scores targets. ``meta`` writes plans.
+    :ivar models: A role name mapped to a pydantic-ai model string.
+    """
+
+    model_config: ClassVar[SettingsConfigDict] = SettingsConfigDict(
+        env_prefix="SODBREAK_",
+        env_nested_delimiter="__",
+        extra="ignore",
+        toml_file=DEFAULT_CONFIG_PATHS,
+        nested_model_default_partial_update=True,
+    )
+
+    project: ProjectSettings = Field(default_factory=ProjectSettings)
+    council: dict[str, CouncilShape] = Field(
+        default_factory=lambda: {
+            "default": CouncilShape(),
+            "meta": CouncilShape(
+                members=3,
+                rounds=2,
+                election=ElectionStrategy.MEDIAN_BALLOT,
+                aggregator=Aggregator.PRESIDENT,
+                control_member=False,
+                model_mix=["planner.deep", "planner.deep", "planner.contrarian"],
+            ),
+        }
+    )
+    models: dict[str, str] = Field(
+        default_factory=lambda: {
+            "councilor.fast": "fireworks:llama-v3p3-70b-instruct",
+            "councilor.deep": "fireworks:deepseek-v3",
+            "councilor.contrarian": "anthropic:claude-sonnet-5",
+            "planner.deep": "anthropic:claude-opus-5-5",
+            "planner.contrarian": "fireworks:deepseek-v3",
+            "actor": "anthropic:claude-opus-5-5",
+            "evidence": "anthropic:claude-sonnet-5",
+        }
+    )
+    jira: JiraSettings = Field(default_factory=JiraSettings)
+    forge: ForgeSettings = Field(default_factory=ForgeSettings)
+    act: ActSettings = Field(default_factory=ActSettings)
+    budget: BudgetSettings = Field(default_factory=BudgetSettings)
+    storage: StorageSettings = Field(default_factory=StorageSettings)
+    web: WebSettings = Field(default_factory=WebSettings)
+    logs: LoggingSettings = Field(default_factory=LoggingSettings)
+    golden: GoldenSettings = Field(default_factory=GoldenSettings)
+    targets_root: Path = Path("src/sodbreak/targets/library")
+
+    # Secrets. These read from the environment only. SecretDeniedTomlSource drops them
+    # from a TOML file, and SecretStr keeps them out of a repr or a log line.
+    jira_user: SecretStr | None = None
+    jira_token: SecretStr | None = None
+    github_token: SecretStr | None = None
+    bitbucket_token: SecretStr | None = None
+    web_secret_key: SecretStr | None = None
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,  # noqa: ARG003 - required by the base class
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Order the configuration sources.
+
+        A keyword argument wins. The environment comes next. The TOML file supplies the
+        defaults. The dotenv source is absent on purpose: ``.envrc`` is a `direnv` file
+        rather than a dotenv file, and this process reads the environment that `direnv`
+        already populated.
+
+        :param settings_cls: The settings class under construction.
+        :param init_settings: Values the caller passed to the constructor.
+        :param env_settings: Values from the environment.
+        :param dotenv_settings: Unused. Listed because the base class passes it.
+        :param file_secret_settings: Values from a secrets directory, such as a mounted volume.
+        :returns: The sources, highest precedence first.
+        """
+        return (
+            init_settings,
+            env_settings,
+            file_secret_settings,
+            SecretDeniedTomlSource(settings_cls),
+        )
+
+    def council_shape(self, name: str = "default") -> CouncilShape:
+        """Return one named council shape.
+
+        :param name: The key under ``[council]``, such as ``default`` or ``meta``.
+        :raises KeyError: No shape carries that name.
+        :returns: The shape.
+        """
+        try:
+            return self.council[name]
+        except KeyError as exc:
+            known = ", ".join(sorted(self.council)) or "none"
+            raise KeyError(f"no council shape named {name!r}. Configured shapes: {known}") from exc
+
+    def model_for_role(self, role: str) -> str:
+        """Resolve a council role name to a pydantic-ai model string.
+
+        Council code names a role and never a model. One table then swaps the whole mix,
+        which is what makes a sweep cheap to run.
+
+        :param role: A key from the ``[models]`` table, such as ``councilor.fast``.
+        :raises KeyError: The table holds no such role.
+        :returns: A pydantic-ai model string, such as ``anthropic:claude-sonnet-5``.
+        """
+        try:
+            return self.models[role]
+        except KeyError as exc:
+            known = ", ".join(sorted(self.models)) or "none"
+            raise KeyError(f"no model configured for role {role!r}. Known roles: {known}") from exc
+
+    def redacted(self) -> dict[str, Any]:
+        """Return the settings as a dictionary with every secret masked.
+
+        ``sodbreak config show`` prints this. A secret renders as ``**********`` when it
+        holds a value, and as ``null`` when it does not, so an operator can tell a set
+        secret from an unset one without seeing either.
+
+        :returns: A JSON ready dictionary holding no credential.
+        """
+        return self.model_dump(mode="json")
+
+
+def default_config_paths() -> tuple[Path, ...]:
+    """Return the TOML files that supply defaults.
+
+    ``SODBREAK_CONFIG_FILE`` replaces the list when it holds a value. This gives the
+    Helm chart one variable to point at a mounted ConfigMap.
+
+    :returns: The candidate paths, in increasing order of precedence.
+    """
+    override = os.environ.get("SODBREAK_CONFIG_FILE")
+    if override:
+        return (Path(override),)
+    return DEFAULT_CONFIG_PATHS
+
+
+def load_settings(config_file: Path | str | None = None, **overrides: Any) -> Settings:
+    """Build the settings for this process.
+
+    :param config_file: A TOML file to read instead of :func:`default_config_paths`.
+    :param overrides: Values that beat both the file and the environment. Tests use these.
+    :returns: The resolved settings.
+
+    .. note::
+       A missing TOML file is not an error. Every field carries a default, so sodbreak
+       runs with no configuration file at all.
+    """
+    paths: tuple[Path, ...] = (Path(config_file),) if config_file else default_config_paths()
+
+    class _ScopedSettings(Settings):
+        model_config: ClassVar[SettingsConfigDict] = SettingsConfigDict(
+            **{**Settings.model_config, "toml_file": paths}
+        )
+
+    return _ScopedSettings(**overrides)

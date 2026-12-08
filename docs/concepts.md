@@ -1,0 +1,115 @@
+# Concepts
+
+This page is a glossary, and it is binding. One word means one thing across the code, the
+documentation, and the log records. A synonym in a log field would break a query, and a
+synonym in a prompt would confuse a council.
+
+## The vocabulary
+
+target
+: A markdown policy file with YAML frontmatter. The frontmatter carries the metadata and
+  the rubric. The body carries the guidance a council reads.
+
+maturity
+: An integer from 1 to 10. A target declares the maturity at which it starts to apply. A
+  project declares the maturity it currently holds.
+
+active target
+: A target whose own maturity value is at or below the project maturity. Only an active
+  target gets a council, so an early project scores against few targets.
+
+cycle
+: One pass of Improve, Plan, Act, and Observe.
+
+council
+: A set of members that scores one target.
+
+member
+: One model with one persona prompt. The model comes from a role name, never from a literal
+  model string in code.
+
+ballot
+: One member's rubric level, direction, and rationale for one target.
+
+rubric level
+: An integer from 1 to 5, drawn from the target file. Each level names the evidence that
+  justifies it.
+
+direction
+: One of `better`, `same`, or `worse`, judged against the previous verdict.
+
+control member
+: One member that votes in round one and then skips the discussion. Its final ballot shows
+  what the discussion did, at no extra model calls.
+
+president
+: The elected member that writes the final rationale and the recommendations.
+
+verdict
+: The council's recorded score, status, rationale, and recommendations for one target.
+
+dissent
+: A ballot that the verdict did not adopt. Every dissent goes to the log.
+
+scorecard
+: Every verdict from one stage of one cycle.
+
+meta council
+: The single council that writes the next plan. There is one per cycle, not one per target.
+
+evidence pack
+: The files, the search hits, and the command output that a council reads. One pack serves
+  a whole council, and it is content addressed.
+
+evidence hash
+: The content address of one evidence pack. A matching hash lets the engine reuse the last
+  verdict instead of re-deciding nothing.
+
+workspace
+: One git worktree for one Jira issue, cut from a bare mirror.
+
+forge
+: GitHub or Bitbucket.
+
+## Why a ballot asks for a level and not a number
+
+A ballot does not ask a model for a score from 0 to 100. Models calibrate absolute scales
+badly. They cluster in a narrow band, and a small code change moves the number more than the
+change deserves. A noisy primary measure would sink the experiment, because then every
+council comparison measures noise.
+
+So a ballot carries two judgments, and both are easier than a number.
+
+1. A rubric level, drawn from the target file. Each target defines five anchored levels, and
+   each anchor names the evidence that justifies it.
+2. A direction, judged against the previous verdict.
+
+A 0 to 100 score still exists, because a dashboard and a promotion rule want one number. It
+is derived from the level rather than asked for. Level one maps to 0. Level five maps to 100.
+
+## Why the recorded score is the median
+
+A president is one sample. Letting one member set the number throws away the other ballots
+and adds variance for nothing. So the recorded `council_score` is the median of the final
+round ballots.
+
+The president still writes the rationale and the recommendations, which is the thing a
+president is genuinely good at. The `president_score` sits beside the median as a separate
+field. The sweep tool then measures both aggregators against the golden set, so data settles
+which one a project should use.
+
+## Why disagreement is measured before the discussion
+
+Discussion makes models agree. Agreement is not accuracy. A council that talks itself into
+confident consensus produces a low spread and a wrong answer, which is the worst combination,
+because the low spread hides the problem.
+
+So the primary disagreement signal is the round one spread, taken before any member sees
+another ballot. The post-discussion spread goes to the record too, as a separate field. A
+large gap between them means the discussion moved people a long way, and that deserves a
+human look.
+
+## The council protocol
+
+```{plantuml} diags/council-protocol.puml
+```

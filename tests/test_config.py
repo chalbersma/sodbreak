@@ -1,0 +1,271 @@
+"""Tests for :mod:`sodbreak.config`.
+
+Four behaviours matter more than the rest, so each one gets its own test class.
+
+1. Precedence. A keyword argument beats the environment, and the environment beats the
+   TOML file.
+2. Secret handling. A TOML file cannot supply a secret, and a loaded secret never prints.
+3. Council shape. The member count, the mix cycling, and the control member rule drive
+   the central experiment, so a silent change to any of them would corrupt a sweep.
+4. Lookup errors. A missing role or a missing shape must name what does exist.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from sodbreak.config import (
+    DEFAULT_CONFIG_PATHS,
+    SECRET_FIELD_NAMES,
+    ActSettings,
+    Aggregator,
+    CouncilShape,
+    ElectionStrategy,
+    Sandbox,
+    Settings,
+    default_config_paths,
+    load_settings,
+)
+
+
+class TestDefaults:
+    """Every field carries a default, so sodbreak runs with no configuration file."""
+
+    def test_load_settings_needs_no_file(self, no_config_file: Path) -> None:
+        settings = load_settings()
+        assert settings.project.id == "sodbreak"
+        assert settings.project.maturity == 1
+        assert settings.storage.table_name == "sodbreak"
+        assert settings.logs.json_output is True
+
+    def test_the_two_shipped_council_shapes_exist(self, no_config_file: Path) -> None:
+        settings = load_settings()
+        assert settings.council_shape("default").members == 5
+        assert settings.council_shape("meta").aggregator is Aggregator.PRESIDENT
+
+    def test_the_meta_council_holds_no_control_member(self, no_config_file: Path) -> None:
+        """A plan is prose, so the meta council merges rather than measures a spread."""
+        assert load_settings().council_shape("meta").control_member is False
+
+    def test_a_missing_named_file_is_not_an_error(self, tmp_path: Path) -> None:
+        settings = load_settings(tmp_path / "absent.toml")
+        assert settings.project.id == "sodbreak"
+
+
+class TestPrecedence:
+    """A keyword argument beats the environment. The environment beats the file."""
+
+    def test_the_file_supplies_values(self, config_file: Path) -> None:
+        settings = load_settings(config_file)
+        assert settings.project.id == "fixture"
+        assert settings.project.maturity == 5
+        assert settings.storage.table_name == "fixture-table"
+        assert settings.logs.level == "WARNING"
+        assert settings.logs.json_output is False
+
+    def test_the_environment_beats_the_file(
+        self, config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SODBREAK_PROJECT__MATURITY", "7")
+        settings = load_settings(config_file)
+        assert settings.project.maturity == 7
+        assert settings.project.id == "fixture"
+
+    def test_a_keyword_argument_beats_the_environment(
+        self, config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SODBREAK_PROJECT__MATURITY", "7")
+        settings = load_settings(config_file, project={"id": "override", "maturity": 2})
+        assert settings.project.maturity == 2
+        assert settings.project.id == "override"
+
+    def test_a_nested_environment_variable_updates_one_field_only(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``nested_model_default_partial_update`` keeps the other fields of the model.
+
+        Without that setting, naming one nested field would reset every sibling field to
+        the model default. The promotion rule would then quietly change.
+        """
+        monkeypatch.setenv("SODBREAK_PROJECT__MATURITY", "4")
+        settings = load_settings()
+        assert settings.project.maturity == 4
+        assert settings.project.promote_quorum == 0.9
+        assert settings.project.promote_cycles == 2
+
+    def test_an_unknown_key_in_the_file_is_ignored(self, tmp_path: Path) -> None:
+        """``extra="ignore"`` means a stale key does not stop a process from starting."""
+        path = tmp_path / "sodbreak.toml"
+        path.write_text('retired_option = true\n[project]\nid = "x"\n', encoding="utf-8")
+        assert load_settings(path).project.id == "x"
+
+
+class TestConfigPaths:
+    """``SODBREAK_CONFIG_FILE`` gives the Helm chart one variable to point at a ConfigMap."""
+
+    def test_the_default_list_is_the_shipped_one(self, no_config_file: Path) -> None:
+        assert default_config_paths() == DEFAULT_CONFIG_PATHS
+
+    def test_the_environment_replaces_the_list(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SODBREAK_CONFIG_FILE", "/etc/sodbreak/config.toml")
+        assert default_config_paths() == (Path("/etc/sodbreak/config.toml"),)
+
+    def test_load_settings_reads_the_named_file(
+        self, config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SODBREAK_CONFIG_FILE", str(config_file))
+        assert load_settings().project.id == "fixture"
+
+
+class TestSecrets:
+    """A configuration file belongs in git. A credential does not."""
+
+    def test_a_toml_file_cannot_supply_a_secret(self, tmp_path: Path) -> None:
+        """This is the guard that matters most in this module.
+
+        A reviewer may miss a credential in a configuration file. The settings source
+        drops it, so the file cannot deliver one even when someone commits one.
+        """
+        path = tmp_path / "sodbreak.toml"
+        path.write_text(
+            'jira_token = "not-a-real-token"\n'
+            'github_token = "not-a-real-token"\n'
+            '[project]\nid = "guarded"\n',
+            encoding="utf-8",
+        )
+        settings = load_settings(path)
+        assert settings.project.id == "guarded"
+        assert settings.jira_token is None
+        assert settings.github_token is None
+
+    def test_every_named_secret_field_exists_on_the_model(self) -> None:
+        """A renamed field would silently leave the denylist pointing at nothing."""
+        assert set(Settings.model_fields) >= SECRET_FIELD_NAMES
+
+    def test_the_environment_supplies_a_secret(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SODBREAK_JIRA_TOKEN", "not-a-real-token")
+        settings = load_settings()
+        assert settings.jira_token is not None
+        assert settings.jira_token.get_secret_value() == "not-a-real-token"
+
+    def test_a_secret_does_not_print(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SODBREAK_JIRA_TOKEN", "not-a-real-token")
+        settings = load_settings()
+        assert "not-a-real-token" not in repr(settings)
+        assert "not-a-real-token" not in str(settings)
+
+    def test_redacted_masks_a_set_secret_and_keeps_an_unset_one_null(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An operator must be able to tell a set secret from an unset one."""
+        monkeypatch.setenv("SODBREAK_JIRA_TOKEN", "not-a-real-token")
+        payload = load_settings().redacted()
+        assert payload["jira_token"] == "**********"
+        assert payload["github_token"] is None
+
+    def test_redacted_holds_no_secret_value_anywhere(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import json
+
+        for name in sorted(SECRET_FIELD_NAMES):
+            monkeypatch.setenv(f"SODBREAK_{name.upper()}", f"not-a-real-{name}")
+        rendered = json.dumps(load_settings().redacted())
+        assert "not-a-real" not in rendered
+
+
+class TestCouncilShape:
+    """The shape drives the experiment, so each rule in it gets a test."""
+
+    def test_the_mix_cycles_to_fill_the_member_count(self) -> None:
+        """A sweep varies the member count without rewriting the mix for every step."""
+        shape = CouncilShape(members=7, model_mix=["a", "b", "c"])
+        assert shape.roles() == ["a", "b", "c", "a", "b", "c", "a"]
+
+    def test_the_mix_truncates_when_it_is_longer_than_the_council(self) -> None:
+        shape = CouncilShape(members=2, model_mix=["a", "b", "c", "d"])
+        assert shape.roles() == ["a", "b"]
+
+    def test_a_control_member_leaves_the_discussion_one_short(self) -> None:
+        assert CouncilShape(members=5, control_member=True).discussion_members() == 4
+
+    def test_no_control_member_means_every_member_discusses(self) -> None:
+        assert CouncilShape(members=5, control_member=False).discussion_members() == 5
+
+    def test_an_empty_mix_is_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="at least one role"):
+            CouncilShape(model_mix=[])
+
+    def test_a_control_member_needs_a_second_member(self) -> None:
+        with pytest.raises(ValidationError, match="at least 2 members"):
+            CouncilShape(members=1, control_member=True)
+
+    def test_one_member_is_allowed_without_a_control(self) -> None:
+        assert CouncilShape(members=1, control_member=False).roles() != []
+
+    @pytest.mark.parametrize("members", [0, -1])
+    def test_a_council_needs_a_member(self, members: int) -> None:
+        with pytest.raises(ValidationError):
+            CouncilShape(members=members, control_member=False)
+
+    def test_the_strategy_names_parse_from_strings(self) -> None:
+        """The TOML file carries strings, so the enum values are part of the contract."""
+        shape = CouncilShape(election="median_ballot", aggregator="president")
+        assert shape.election is ElectionStrategy.MEDIAN_BALLOT
+        assert shape.aggregator is Aggregator.PRESIDENT
+
+    def test_a_shape_from_the_file_overrides_the_shipped_default(self, config_file: Path) -> None:
+        shape = load_settings(config_file).council_shape("default")
+        assert shape.members == 3
+        assert shape.rounds == 1
+        assert shape.aggregator is Aggregator.PRESIDENT
+        assert shape.model_mix == ["councilor.deep"]
+
+
+class TestActSettings:
+    """An empty allowlist reads as allow-all in the harness, so the model rejects one."""
+
+    def test_an_empty_allowlist_is_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="allow-all"):
+            ActSettings(allowed_commands=[])
+
+    def test_the_sandbox_defaults_to_a_container(self) -> None:
+        assert ActSettings().sandbox is Sandbox.DOCKER
+
+    def test_sub_agents_stay_off(self) -> None:
+        """A sub agent bypasses Permissions without shared capability wiring."""
+        assert ActSettings().sub_agents is False
+
+
+class TestLookups:
+    """A lookup failure must name what does exist, so the message is part of the contract."""
+
+    def test_an_unknown_shape_names_the_known_ones(self, no_config_file: Path) -> None:
+        settings = load_settings()
+        with pytest.raises(KeyError, match="default, meta"):
+            settings.council_shape("committee")
+
+    def test_a_role_resolves_to_a_model_string(self, no_config_file: Path) -> None:
+        assert load_settings().model_for_role("councilor.deep").startswith("fireworks:")
+
+    def test_an_unknown_role_names_the_known_ones(self, no_config_file: Path) -> None:
+        settings = load_settings()
+        with pytest.raises(KeyError, match=r"councilor\.fast"):
+            settings.model_for_role("councilor.imaginary")
+
+    def test_the_file_can_replace_the_model_table(self, config_file: Path) -> None:
+        assert load_settings(config_file).model_for_role("councilor.deep") == "test"
+
+    def test_every_shipped_mix_role_resolves(self, no_config_file: Path) -> None:
+        """A mix naming a role with no model would fail deep inside a council run."""
+        settings = load_settings()
+        for name in settings.council:
+            for role in settings.council_shape(name).roles():
+                assert settings.model_for_role(role)

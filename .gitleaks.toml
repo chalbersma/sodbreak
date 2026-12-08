@@ -1,0 +1,67 @@
+# gitleaks rules for sodbreak. The goal is simple: no secret reaches git.
+#
+# The pre-commit hook runs the gitleaks binary that mise installs, so a hook run and a
+# `make secrets` run use one version. `make secrets` scans the whole history. The hook scans
+# the staged changes only, which keeps a commit fast.
+#
+# This file extends the shipped default rules rather than replacing them. A custom rule below
+# covers a pattern the defaults miss.
+
+title = "sodbreak"
+
+[extend]
+# Keep every rule gitleaks ships, then add the ones below.
+useDefault = true
+
+# ---------------------------------------------------------------------------------------
+# Extra rules
+# ---------------------------------------------------------------------------------------
+
+[[rules]]
+id = "sodbreak-env-assignment"
+description = "A SODBREAK_ secret variable assigned a value in a tracked file"
+# Matches `SODBREAK_JIRA_TOKEN=something` but not `SODBREAK_JIRA_TOKEN=` on its own, which is
+# what .envrc.example carries. The example file documents names and holds no value.
+regex = '''(?i)\b(SODBREAK_(?:JIRA_TOKEN|JIRA_USER|GITHUB_TOKEN|BITBUCKET_TOKEN|WEB_SECRET_KEY))\s*=\s*["']?[^\s"'#]+'''
+tags = ["sodbreak", "env"]
+
+[[rules]]
+id = "sodbreak-provider-key"
+description = "A model provider API key assigned a value in a tracked file"
+regex = '''(?i)\b(ANTHROPIC_API_KEY|FIREWORKS_API_KEY|OPENAI_API_KEY|LITELLM_API_KEY)\s*=\s*["']?[^\s"'#]+'''
+tags = ["sodbreak", "llm"]
+
+[[rules]]
+id = "sodbreak-atlassian-token"
+description = "An Atlassian API token, which starts with a fixed prefix"
+regex = '''\bATATT3[A-Za-z0-9_\-=]{50,}'''
+tags = ["sodbreak", "jira"]
+
+# ---------------------------------------------------------------------------------------
+# Allowlist
+# ---------------------------------------------------------------------------------------
+# Every entry here needs a reason. An allowlist with no reason is how a real secret gets in.
+
+[[allowlists]]
+description = "The example env file documents variable names and holds no value"
+paths = ['''^\.envrc\.example$''']
+
+[[allowlists]]
+description = """
+Test fixtures and documentation use obviously fake credentials. moto needs a syntactically
+valid AWS key to build a client, and the standard fake key is the one every moto example uses.
+"""
+regexes = [
+  '''AKIAIOSFODNN7EXAMPLE''',
+  '''wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY''',
+  '''(?i)\b(testing|not-a-real|fake|dummy|placeholder|example|changeme|redacted)\b''',
+]
+
+[[allowlists]]
+description = "Lock files and build output hold hashes, not secrets"
+paths = [
+  '''uv\.lock$''',
+  '''mise\..*\.lock$''',
+  '''docs/_build/''',
+  '''\.venv/''',
+]

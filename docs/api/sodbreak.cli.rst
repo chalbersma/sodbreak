@@ -1,0 +1,17 @@
+sodbreak.cli package
+====================
+
+.. automodule:: sodbreak.cli
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
+Submodules
+----------
+
+.. toctree::
+   :maxdepth: 4
+
+   sodbreak.cli.common
+   sodbreak.cli.config_cmd
+   sodbreak.cli.main

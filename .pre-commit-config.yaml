@@ -1,0 +1,67 @@
+# Hooks that run before every commit. Install them once with `make hooks`.
+# Run them against the whole tree with `make precommit`.
+#
+# The gitleaks hook is first on purpose. A secret that reaches git stays in the history even
+# after a later commit removes it, so that check has to win before any other hook spends time.
+
+default_install_hook_types: [pre-commit, commit-msg]
+fail_fast: false
+
+repos:
+  # -------------------------------------------------------------------------------------
+  # Secrets. This one matters most.
+  # -------------------------------------------------------------------------------------
+  - repo: local
+    hooks:
+      - id: gitleaks
+        name: gitleaks (no secrets in git)
+        # Runs the binary mise installs, rather than downloading a second copy. So the hook
+        # and `make secrets` always agree on the version. mise.toml pins it.
+        entry: gitleaks protect --staged --config .gitleaks.toml --redact --verbose
+        language: system
+        pass_filenames: false
+        description: Scan the staged changes for a credential before the commit lands.
+
+  # -------------------------------------------------------------------------------------
+  # Python
+  # -------------------------------------------------------------------------------------
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      - id: ruff-check
+        args: [--fix]
+      - id: ruff-format
+
+  # -------------------------------------------------------------------------------------
+  # uv
+  # -------------------------------------------------------------------------------------
+  - repo: https://github.com/astral-sh/uv-pre-commit
+    rev: 0.13.10
+    hooks:
+      # Fails when pyproject.toml changed and uv.lock did not, so a dependency edit cannot
+      # reach main with a stale lock file.
+      - id: uv-lock
+
+  # -------------------------------------------------------------------------------------
+  # Files
+  # -------------------------------------------------------------------------------------
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-yaml
+        # The Helm chart templates are Go templates, not YAML, so the parser cannot read them.
+        exclude: ^deploy/helm/.*/templates/
+      - id: check-toml
+      - id: check-json
+      - id: check-added-large-files
+        args: [--maxkb=512]
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: detect-private-key
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      - id: mixed-line-ending
+        args: [--fix=lf]
+      - id: no-commit-to-branch
+        # A human reviews and merges every change. Nothing commits straight to main.
+        args: [--branch, main, --branch, master]
