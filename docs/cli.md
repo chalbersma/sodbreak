@@ -52,10 +52,25 @@ The dispatcher imports a subcommand module only when the parser builds, and it b
 subparser from `add_arguments`. So the arguments stay defined once and `sphinx-argparse` can
 read each command on its own.
 
+A new command also joins `ARGPARSE_MODULES` in `tests/test_cli.py`. That list drives the
+parametrized contract test, so a command that breaks the `color=False` default fails the test
+suite rather than `make docs`.
+
 ## sodbreak config
 
 ```{argparse}
 :module: sodbreak.cli.config_cmd
 :func: get_argparse
 :prog: sodbreak config
+```
+
+## sodbreak storage
+
+Both actions repeat safely, so a deployment hook runs `init` on every upgrade. See
+[storage](storage.md) for the key design and the local endpoint variables.
+
+```{argparse}
+:module: sodbreak.cli.storage_cmd
+:func: get_argparse
+:prog: sodbreak storage
 ```

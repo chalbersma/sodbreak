@@ -135,6 +135,16 @@ typehints_fully_qualified = False
 # for the warnings that signal a real mistake.
 nitpicky = False
 
+# A package __init__ re-exports the names its callers need, so `from sodbreak.storage import
+# StorageError` works. autodoc documents a name listed in __all__ whatever module defines it,
+# so the class gets two pages and the py domain reports two targets for one reference. Both
+# targets are correct, and both land on the same class.
+#
+# This suppression costs little, because `nitpicky` is already off. An unresolvable reference
+# is therefore silent with or without this line, and ambiguity is the only python reference
+# warning the build can raise. Drop the line if `nitpicky` ever turns on.
+suppress_warnings = ["ref.python"]
+
 intersphinx_mapping = {
     "python": ("https://docs.python.org/3", None),
     "pydantic": ("https://docs.pydantic.dev/latest/", None),
@@ -206,10 +216,13 @@ def _plantuml_command() -> str:
 plantuml = _plantuml_command()
 plantuml_output_format = "svg_img"
 
-# A PlantUML class or component diagram needs graphviz, which mise does not package. A
-# sequence diagram does not. So the diagrams in this build are Mermaid plus PlantUML
-# sequence diagrams, and nothing here needs graphviz. Install it with brew or apt before
-# adding a class diagram.
+# PlantUML 1.2026.10 lays out a class diagram with its bundled Smetana engine, so graphviz
+# is optional rather than required. I confirmed that by rendering docs/diags/dynamo-keys.puml
+# with GRAPHVIZ_DOT pointed at a path that does not exist. The diagram still built.
+#
+# Install graphviz anyway if a diagram ever lays out badly. Smetana is a port of the graphviz
+# layout, and it is close rather than identical. mise does not package graphviz, so that
+# install comes from apt or brew.
 
 # ---------------------------------------------------------------------------------------
 # HTML

@@ -27,6 +27,25 @@ Two Makefile targets wait on the chart: `make cluster-up` and `make deploy-local
 k3d. Two pre-commit hooks wait on those directories too: `cfn-lint` on the templates and
 `helm lint` on the chart.
 
+## Storage
+
+- Verify the record store against DynamoDB Local, not only against `moto`. `moto` emulates
+  the API and it does not share the engine. Two behaviors differ and the tests cannot see
+  either: point-in-time recovery and tagging are both absent from DynamoDB Local, and
+  `ensure()` requests neither for that reason. This check waits on the Helm chart, so it sits
+  in phase 7.
+- Replace the Jira lease with a conditional write on the `version` attribute.
+  `put_if_unchanged` already does the work, so the queue needs the call rather than new code.
+- Add a `sodbreak storage migrate` command. The payload is one JSON string attribute, so a
+  model that gains a required field needs a rewrite pass over the existing records. Nothing
+  needs this yet, because no record exists outside a test.
+- Consider a batch write path. `put` writes one item per call, which is fine for a verdict and
+  wasteful for twenty ballots. `batch_write_item` takes 25 items, and it needs retry handling
+  for the unprocessed items, which is why it is not in the first build.
+- Consider a TTL attribute on the ballot records. A sweep writes thousands of ballots, and the
+  transcript in the blob store already holds the readable copy. DynamoDB deletes an expired
+  item at no cost.
+
 ## Councils and the experiment
 
 - Add a replay mode that reruns a logged council against a new model mix. The transcript holds

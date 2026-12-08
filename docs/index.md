@@ -56,6 +56,7 @@ Observe
 
 concepts
 configuration
+storage
 experiment
 cli
 development

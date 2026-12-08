@@ -15,3 +15,4 @@ Submodules
    sodbreak.cli.common
    sodbreak.cli.config_cmd
    sodbreak.cli.main
+   sodbreak.cli.storage_cmd

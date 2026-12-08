@@ -52,6 +52,11 @@ SUBCOMMANDS: tuple[Subcommand, ...] = (
         module="config_cmd",
         help="Show the configuration this process resolved, with every secret masked.",
     ),
+    Subcommand(
+        name="storage",
+        module="storage_cmd",
+        help="Create or inspect the record table and the blob bucket.",
+    ),
 )
 
 

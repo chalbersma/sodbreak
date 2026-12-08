@@ -1,0 +1,222 @@
+"""Rubric levels, compliance status, and the scorecard.
+
+A ballot picks a rubric level from 1 to 5 and a direction against the last verdict. It
+never picks a number from 0 to 100. Models calibrate absolute scales badly. They cluster
+in a narrow band, and a small code change swings the number more than the change deserves.
+A noisy primary measure would sink the council experiment, because every comparison would
+then measure noise.
+
+The 0 to 100 score stays in the data model, because the dashboard and the promotion rule
+want one number. :func:`level_to_score` derives it. Level 1 maps to 0 and level 5 maps
+to 100.
+
+:var MIN_LEVEL: The lowest rubric level.
+:var MAX_LEVEL: The highest rubric level.
+:var RUBRIC_LEVELS: Every valid rubric level, in order.
+"""
+
+from __future__ import annotations
+
+import enum
+from datetime import date
+
+from pydantic import BaseModel, Field, model_validator
+
+__all__ = [
+    "MAX_LEVEL",
+    "MIN_LEVEL",
+    "RUBRIC_LEVELS",
+    "ComplianceStatus",
+    "Direction",
+    "Exemption",
+    "Scorecard",
+    "TargetScore",
+    "level_to_score",
+    "score_to_level",
+]
+
+#: The lowest rubric level. A target at this level meets none of its intent.
+MIN_LEVEL = 1
+
+#: The highest rubric level. A target at this level fully meets its intent.
+MAX_LEVEL = 5
+
+#: Every valid rubric level, in order. A target file has to anchor all of them.
+RUBRIC_LEVELS: tuple[int, ...] = (1, 2, 3, 4, 5)
+
+
+class ComplianceStatus(enum.StrEnum):
+    """The outcome of scoring one target.
+
+    ``EXEMPT`` counts as a pass for the promotion quorum. That is what the exempt state is
+    for. An exemption carries an owner and an expiry, so it lapses rather than persists.
+    """
+
+    PASS = "pass"
+    FAIL = "fail"
+    EXEMPT = "exempt"
+
+
+class Direction(enum.StrEnum):
+    """How a target moved since the last verdict.
+
+    A relative judgment is far more reliable than an absolute one, and the loop needs the
+    direction more than it needs the level.
+    """
+
+    BETTER = "better"
+    SAME = "same"
+    WORSE = "worse"
+
+
+def level_to_score(level: int) -> int:
+    """Convert a rubric level to the 0 to 100 score the dashboard shows.
+
+    :param level: A rubric level from :data:`MIN_LEVEL` to :data:`MAX_LEVEL`.
+    :raises ValueError: The level sits outside the rubric range.
+    :returns: A score from 0 to 100.
+    """
+    if level not in RUBRIC_LEVELS:
+        raise ValueError(f"rubric level must be 1 to 5, got {level!r}")
+    return (level - MIN_LEVEL) * 25
+
+
+def score_to_level(score: float) -> int:
+    """Convert a 0 to 100 score back to the nearest rubric level.
+
+    The web UI needs this to render a stored score against the rubric anchors. The
+    conversion loses nothing, because every stored score came from a level.
+
+    :param score: A score from 0 to 100.
+    :raises ValueError: The score sits outside 0 to 100.
+    :returns: The nearest rubric level.
+    """
+    if not 0 <= score <= 100:
+        raise ValueError(f"score must be 0 to 100, got {score!r}")
+    return min(RUBRIC_LEVELS, key=lambda level: abs(level_to_score(level) - score))
+
+
+class Exemption(BaseModel):
+    """A recorded decision to let one target fail without blocking the project.
+
+    An exemption needs an owner and an expiry. Without those it is indistinguishable from
+    a silently ignored failure, which is how a compliance gate stops meaning anything.
+    """
+
+    reason: str = Field(min_length=1)
+    approved_by: str = Field(min_length=1)
+    until: date | None = Field(
+        default=None,
+        description="The last day the exemption applies. None means it never lapses.",
+    )
+
+    def is_active(self, today: date) -> bool:
+        """Report whether the exemption still applies.
+
+        :param today: The date to test against.
+        :returns: True while the exemption applies.
+        """
+        return self.until is None or today <= self.until
+
+
+class TargetScore(BaseModel):
+    """One target's standing, as the scorecard records it.
+
+    :ivar level: The rubric level the council settled on.
+    :ivar score: The derived 0 to 100 score. :func:`level_to_score` fills it.
+    """
+
+    target_id: str = Field(min_length=1)
+    level: int = Field(ge=MIN_LEVEL, le=MAX_LEVEL)
+    score: int = Field(default=0, ge=0, le=100)
+    status: ComplianceStatus = ComplianceStatus.FAIL
+    direction: Direction = Direction.SAME
+    cached: bool = Field(
+        default=False,
+        description="The verdict came from the cache, so it rests on no fresh judgment.",
+    )
+    exemption: Exemption | None = None
+
+    @model_validator(mode="after")
+    def _derive_the_score(self) -> TargetScore:
+        """Fill the derived score from the level.
+
+        The score is derived, never supplied. A caller that passes both could otherwise
+        store a score that contradicts its own level.
+
+        :returns: The model, with :attr:`score` consistent with :attr:`level`.
+        """
+        self.score = level_to_score(self.level)
+        return self
+
+
+class Scorecard(BaseModel):
+    """Every verdict from one cycle, plus the promotion arithmetic.
+
+    The promotion rule is a quorum with hysteresis, not a unanimity requirement. A
+    unanimity requirement lets one hard target freeze the project forever, and some
+    targets are hard for reasons outside the agent's reach.
+    """
+
+    cycle_id: str = Field(min_length=1)
+    project_id: str = Field(min_length=1)
+    maturity: int = Field(ge=1, le=10)
+    scores: list[TargetScore] = Field(default_factory=list)
+
+    def passing(self, pass_level: int) -> list[TargetScore]:
+        """Return the scores that count as a pass.
+
+        An exempt target counts as passing whatever its level, because that is what the
+        exempt state is for.
+
+        :param pass_level: The rubric level that counts as a pass.
+        :returns: The passing scores.
+        """
+        return [
+            score
+            for score in self.scores
+            if score.status is ComplianceStatus.EXEMPT or score.level >= pass_level
+        ]
+
+    def quorum(self, pass_level: int) -> float:
+        """Return the share of targets that pass, from 0.0 to 1.0.
+
+        :param pass_level: The rubric level that counts as a pass.
+        :returns: The passing share. An empty scorecard returns 0.0.
+        """
+        if not self.scores:
+            return 0.0
+        return len(self.passing(pass_level)) / len(self.scores)
+
+    def blocking_failures(self) -> list[TargetScore]:
+        """Return the targets in outright failure.
+
+        A quorum alone could hide a real problem, so these block a promotion whatever the
+        quorum says.
+
+        :returns: The scores whose status is ``FAIL``.
+        """
+        return [score for score in self.scores if score.status is ComplianceStatus.FAIL]
+
+    def fresh(self) -> list[TargetScore]:
+        """Return the scores that came from a fresh council run.
+
+        A cached verdict never counts toward a promotion streak, so promotion always rests
+        on a fresh judgment.
+
+        :returns: The scores that did not come from the cache.
+        """
+        return [score for score in self.scores if not score.cached]
+
+    def mean_score(self) -> float:
+        """Return the mean score across every target.
+
+        The dashboard plots the score per maturity band rather than one global average,
+        because raising maturity activates new targets that start low by definition. This
+        value exists for one band, not for the whole project.
+
+        :returns: The mean. An empty scorecard returns 0.0.
+        """
+        if not self.scores:
+            return 0.0
+        return sum(score.score for score in self.scores) / len(self.scores)

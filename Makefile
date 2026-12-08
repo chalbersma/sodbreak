@@ -85,7 +85,7 @@ check: lint test secrets ## Everything CI runs
 
 .PHONY: apidoc
 apidoc: ## Regenerate the autodoc stub pages under docs/api
-	$(UV) run sphinx-apidoc --force --separate --module-first \
+	$(UV) run sphinx-apidoc --force --separate --module-first --no-toc \
 		--output-dir docs/api src/sodbreak
 
 .PHONY: docs

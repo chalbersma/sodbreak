@@ -13,6 +13,8 @@ Subpackages
    :maxdepth: 4
 
    sodbreak.cli
+   sodbreak.models
+   sodbreak.storage
 
 Submodules
 ----------

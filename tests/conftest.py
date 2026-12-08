@@ -9,6 +9,11 @@ environment whatever the shell holds.
 
 Second, a test must not reach the network. No fixture here builds an HTTP client or a model
 client. Model calls use pydantic-ai ``TestModel``, and AWS calls use `moto`.
+
+:func:`mocked_aws` lives here rather than in one test module, because both the storage tests
+and the ``sodbreak storage`` command tests need it. A later phase needs it too.
+
+:var AWS_REGION: The region every mocked test runs in.
 """
 
 from __future__ import annotations
@@ -18,6 +23,10 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from moto import mock_aws
+
+#: The region every mocked AWS test runs in.
+AWS_REGION = "us-east-1"
 
 #: Environment prefixes that a test run must not inherit from the shell.
 _LEAKY_PREFIXES = (
@@ -46,6 +55,38 @@ def isolate_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
         if name.startswith(_LEAKY_PREFIXES) or name in _LEAKY_NAMES:
             monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def aws_credentials(monkeypatch: pytest.MonkeyPatch, isolate_environment: None) -> None:
+    """Set throwaway AWS credentials for `moto`.
+
+    :func:`isolate_environment` removes every ``AWS_`` variable, which is what stops a test
+    from reaching a real account. `moto` still needs a credential to exist, so this fixture
+    puts fake ones back. It names the isolation fixture, so the order is explicit rather
+    than incidental.
+
+    :param monkeypatch: The pytest environment patcher.
+    :param isolate_environment: The autouse isolation fixture, named for ordering.
+    """
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.setenv(name, "not-a-real-testing-credential")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", AWS_REGION)
+
+
+@pytest.fixture
+def mocked_aws(aws_credentials: None) -> Iterator[None]:
+    """Start `moto` for one test.
+
+    Every boto3 client built inside this fixture reaches the mock. A client built before it
+    would reach real AWS, which is why :mod:`sodbreak.storage.dynamo` and
+    :mod:`sodbreak.storage.blobs` build their clients lazily.
+
+    :param aws_credentials: The fake credentials, named for ordering.
+    :yields: Nothing. The mock stays up for the test body.
+    """
+    with mock_aws():
+        yield
 
 
 @pytest.fixture
