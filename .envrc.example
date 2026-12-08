@@ -37,6 +37,9 @@ export SODBREAK_GITHUB_TOKEN=
 export SODBREAK_BITBUCKET_TOKEN=
 # Bitbucket Data Center needs its base URL. Bitbucket Cloud and GitHub do not.
 export SODBREAK_FORGE__BASE_URL=
+# What git clones. Leave it empty to derive an HTTPS URL from the kind, org, and repo.
+# Point it at a local path to run a cycle against a scratch repository.
+export SODBREAK_FORGE__REPO_URL=
 
 # ---------------------------------------------------------------------------------------
 # The web application. Flask signs its session cookie and its CSRF token with this key.

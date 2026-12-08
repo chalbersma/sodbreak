@@ -15,6 +15,8 @@ Submodules
    sodbreak.cli.common
    sodbreak.cli.config_cmd
    sodbreak.cli.council_cmd
+   sodbreak.cli.cycle_cmd
    sodbreak.cli.main
    sodbreak.cli.storage_cmd
    sodbreak.cli.targets_cmd
+   sodbreak.cli.worker_cmd

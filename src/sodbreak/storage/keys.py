@@ -41,13 +41,18 @@ __all__ = [
     "cycle_key",
     "diff_blob_key",
     "evidence_blob_key",
+    "plan_blob_key",
     "plan_key",
     "project_key",
     "question_key",
+    "question_prefix",
+    "scorecard_blob_key",
     "stage_key",
+    "stage_prefix",
     "target_state_key",
     "transcript_blob_key",
     "verdict_key",
+    "verdict_prefix",
     "work_key",
 ]
 
@@ -104,6 +109,18 @@ def stage_key(cycle_id: str, index: int, stage: str) -> tuple[str, str]:
     return f"CYCLE{SEPARATOR}{cycle_id}", f"STAGE{SEPARATOR}{index:02d}{SEPARATOR}{stage}"
 
 
+def stage_prefix() -> str:
+    """Return the sort key prefix that selects stage records.
+
+    One query with this prefix returns every stage of one cycle, in run order. A resumed
+    cycle reads them back, because the stage records are the only durable account of what
+    already ran.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"STAGE{SEPARATOR}"
+
+
 def verdict_key(cycle_id: str, target_id: str) -> tuple[str, str]:
     """Return the key of one verdict.
 
@@ -112,6 +129,18 @@ def verdict_key(cycle_id: str, target_id: str) -> tuple[str, str]:
     :returns: The partition key and the sort key.
     """
     return f"CYCLE{SEPARATOR}{cycle_id}", f"VERDICT{SEPARATOR}{target_id}"
+
+
+def verdict_prefix() -> str:
+    """Return the sort key prefix that selects verdicts.
+
+    One query with this prefix returns every verdict of one cycle. A resumed cycle reads
+    them back, because the Plan stage needs the Improve verdicts and nothing else holds
+    them.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"VERDICT{SEPARATOR}"
 
 
 def plan_key(cycle_id: str) -> tuple[str, str]:
@@ -179,6 +208,17 @@ def question_key(issue_key: str, question_id: str) -> tuple[str, str]:
     return f"WORK{SEPARATOR}{issue_key}", f"QUESTION{SEPARATOR}{question_id}"
 
 
+def question_prefix() -> str:
+    """Return the sort key prefix that selects questions.
+
+    One query with this prefix returns every question on one issue, and it leaves the
+    ``META`` record out.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"QUESTION{SEPARATOR}"
+
+
 def transcript_blob_key(cycle_id: str, council_id: str) -> str:
     """Return the blob key of one council transcript.
 
@@ -200,6 +240,31 @@ def evidence_blob_key(cycle_id: str, target_id: str) -> str:
     :returns: The object key.
     """
     return f"evidence/{cycle_id}/{target_id}.json"
+
+
+def scorecard_blob_key(cycle_id: str, stage: str) -> str:
+    """Return the blob key of one scorecard.
+
+    One cycle writes two scorecards. Improve writes the first and Observe writes the
+    second, so the stage name is part of the key.
+
+    :param cycle_id: The cycle id.
+    :param stage: The stage that wrote it, normally ``improve`` or ``observe``.
+    :returns: The object key.
+    """
+    return f"scorecards/{cycle_id}/{stage}.json"
+
+
+def plan_blob_key(cycle_id: str) -> str:
+    """Return the blob key of one plan.
+
+    The record store holds the plan too. This copy is the readable one, and the web UI
+    streams it rather than reading a record.
+
+    :param cycle_id: The cycle id.
+    :returns: The object key.
+    """
+    return f"plans/{cycle_id}/plan.json"
 
 
 def diff_blob_key(cycle_id: str, step_id: str) -> str:

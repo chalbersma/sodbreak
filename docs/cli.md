@@ -88,6 +88,23 @@ sweep columns.
 :prog: sodbreak council
 ```
 
+## sodbreak cycle
+
+`run` runs one cycle, or resumes one that did not finish. `show` prints a stored cycle and
+its stage records. `report` renders the verdicts of one cycle as a table, as JSON, or as a
+SARIF 2.1.0 document. See [the cycle loop](loop.md) for the stages and the records.
+
+Three flags make a first run safe. `--models test` needs no key and opens no socket.
+`--dry-run` pushes nothing and opens no pull request. `--no-git` reads `--root` in place and
+commits nothing. `--strict` on a report returns exit code 3 when a target blocks, which
+suits a CI job.
+
+```{argparse}
+:module: sodbreak.cli.cycle_cmd
+:func: get_argparse
+:prog: sodbreak cycle
+```
+
 ## sodbreak storage
 
 Both actions repeat safely, so a deployment hook runs `init` on every upgrade. See
@@ -97,4 +114,22 @@ Both actions repeat safely, so a deployment hook runs `init` on every upgrade. S
 :module: sodbreak.cli.storage_cmd
 :func: get_argparse
 :prog: sodbreak storage
+```
+
+## sodbreak worker
+
+The worker polls the Jira queue and runs one cycle per claimed issue. It needs a Jira site,
+so it refuses rather than polling nothing when `jira.url` is empty. Run one cycle by hand
+with `sodbreak cycle run` instead.
+
+Bound a first run. `--once` stops on the first empty poll. `--max-cycles` and `--max-polls`
+set a ceiling, and the configured `worker.max_cycles` applies without the flag. The worker
+refuses an approval request rather than deferring it, because nobody watches an unattended
+run. A failed cycle returns exit code 3. See [the cycle loop](loop.md) for the lease and the
+heartbeat.
+
+```{argparse}
+:module: sodbreak.cli.worker_cmd
+:func: get_argparse
+:prog: sodbreak worker
 ```

@@ -86,11 +86,15 @@ kind = "github"
 base_url = ""
 org = ""
 repo = ""
+# What git clones. Empty derives an HTTPS URL from the kind, the org, and the repo. A test
+# points this at a scratch repository on disk.
+repo_url = ""
 default_branch = "main"
 branch_prefix = "sodbreak/"
 # One bare mirror per repository, with a git worktree per issue. A full clone per issue
 # re-downloads the whole history every time.
 mirror_root = "var/mirrors"
+worktree_root = "var/worktrees"
 
 [act]
 # docker | kubernetes | local. The harness documentation says its own allowlists are
@@ -99,12 +103,27 @@ sandbox = "docker"
 # Matches the first token of a command only. An empty list means allow-all in the harness,
 # not deny-all, so sodbreak rejects an empty list at startup.
 allowed_commands = ["git", "python", "uv", "pytest", "ruff", "make"]
+# The harness refuses a command that holds any of these substrings. Without them
+# "git status; curl http://elsewhere" passes the allowlist on the first word. The > entry
+# covers >> and the < entry covers a heredoc.
+denied_operators = [";", "&&", "||", "|", "&", "$(", "`", ">", "<"]
 permissions_mode = "auto"
 shell_timeout = 120.0
 container_image = "python:3.14-slim-trixie"
 working_dir = "/work"
 # A sub agent bypasses Permissions unless SubAgents receives the shared capabilities.
 sub_agents = false
+
+[worker]
+# How long the worker waits after a poll that claimed nothing.
+poll_seconds = 30.0
+# Stop after this many cycles. 0 runs until something stops the worker.
+max_cycles = 0
+# Renew the lease after this share of jira.lease_seconds passes. A long Act run outlives
+# one lease period, and a lapsed lease lets a second worker claim the same issue.
+heartbeat_fraction = 0.5
+# Remove the worktree once a cycle finishes. A long lived worker fills a disk without this.
+remove_workspace = true
 
 [budget]
 max_cycle_tokens = 2000000

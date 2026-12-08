@@ -1,0 +1,322 @@
+"""The work queue: a JQL query in front, a lease behind.
+
+Jira owns what the work is. The record store owns who is working on it. Keeping those two
+apart matters, because a Jira status is a board owner's label and a lease is a concurrency
+primitive. Writing the lease back into Jira would overload the board with platform state.
+
+The lease is the whole point of this module. Two workers reading one JQL query see one
+issue, so something has to break the tie. :meth:`WorkQueue.claim` breaks it with a
+compare-and-set write through :meth:`~sodbreak.storage.base.RecordStore.put_if_unchanged`.
+The loser gets ``False`` back and moves to the next issue. No lock service is involved.
+
+A lease carries an expiry, so a crashed worker releases its issue. A long Act run outlives
+one lease period, so :meth:`WorkQueue.renew` extends the claim rather than reacquiring it.
+Reacquiring would open a window for a second worker between the release and the claim.
+
+One property is deliberate and worth stating. :meth:`WorkQueue.refresh` never overwrites
+the sodbreak status or the lease of an issue it already knows. A Jira refresh updates the
+text, the labels, and the Jira status only. Otherwise every poll would drop a live lease.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+import socket
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from sodbreak.models.work import Lease, WorkItem, WorkItemStatus
+from sodbreak.storage.base import Record, RecordKind
+from sodbreak.storage.keys import work_key
+
+if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
+    from sodbreak.config import Settings
+    from sodbreak.jira.client import JiraClient
+    from sodbreak.storage.base import RecordStore
+
+__all__ = ["WorkQueue", "worker_id"]
+
+
+def worker_id() -> str:
+    """Build an identifier for this worker process.
+
+    The host name and the process id are enough. Two pods never share both, and the value
+    reads well in a log line and in the web UI.
+
+    :returns: The worker id.
+    """
+    return f"{socket.gethostname()}-{os.getpid()}"
+
+
+def _now() -> dt.datetime:
+    """Return the current time, with a zone attached.
+
+    ``time-machine`` patches this call in the tests, so the lease tests need no injected
+    clock.
+
+    :returns: The current UTC time.
+    """
+    return dt.datetime.now(tz=dt.UTC)
+
+
+@dataclass(slots=True)
+class WorkQueue:
+    """Hand one Jira issue at a time to one worker.
+
+    :ivar client: The Jira client.
+    :ivar records: The record store that holds the lease.
+    :ivar lease_seconds: How long one claim holds.
+    :ivar owner: This worker's id.
+    :ivar branch_prefix: The work branch prefix, from ``forge.branch_prefix``.
+    """
+
+    client: JiraClient
+    records: RecordStore
+    lease_seconds: int = 3600
+    owner: str = ""
+    branch_prefix: str = "sodbreak/"
+
+    def __post_init__(self) -> None:
+        """Fill in the owner when the caller left it empty."""
+        if not self.owner:
+            self.owner = worker_id()
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: Settings,
+        *,
+        client: JiraClient,
+        records: RecordStore,
+        owner: str = "",
+    ) -> WorkQueue:
+        """Build the queue from the resolved settings.
+
+        :param settings: The resolved settings.
+        :param client: The Jira client.
+        :param records: The record store.
+        :param owner: This worker's id. Empty derives one.
+        :returns: The queue.
+        """
+        return cls(
+            client=client,
+            records=records,
+            lease_seconds=settings.jira.lease_seconds,
+            owner=owner,
+            branch_prefix=settings.forge.branch_prefix,
+        )
+
+    def _record(self, item: WorkItem, *, version: int) -> Record:
+        """Build the record that holds one work item.
+
+        The status goes on the record as well as in the payload, which puts the item in
+        the status index. The queue views and the dashboard read that index rather than
+        scanning the table.
+
+        :param item: The work item.
+        :param version: The version to write.
+        :returns: The record.
+        """
+        pk, sk = work_key(item.key)
+        return Record(
+            pk=pk,
+            sk=sk,
+            kind=RecordKind.WORK,
+            data=item.model_dump(mode="json"),
+            status=item.status.value,
+            version=version,
+        )
+
+    def stored(self, issue_key: str) -> tuple[WorkItem, int] | None:
+        """Read what the store holds for one issue.
+
+        :param issue_key: The Jira issue key.
+        :returns: The work item and its record version, or None when the store holds
+            nothing.
+        """
+        pk, sk = work_key(issue_key)
+        record = self.records.get(pk, sk)
+        if record is None:
+            return None
+        return WorkItem.model_validate(record.data), record.version
+
+    def save(self, item: WorkItem, *, expected_version: int | None) -> bool:
+        """Write one work item, only if nobody changed it first.
+
+        :param item: The work item to write.
+        :param expected_version: The version the stored record must carry, or ``None`` to
+            require that no record exists.
+        :returns: True on success. False when another writer got there first.
+        """
+        next_version = 0 if expected_version is None else expected_version + 1
+        updated = item.model_copy(update={"updated_at": _now()})
+        return self.records.put_if_unchanged(
+            self._record(updated, version=next_version), expected_version
+        )
+
+    def refresh(self, jql: str | None = None, *, max_issues: int | None = None) -> list[WorkItem]:
+        """Read the query and write what Jira says into the store.
+
+        An issue the store already knows keeps its sodbreak status, its lease, its branch,
+        and its cycle history. Only the Jira side of the item changes. A refresh that
+        overwrote the lease would drop a live claim on every poll.
+
+        :param jql: The query. ``None`` uses ``jira.jql``.
+        :param max_issues: Stop after this many issues.
+        :returns: The items the query matched, as the store now holds them.
+        """
+        found: list[WorkItem] = []
+        for issue in self.client.search(jql, max_issues=max_issues):
+            fresh = self.client.work_item(issue)
+            held = self.stored(fresh.key)
+            if held is None:
+                self.save(fresh, expected_version=None)
+                found.append(fresh)
+                continue
+            item, version = held
+            merged = item.model_copy(
+                update={
+                    "summary": fresh.summary,
+                    "description": fresh.description,
+                    "issue_type": fresh.issue_type,
+                    "priority": fresh.priority,
+                    "labels": fresh.labels,
+                    "url": fresh.url,
+                    "jira_status": fresh.jira_status,
+                }
+            )
+            self.save(merged, expected_version=version)
+            found.append(merged)
+        return found
+
+    def claim(self, issue_key: str) -> WorkItem | None:
+        """Take the lease on one issue.
+
+        :param issue_key: The Jira issue key.
+        :returns: The leased item, or None when the item is unclaimable or another worker
+            won the race.
+        """
+        held = self.stored(issue_key)
+        if held is None:
+            return None
+        item, version = held
+        now = _now()
+        if not item.is_claimable(now):
+            return None
+        leased = item.model_copy(
+            update={
+                "status": WorkItemStatus.LEASED,
+                "lease": Lease(
+                    owner=self.owner,
+                    acquired_at=now,
+                    expires_at=now + dt.timedelta(seconds=self.lease_seconds),
+                ),
+                "branch": item.branch or item.branch_name(self.branch_prefix),
+            }
+        )
+        if not self.save(leased, expected_version=version):
+            return None
+        return leased
+
+    def next_item(self, jql: str | None = None) -> WorkItem | None:
+        """Refresh the queue and claim the first issue this worker can take.
+
+        :param jql: The query. ``None`` uses ``jira.jql``.
+        :returns: The leased item, or None when nothing is claimable.
+        """
+        for item in self.refresh(jql):
+            if not item.is_claimable(_now()):
+                continue
+            claimed = self.claim(item.key)
+            if claimed is not None:
+                return claimed
+        return None
+
+    def renew(self, issue_key: str) -> WorkItem | None:
+        """Extend this worker's lease on one issue.
+
+        :param issue_key: The Jira issue key.
+        :returns: The item with the later expiry, or None when this worker no longer holds
+            the lease.
+        """
+        held = self.stored(issue_key)
+        if held is None:
+            return None
+        item, version = held
+        if item.lease is None or item.lease.owner != self.owner:
+            return None
+        renewed = item.model_copy(update={"lease": item.lease.renewed(_now(), self.lease_seconds)})
+        if not self.save(renewed, expected_version=version):
+            return None
+        return renewed
+
+    def set_status(
+        self,
+        issue_key: str,
+        status: WorkItemStatus,
+        *,
+        release: bool = False,
+        cycle_id: str | None = None,
+    ) -> WorkItem | None:
+        """Move one issue to a new sodbreak status.
+
+        :param issue_key: The Jira issue key.
+        :param status: The new status.
+        :param release: Drop the lease as well. A finished item needs no claim.
+        :param cycle_id: A cycle id to add to the item's history.
+        :returns: The updated item, or None when the write lost a race or the item is
+            absent.
+        """
+        held = self.stored(issue_key)
+        if held is None:
+            return None
+        item, version = held
+        changes: dict[str, object] = {"status": status}
+        if release:
+            changes["lease"] = None
+        if cycle_id is not None and cycle_id not in item.cycle_ids:
+            changes["cycle_ids"] = [*item.cycle_ids, cycle_id]
+        updated = item.model_copy(update=changes)
+        if not self.save(updated, expected_version=version):
+            return None
+        return updated
+
+    def release(self, issue_key: str) -> WorkItem | None:
+        """Give one issue back to the queue.
+
+        A worker calls this when it stops early and the work is not finished.
+
+        :param issue_key: The Jira issue key.
+        :returns: The updated item, or None when the write lost a race.
+        """
+        return self.set_status(issue_key, WorkItemStatus.QUEUED, release=True)
+
+    def by_status(self, status: WorkItemStatus, *, limit: int | None = None) -> list[WorkItem]:
+        """Read every work item carrying one status, newest first.
+
+        :param status: The status to read.
+        :param limit: Stop after this many items.
+        :returns: The items, newest first.
+        """
+        records = self.records.query_status(status.value, limit=limit)
+        return [
+            WorkItem.model_validate(record.data)
+            for record in records
+            if record.kind is RecordKind.WORK
+        ]
+
+    def expired(self, *, limit: int | None = None) -> list[WorkItem]:
+        """Read every leased item whose lease has lapsed.
+
+        A supervisor calls this to recover the work a crashed worker left behind.
+
+        :param limit: Stop after this many items.
+        :returns: The items with a lapsed lease.
+        """
+        now = _now()
+        return [
+            item
+            for item in self.by_status(WorkItemStatus.LEASED, limit=limit)
+            if item.lease is not None and item.lease.is_expired(now)
+        ]

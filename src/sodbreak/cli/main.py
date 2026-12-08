@@ -58,6 +58,11 @@ SUBCOMMANDS: tuple[Subcommand, ...] = (
         help="Score one target with a council, or sweep a grid of council shapes.",
     ),
     Subcommand(
+        name="cycle",
+        module="cycle_cmd",
+        help="Run one cycle of the loop, read one back, or report its verdicts as SARIF.",
+    ),
+    Subcommand(
         name="storage",
         module="storage_cmd",
         help="Create or inspect the record table and the blob bucket.",
@@ -66,6 +71,11 @@ SUBCOMMANDS: tuple[Subcommand, ...] = (
         name="targets",
         module="targets_cmd",
         help="List, show, or validate the markdown policy files councils score against.",
+    ),
+    Subcommand(
+        name="worker",
+        module="worker_cmd",
+        help="Poll the Jira queue and run one cycle per claimed issue.",
     ),
 )
 

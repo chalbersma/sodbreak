@@ -24,8 +24,10 @@ from sodbreak.config import (
     Aggregator,
     CouncilShape,
     ElectionStrategy,
+    ForgeSettings,
     Sandbox,
     Settings,
+    WorkerSettings,
     default_config_paths,
     load_settings,
 )
@@ -242,6 +244,77 @@ class TestActSettings:
     def test_sub_agents_stay_off(self) -> None:
         """A sub agent bypasses Permissions without shared capability wiring."""
         assert ActSettings().sub_agents is False
+
+    def test_the_chaining_operators_are_denied(self) -> None:
+        """The allowlist reads one word, so "git status; curl x" passes without this."""
+        denied = ActSettings().denied_operators
+        assert ";" in denied
+        assert "&&" in denied
+        assert "|" in denied
+
+    def test_the_substitution_and_redirection_operators_are_denied(self) -> None:
+        """A substitution reaches past the allowlist, and a redirection writes anywhere."""
+        denied = ActSettings().denied_operators
+        assert "$(" in denied
+        assert "`" in denied
+        assert ">" in denied
+
+
+class TestWorkerSettings:
+    """The worker table bounds an unattended run, so every field needs a safe default."""
+
+    def test_the_defaults_let_a_worker_run_untouched(self) -> None:
+        worker = WorkerSettings()
+        assert worker.poll_seconds == pytest.approx(30.0)
+        assert worker.max_cycles == 0
+        assert worker.remove_workspace is True
+
+    def test_the_heartbeat_renews_before_the_lease_lapses(self) -> None:
+        """A fraction at or below 1.0 renews within the lease period. Above it never would."""
+        assert 0.0 < WorkerSettings().heartbeat_fraction <= 1.0
+
+    @pytest.mark.parametrize("fraction", [0.0, 1.5])
+    def test_a_fraction_outside_the_lease_period_is_rejected(self, fraction: float) -> None:
+        with pytest.raises(ValidationError):
+            WorkerSettings(heartbeat_fraction=fraction)
+
+    def test_a_poll_of_zero_seconds_is_rejected(self) -> None:
+        """A zero wait turns an empty queue into a busy loop against the Jira API."""
+        with pytest.raises(ValidationError):
+            WorkerSettings(poll_seconds=0.0)
+
+    def test_a_negative_cycle_ceiling_is_rejected(self) -> None:
+        with pytest.raises(ValidationError):
+            WorkerSettings(max_cycles=-1)
+
+    def test_the_file_can_bound_the_run(self, no_config_file: Path) -> None:
+        """A long lived worker reads its ceiling from the file rather than from a flag."""
+        settings = load_settings(None, worker={"max_cycles": 4, "remove_workspace": False})
+        assert settings.worker.max_cycles == 4
+        assert settings.worker.remove_workspace is False
+
+
+class TestForgeSettings:
+    """The forge table decides where a branch goes and how a reviewer first sees it."""
+
+    def test_a_pull_request_opens_ready_for_review(self) -> None:
+        """A draft hides the work from a reviewer, so the loop opens a plain one."""
+        assert ForgeSettings().draft_pull_requests is False
+
+    def test_the_file_can_ask_for_drafts(self, no_config_file: Path) -> None:
+        """A noisy loop may want every pull request held back until a person looks."""
+        settings = load_settings(None, forge={"draft_pull_requests": True})
+        assert settings.forge.draft_pull_requests is True
+
+    def test_the_branch_prefix_and_the_default_branch_differ(self) -> None:
+        """The workspace manager refuses a branch that misses the prefix."""
+        forge = ForgeSettings()
+        assert forge.branch_prefix == "sodbreak/"
+        assert not forge.default_branch.startswith(forge.branch_prefix)
+
+    def test_the_committer_address_bounces(self) -> None:
+        """The .invalid suffix is reserved, so no real mailbox receives a commit notice."""
+        assert ForgeSettings().committer_email.endswith(".invalid")
 
 
 class TestLookups:

@@ -48,6 +48,9 @@ Observe
 ```{mermaid} diags/cycle-loop.mmd
 ```
 
+[The cycle loop](loop.md) says how the engine runs those four stages. [The Act
+stage](act.md) says how a model gets tools, and what the gate around them is.
+
 ## Start here
 
 ```{toctree}
@@ -60,6 +63,8 @@ storage
 targets
 councils
 experiment
+loop
+act
 cli
 development
 ```

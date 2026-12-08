@@ -23,7 +23,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
-from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -42,6 +41,7 @@ from sodbreak.councils.assessment import Assessor
 from sodbreak.councils.sweep import ReviewGateError, Sweep, SweepResult, shape_grid
 from sodbreak.golden import GoldenFileError, GoldenSet, load_golden_set
 from sodbreak.llm.registry import ModelRegistry
+from sodbreak.loop.budget import council_limits
 from sodbreak.models.score import ComplianceStatus
 from sodbreak.storage import blob_store, record_store
 from sodbreak.targets.loader import TargetFileError
@@ -583,12 +583,7 @@ def _limits(settings: Settings, args: argparse.Namespace) -> UsageLimits:
     :param args: The parsed arguments, read for ``--models``.
     :returns: The limits.
     """
-    if args.models == TEST_MODELS:
-        return UsageLimits(request_limit=settings.budget.act_request_limit)
-    return UsageLimits(
-        request_limit=settings.budget.act_request_limit,
-        cost_limit=Decimal(str(settings.budget.council_run_usd)),
-    )
+    return council_limits(settings, test_models=args.models == TEST_MODELS)
 
 
 def _int_list(value: str) -> list[int]:

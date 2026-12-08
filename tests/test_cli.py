@@ -16,11 +16,28 @@ from pathlib import Path
 import pytest
 
 from sodbreak import __version__
-from sodbreak.cli import common, config_cmd, council_cmd, main, storage_cmd, targets_cmd
+from sodbreak.cli import (
+    common,
+    config_cmd,
+    council_cmd,
+    cycle_cmd,
+    main,
+    storage_cmd,
+    targets_cmd,
+    worker_cmd,
+)
 from sodbreak.cli.common import EXIT_OK, EXIT_USAGE, add_global_arguments, settings_from_args
 
 #: Every module that `sphinx-argparse` documents. A new command joins this list.
-ARGPARSE_MODULES = [main, config_cmd, council_cmd, storage_cmd, targets_cmd]
+ARGPARSE_MODULES = [
+    main,
+    config_cmd,
+    council_cmd,
+    cycle_cmd,
+    storage_cmd,
+    targets_cmd,
+    worker_cmd,
+]
 
 
 class TestTheArgparseContract:

@@ -1,0 +1,553 @@
+"""Tests for the ``sodbreak worker`` command.
+
+The worker is the unattended half of the platform, so the tests here cover the bounds
+rather than the loop. :mod:`tests.test_worker` covers the loop itself.
+
+Four properties carry the weight.
+
+1. **A missing Jira site refuses rather than polls nothing.** A worker with no queue would
+   otherwise sit in a sleep loop and look healthy.
+2. **The stop flags reach the loop.** ``--max-cycles``, ``--max-polls``, and ``--once`` are
+   what keep a first run bounded, so each one must arrive at :meth:`Worker.run`.
+3. **The worker refuses an approval request.** Nobody watches an unattended worker, so a
+   deferred question would stall the issue until a lease lapsed.
+4. **A failed cycle is an exit code.** A scheduled job reads it.
+
+The bounded run tests replace :func:`sodbreak.cli.worker_cmd._worker` with a fake. The real
+builder needs a Jira site, a forge token, and a git mirror, and none of those teach anything
+about the flag wiring. :class:`TestBuildingTheWorker` covers the real builder on its own.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from sodbreak.act import ACTOR_ROLE, DryRunExecutor, HarnessExecutor
+from sodbreak.cli import main, worker_cmd
+from sodbreak.cli.common import EXIT_OK, EXIT_POLICY, EXIT_USAGE, settings_from_args
+from sodbreak.forges import ForgeError
+from sodbreak.models.cycle import CycleStatus
+from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
+from sodbreak.targets.registry import load_registry
+from sodbreak.worker import WorkerReport, WorkerStop
+from test_targets_loader import write_target
+from test_worker import make_result
+
+if TYPE_CHECKING:
+    from sodbreak.config import Settings
+
+#: The target id the library fixture writes.
+TARGET_ID = "demo-target"
+
+#: A Jira site the tests name but never reach. No test opens a socket.
+JIRA_URL = "https://example.atlassian.net"
+
+
+def run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
+    """Run the worker command and return what it printed.
+
+    :param capsys: The pytest output capture.
+    :param argv: The arguments after ``worker``.
+    :returns: The exit code, the standard output text, and the standard error text.
+    """
+    code = main.main(["worker", *argv])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def namespace(*argv: str) -> Any:
+    """Parse arguments into the namespace a helper function reads.
+
+    :param argv: The arguments after ``worker``.
+    :returns: The parsed namespace.
+    """
+    return worker_cmd.get_argparse().parse_args(list(argv))
+
+
+def resolved(*argv: str) -> tuple[Any, Settings]:
+    """Parse arguments and resolve the settings beside them.
+
+    :param argv: The arguments after ``worker``.
+    :returns: The namespace and the resolved settings.
+    """
+    args = namespace(*argv)
+    return args, settings_from_args(args)
+
+
+class FakeWorker:
+    """Stand in for the worker, and record the bounds the command passed.
+
+    ``poll_seconds`` is a plain attribute because the command assigns to it when
+    ``--poll-seconds`` is present.
+    """
+
+    def __init__(self, report: WorkerReport | None = None) -> None:
+        """Hold the report the loop will return.
+
+        :param report: What :meth:`run` answers with.
+        """
+        self.report = report if report is not None else WorkerReport(stop=WorkerStop.IDLE)
+        self.poll_seconds = 30.0
+        self.calls: list[dict[str, Any]] = []
+
+    async def run(
+        self,
+        *,
+        max_cycles: int = 0,
+        max_polls: int = 0,
+        stop_when_idle: bool = False,
+        jql: str | None = None,
+    ) -> WorkerReport:
+        """Record the bounds and answer with the canned report.
+
+        :param max_cycles: The cycle ceiling.
+        :param max_polls: The poll ceiling.
+        :param stop_when_idle: Stop on the first empty poll.
+        :param jql: The query to poll.
+        :returns: The report.
+        """
+        self.calls.append(
+            {
+                "max_cycles": max_cycles,
+                "max_polls": max_polls,
+                "stop_when_idle": stop_when_idle,
+                "jql": jql,
+            }
+        )
+        return self.report
+
+
+@pytest.fixture
+def jira_site(monkeypatch: pytest.MonkeyPatch, no_config_file: Path) -> Path:
+    """Name a Jira site and a credential, so the command gets past its first refusal.
+
+    No test reaches the site. The value is a placeholder, and the token is not a real one.
+
+    :param monkeypatch: The pytest patcher.
+    :param no_config_file: The temporary working directory, holding no configuration.
+    :returns: The working directory.
+    """
+    monkeypatch.setenv("SODBREAK_JIRA__URL", JIRA_URL)
+    monkeypatch.setenv("SODBREAK_JIRA_USER", "bot@example.com")
+    monkeypatch.setenv("SODBREAK_JIRA_TOKEN", "not-a-real-token")
+    return no_config_file
+
+
+@pytest.fixture
+def library(jira_site: Path) -> Path:
+    """Write a one target library.
+
+    :param jira_site: The working directory, with a named Jira site.
+    :returns: The directory holding the target file.
+    """
+    root = jira_site / "library"
+    root.mkdir()
+    write_target(root, TARGET_ID, maturity=1)
+    return root
+
+
+@pytest.fixture
+def stores(monkeypatch: pytest.MonkeyPatch) -> tuple[MemoryRecordStore, MemoryBlobStore]:
+    """Replace the store factories with two memory stores.
+
+    The default backend is DynamoDB, and the worker builds its stores at setup. So a test
+    that reaches the real builder needs these patched.
+
+    :param monkeypatch: The pytest patcher.
+    :returns: The record store and the blob store.
+    """
+    records = MemoryRecordStore()
+    blobs = MemoryBlobStore()
+    monkeypatch.setattr(worker_cmd, "record_store", lambda _: records)
+    monkeypatch.setattr(worker_cmd, "blob_store", lambda _: blobs)
+    return records, blobs
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch) -> FakeWorker:
+    """Replace the worker builder with one that records its bounds.
+
+    :param monkeypatch: The pytest patcher.
+    :returns: The fake the command will run.
+    """
+    worker = FakeWorker()
+    monkeypatch.setattr(worker_cmd, "_worker", lambda *_args, **_kwargs: worker)
+    return worker
+
+
+class TestTheArgparseContract:
+    """The contract `sphinx-argparse` relies on. See ``tests/test_cli.py`` for the rest."""
+
+    def test_the_program_name_is_configurable(self) -> None:
+        assert worker_cmd.get_argparse(prog="other").prog == "other"
+
+    def test_the_cycle_ceiling_defaults_to_none(self) -> None:
+        """``None`` means the configured ``worker.max_cycles`` value decides."""
+        assert namespace().max_cycles is None
+
+    def test_the_other_bounds_default_to_off(self) -> None:
+        args = namespace()
+        assert args.max_polls == 0
+        assert args.once is False
+        assert args.poll_seconds is None
+
+    def test_the_owner_defaults_to_empty(self) -> None:
+        """An empty owner derives one from the host name and the process id."""
+        assert namespace().owner == ""
+
+    def test_an_unknown_executor_is_rejected_at_parse_time(self) -> None:
+        with pytest.raises(SystemExit):
+            namespace("--executor", "magic")
+
+    def test_a_word_for_a_bound_is_rejected_at_parse_time(self) -> None:
+        with pytest.raises(SystemExit):
+            namespace("--max-cycles", "many")
+
+
+class TestTheRefusals:
+    """A configuration problem must exit 2 before the loop starts."""
+
+    def test_no_jira_site_is_refused(
+        self, no_config_file: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A worker with no queue would otherwise sleep in a loop and look healthy."""
+        code, _, err = run(capsys, "--once")
+        assert code == EXIT_USAGE
+        assert "needs a Jira site" in err
+
+    def test_the_refusal_names_the_one_cycle_command(
+        self, no_config_file: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A local run wants ``sodbreak cycle run``, so the message says so."""
+        _, _, err = run(capsys, "--once")
+        assert "sodbreak cycle run" in err
+
+    def test_a_bad_library_names_the_file(
+        self, jira_site: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        broken = jira_site / "broken"
+        broken.mkdir()
+        (broken / "bad.md").write_text("---\nid: bad\n---\nNo rubric.\n", encoding="utf-8")
+        code, _, err = run(capsys, "--once", "--library", str(broken))
+        assert code == EXIT_USAGE
+        assert "target library error" in err
+
+    def test_a_setup_failure_names_the_problem(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A missing forge token lands here, and the message must not be a traceback."""
+
+        def explode(*_args: Any, **_kwargs: Any) -> None:
+            raise ForgeError("forge.token is empty")
+
+        monkeypatch.setattr(worker_cmd, "_worker", explode)
+        code, _, err = run(capsys, "--once", "--library", str(library))
+        assert code == EXIT_USAGE
+        assert "worker setup error" in err
+        assert "forge.token is empty" in err
+
+
+class TestTheBounds:
+    """Each stop flag must reach the loop, because each one is how a first run ends."""
+
+    def test_the_configured_ceiling_applies_without_the_flag(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        fake: FakeWorker,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setenv("SODBREAK_WORKER__MAX_CYCLES", "4")
+        code, _, _ = run(capsys, "--library", str(library))
+        assert code == EXIT_OK
+        assert fake.calls[0]["max_cycles"] == 4
+
+    def test_the_flag_beats_the_configured_ceiling(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        fake: FakeWorker,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setenv("SODBREAK_WORKER__MAX_CYCLES", "4")
+        run(capsys, "--library", str(library), "--max-cycles", "1")
+        assert fake.calls[0]["max_cycles"] == 1
+
+    def test_a_zero_flag_lifts_the_configured_ceiling(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        fake: FakeWorker,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """``0`` means no limit, and it must not read as "flag absent"."""
+        monkeypatch.setenv("SODBREAK_WORKER__MAX_CYCLES", "4")
+        run(capsys, "--library", str(library), "--max-cycles", "0")
+        assert fake.calls[0]["max_cycles"] == 0
+
+    def test_the_poll_ceiling_reaches_the_loop(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        fake: FakeWorker,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        run(capsys, "--library", str(library), "--max-polls", "2")
+        assert fake.calls[0]["max_polls"] == 2
+
+    def test_the_once_flag_stops_on_the_first_empty_poll(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        fake: FakeWorker,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        run(capsys, "--library", str(library), "--once")
+        assert fake.calls[0]["stop_when_idle"] is True
+
+    def test_the_jql_flag_reaches_the_loop(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        fake: FakeWorker,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        run(capsys, "--library", str(library), "--once", "--jql", "project = OTHER")
+        assert fake.calls[0]["jql"] == "project = OTHER"
+
+    def test_no_jql_flag_leaves_the_configured_query(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        fake: FakeWorker,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """``None`` means the queue reads ``jira.jql``, so the default stays in one place."""
+        run(capsys, "--library", str(library), "--once")
+        assert fake.calls[0]["jql"] is None
+
+    def test_the_poll_interval_flag_overrides_the_worker(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        fake: FakeWorker,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        run(capsys, "--library", str(library), "--once", "--poll-seconds", "0.5")
+        assert fake.poll_seconds == pytest.approx(0.5)
+
+    def test_no_poll_interval_flag_leaves_the_worker_alone(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        fake: FakeWorker,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        run(capsys, "--library", str(library), "--once")
+        assert fake.poll_seconds == pytest.approx(30.0)
+
+
+class TestTheReportOutput:
+    """What an operator reads after a run, and what a scheduled job exits on."""
+
+    def _report(
+        self,
+        library: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        report: WorkerReport,
+    ) -> tuple[int, str]:
+        """Run the command over a worker that answers with one report.
+
+        :param library: The one target library.
+        :param monkeypatch: The pytest patcher.
+        :param capsys: The pytest output capture.
+        :param report: What the loop returns.
+        :returns: The exit code and the standard output text.
+        """
+        worker = FakeWorker(report)
+        monkeypatch.setattr(worker_cmd, "_worker", lambda *_args, **_kwargs: worker)
+        code, out, _ = run(capsys, "--library", str(library), "--once")
+        return code, out
+
+    def test_an_empty_run_reports_zero_and_succeeds(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        code, out = self._report(library, monkeypatch, capsys, WorkerReport(polls=1, idle_polls=1))
+        assert code == EXIT_OK
+        assert "stopped on idle" in out
+        assert "cycles     0" in out
+
+    def test_a_finished_cycle_reaches_the_table(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        report = WorkerReport(cycles=[make_result(cycle_id="cy-1")], polls=2)
+        code, out = self._report(library, monkeypatch, capsys, report)
+        assert code == EXIT_OK
+        assert "done       1" in out
+        assert "cy-1" in out
+        assert "SOD-1" in out
+
+    def test_the_spend_is_reported(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A worker runs unwatched, so the cost is the first thing an operator asks for."""
+        report = WorkerReport(cycles=[make_result(cycle_id="cy-1", usd=0.5)])
+        _, out = self._report(library, monkeypatch, capsys, report)
+        assert "spend      0.5000 usd" in out
+
+    def test_a_failed_cycle_exits_on_policy(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        report = WorkerReport(cycles=[make_result(status=CycleStatus.FAILED)])
+        code, out = self._report(library, monkeypatch, capsys, report)
+        assert code == EXIT_POLICY
+        assert "failed     1" in out
+
+    def test_a_blocked_cycle_still_succeeds(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A blocked cycle waits on a person. That is the loop working, not a failure."""
+        report = WorkerReport(cycles=[make_result(status=CycleStatus.BLOCKED)])
+        code, out = self._report(library, monkeypatch, capsys, report)
+        assert code == EXIT_OK
+        assert "blocked    1" in out
+
+    def test_an_interrupt_says_the_counts_are_partial(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        report = WorkerReport(cycles=[make_result()], stop=WorkerStop.INTERRUPT)
+        _, out = self._report(library, monkeypatch, capsys, report)
+        assert "partial run" in out
+
+
+class TestTheRegistryChoice:
+    """``--models test`` must answer every role a cycle asks for, not only the councils."""
+
+    def test_the_test_registry_covers_the_actor_role(self, no_config_file: Path) -> None:
+        args, settings = resolved("--models", "test")
+        assert worker_cmd._registry(args, settings).model_for(ACTOR_ROLE) is not None
+
+    def test_the_test_registry_covers_every_configured_council_role(
+        self, no_config_file: Path
+    ) -> None:
+        args, settings = resolved("--models", "test")
+        registry = worker_cmd._registry(args, settings)
+        for name in settings.council:
+            for role in settings.council_shape(name).roles():
+                assert registry.model_for(role) is not None
+
+
+class TestTheExecutorChoice:
+    """The worker refuses an approval request. Nobody is watching it."""
+
+    def test_auto_with_a_dry_run_calls_no_model(self, no_config_file: Path) -> None:
+        args, settings = resolved("--dry-run")
+        registry = worker_cmd._registry(args, settings)
+        executor = worker_cmd._executor(args, settings, registry, test_models=False)
+        assert isinstance(executor, DryRunExecutor)
+
+    def test_none_skips_the_stage(self, no_config_file: Path) -> None:
+        args, settings = resolved("--executor", "none", "--models", "test")
+        registry = worker_cmd._registry(args, settings)
+        assert worker_cmd._executor(args, settings, registry, test_models=True) is None
+
+    def test_the_harness_refuses_an_unanswered_request(self, no_config_file: Path) -> None:
+        """A deferred question would stall the issue until the lease lapsed."""
+        args, settings = resolved("--executor", "harness", "--models", "test")
+        registry = worker_cmd._registry(args, settings)
+        executor = worker_cmd._executor(args, settings, registry, test_models=True)
+        assert isinstance(executor, HarnessExecutor)
+        assert executor.deny_unanswered is True
+
+
+class TestBuildingTheWorker:
+    """The real builder, over a named Jira site that no test reaches."""
+
+    @pytest.fixture
+    def built(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+    ) -> Any:
+        """Build one worker the way a dry run would.
+
+        :param library: The one target library.
+        :param stores: The patched stores.
+        :returns: The worker.
+        """
+        records, _ = stores
+        args, settings = resolved(
+            "--once",
+            "--library",
+            str(library),
+            "--dry-run",
+            "--no-git",
+            "--models",
+            "test",
+            "--owner",
+            "worker-7",
+        )
+        return worker_cmd._worker(
+            args,
+            settings,
+            records,
+            load_registry(library),
+            test_models=True,
+        )
+
+    def test_the_owner_flag_reaches_the_lease(self, built: Any) -> None:
+        """The lease records the owner, so two workers never claim one issue."""
+        assert built.queue.owner == "worker-7"
+
+    def test_a_dry_run_opens_no_pull_request(self, built: Any) -> None:
+        assert built.dry_run is True
+        assert built.engine.forge is None
+
+    def test_no_git_creates_no_worktree(self, built: Any) -> None:
+        assert built.engine.git is None
+
+    def test_the_poll_interval_comes_from_the_settings(self, built: Any) -> None:
+        assert built.poll_seconds == pytest.approx(30.0)
+
+    def test_the_lease_renews_while_a_cycle_runs(self, built: Any) -> None:
+        """An Act run outlives one lease period, so a worker that never renews loses it."""
+        assert built.heartbeat_seconds > 0.0
+
+    def test_the_question_channel_is_wired(self, built: Any) -> None:
+        """A question needs a Jira comment, because the worker has no other way to ask."""
+        assert built.engine.feedback is not None

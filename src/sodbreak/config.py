@@ -53,6 +53,7 @@ __all__ = [
     "Settings",
     "StorageSettings",
     "WebSettings",
+    "WorkerSettings",
     "default_config_paths",
     "load_settings",
 ]
@@ -249,6 +250,13 @@ class JiraSettings(BaseModel):
     The JQL query is configuration because the queue is a filter over an existing board.
     A project that marks work ready with a label needs a different query than one that
     uses a status.
+
+    Jira Cloud and Jira Data Center differ in two ways that reach the code. Cloud
+    authenticates an email address and an API token through basic authentication, and Data
+    Center authenticates a personal access token as a bearer token. Cloud also pages a
+    search with a page token, and Data Center pages with an offset. :attr:`cloud` picks
+    both. ``None`` derives the answer from :attr:`url`, because a Cloud site always sits
+    under ``atlassian.net``.
     """
 
     url: str = ""
@@ -256,25 +264,71 @@ class JiraSettings(BaseModel):
     jql: str = "project = SOD AND status = 'Ready for Agent' ORDER BY priority DESC"
     lease_seconds: int = Field(default=3600, ge=60)
     page_size: int = Field(default=50, ge=1, le=100)
+    cloud: bool | None = Field(
+        default=None,
+        description="True for Jira Cloud. None derives it from the URL.",
+    )
     comment_on_question: bool = Field(
         default=True,
         description="Post a Jira comment when the loop needs a human answer.",
     )
 
 
-class ActSettings(BaseModel):
-    """The Act stage sandbox and its command allowlist.
+class WorkerSettings(BaseModel):
+    """The polling loop that turns queued issues into cycles.
 
-    :attr:`allowed_commands` matches the first token of a command only. The harness
-    splits a compound command on ``;``, ``&&``, ``||``, ``|``, and ``&`` before it
-    matches. A command holding ``$``, a backtick, a brace, a subshell, or a heredoc gets
-    no allowlist coverage at all. So the allowlist is one layer, and the container
-    sandbox is the boundary.
+    :attr:`heartbeat_fraction` sets how often the worker renews its lease, as a share of
+    ``jira.lease_seconds``. A long Act run outlives one lease period, and a lapsed lease
+    lets a second worker claim the issue the first one is still working on.
+    """
+
+    poll_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        description="How long to wait after a poll that claimed nothing.",
+    )
+    max_cycles: int = Field(
+        default=0,
+        ge=0,
+        description="Stop after this many cycles. 0 runs until something stops the worker.",
+    )
+    heartbeat_fraction: float = Field(
+        default=0.5,
+        gt=0.0,
+        le=1.0,
+        description="Renew the lease after this share of the lease period passes.",
+    )
+    remove_workspace: bool = Field(
+        default=True,
+        description="Remove the worktree once a cycle finishes. A long lived worker needs this.",
+    )
+
+
+class ActSettings(BaseModel):
+    """The Act stage sandbox, its command allowlist, and its operator denylist.
+
+    :attr:`allowed_commands` matches the first token of a command and nothing else. The
+    harness reads ``shlex.split(command)[0]`` and compares that one word. It does not
+    split a compound command, so ``git status; curl http://elsewhere`` passes the
+    allowlist on the word ``git``. :attr:`denied_operators` closes that path, because the
+    harness rejects a command that holds any listed substring.
+
+    Two layers remain porous even so. ``python`` and ``make`` run whatever a file tells
+    them to, and the agent can write that file. So the allowlist stops an accident, and
+    the container sandbox is the boundary.
     """
 
     sandbox: Sandbox = Sandbox.DOCKER
     allowed_commands: list[str] = Field(
         default_factory=lambda: ["git", "python", "uv", "pytest", "ruff", "make"]
+    )
+    denied_operators: list[str] = Field(
+        default_factory=lambda: [";", "&&", "||", "|", "&", "$(", "`", ">", "<"],
+        description=(
+            "Substrings that make the harness refuse a command. These block chaining, "
+            "command substitution, and redirection, which is how a command reaches past "
+            "the allowlist. Note that > covers >> and < covers a heredoc."
+        ),
     )
     permissions_mode: PermissionsMode = PermissionsMode.AUTO
     shell_timeout: float = Field(default=120.0, gt=0.0)
@@ -352,15 +406,40 @@ class WebSettings(BaseModel):
 
 
 class ForgeSettings(BaseModel):
-    """The git forge that holds the repository under development."""
+    """The git forge that holds the repository under development.
+
+    :attr:`repo_url` is what git clones. It stays separate from :attr:`base_url`, which is
+    the API root, because the two differ on every forge. A test points
+    :attr:`repo_url` at a scratch repository on disk and never reaches the network.
+    """
 
     kind: str = Field(default="github", description="github | bitbucket")
     base_url: str = ""
     org: str = ""
     repo: str = ""
+    repo_url: str = Field(
+        default="",
+        description="What git clones. Empty derives an HTTPS URL from the kind, org, and repo.",
+    )
     default_branch: str = "main"
     branch_prefix: str = "sodbreak/"
     mirror_root: Path = Path("var/mirrors")
+    worktree_root: Path = Path("var/worktrees")
+    committer_name: str = Field(
+        default="sodbreak",
+        description="Who the commits name as the author.",
+    )
+    committer_email: str = Field(
+        default="sodbreak@sodbreak.invalid",
+        description="The commit address. The .invalid suffix is reserved, so it bounces.",
+    )
+    draft_pull_requests: bool = Field(
+        default=False,
+        description=(
+            "Open each pull request as a draft. Bitbucket Cloud ignores this, so a "
+            "reviewer there sees an ordinary pull request either way."
+        ),
+    )
 
 
 class LoggingSettings(BaseModel):
@@ -450,6 +529,7 @@ class Settings(BaseSettings):
     jira: JiraSettings = Field(default_factory=JiraSettings)
     forge: ForgeSettings = Field(default_factory=ForgeSettings)
     act: ActSettings = Field(default_factory=ActSettings)
+    worker: WorkerSettings = Field(default_factory=WorkerSettings)
     budget: BudgetSettings = Field(default_factory=BudgetSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     web: WebSettings = Field(default_factory=WebSettings)

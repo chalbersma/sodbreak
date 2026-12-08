@@ -123,6 +123,71 @@ Four limits come out of the phase 4 work. The first two bound what a sweep can m
   request reaches a human.
 - Add a council cost ceiling that halts a sweep when spend passes a limit.
 
+## The Act stage and the harness
+
+These entries record what reading the installed `pydantic-ai-harness` 0.79.0 showed. Each one
+shaped `src/sodbreak/act/harness.py`, and each one needs a recheck on the next bump, because
+the package is Alpha.
+
+- Verify the Act capability list against a real docker daemon. Every Act test builds the list
+  and inspects it, and no test starts a container. The `DockerContainer` bind mount through
+  `docker_args=['--volume', f'{root}:/work']` is the one part with no test at all.
+- Verify the `KubernetesSandbox(image=..., working_dir=...)` call. This build holds no
+  `kubernetes` extra, so that line carries a `# pragma: no cover` and has never run.
+- Recheck the shell command gate on every harness bump. Three facts hold today.
+  `Shell.__post_init__` empties the shipped `rm` and `dd` denylist as soon as
+  `allowed_commands` holds a value, and `ShellToolset` raises `ValueError` when both lists
+  hold values. The gate then compares `shlex.split(command)[0]` and stops, so it reads one
+  word. And a command that `shlex` cannot split returns early and runs. So
+  `act.denied_operators` is the only guard against `git status; curl http://elsewhere`, and it
+  is a plain substring test.
+- Reconsider the operator denylist as the agent meets real work. `>` and `|` are denied, so a
+  command cannot redirect output or pipe it. That is deliberate, because the shell reaches
+  past `FileSystem(root_dir=...)` and a redirection writes anywhere the workspace reaches. It
+  may still prove too blunt. Narrow it with evidence rather than with a guess.
+- Note that `python` and `make` run whatever a file says, and the agent writes files. So the
+  allowlist stops an accident and the container is the boundary. Evaluate dropping `make`.
+- Evaluate an egress allowlist for the sandbox. `DockerContainer.allow_internet_access` is all
+  or nothing, and Act needs PyPI but nothing else. `BoxLiteSandbox` offers a real allowlist.
+- Keep `Coder` out of the capability list. `Coder` builds
+  `Shell(denied_commands=[], allow_interactive=True)`, and a second `Shell` beside it does not
+  restrict that. Both construct, and the model then holds two shell tools. So this module
+  composes the tools itself.
+- Note that `Shell(cwd=...)` is deprecated and ignored. A command starts in the workspace
+  working directory, so the workspace sets it and `FileSystem(root_dir=...)` matches it.
+- Note that the Act stage commits in platform code. `WorkspaceManager.commit` writes the
+  message `commit_message` builds, so the `Advances:`, `Plan-Step:`, and `Jira:` trailers are
+  guaranteed rather than requested. The prompt tells the model to leave its change
+  uncommitted. One commit covers one Act run, so a per step commit needs the engine to call
+  the executor once per step. `ActRequest.step_ids` already allows that.
+- Note that `WorkspaceManager.commit` disables the target repository's git hooks, with
+  `--no-verify` and `-c core.hooksPath=/dev/null`. A hook is a script inside the working tree,
+  and the agent can write one. It would then run on the host rather than inside the sandbox.
+
+## The loop and the worker
+
+Five notes from the phase 5 work. Each one records a decision the plan did not name, so a
+later reader does not read it as an oversight.
+
+- Note that a blocked cycle keeps its Jira lease. A released lease would let the worker claim
+  the same issue on the next poll, run the same stage, and block again on the same question.
+  So a cycle that parks on a question holds its lease until a person answers, and the lease
+  timeout is the only thing that frees it. Revisit this once the question queue can wake a
+  worker directly.
+- Note that the Observe stage scores under a `-observe` cycle id. `scoring_cycle_id` appends
+  the suffix, so the Observe councils write their own records rather than overwriting the
+  Improve records of the same cycle. The engine then has both scorecards to compare.
+- Note that the Observe stage drops the verdict cache on a cycle that could complete a
+  promotion streak. A cached verdict never counts toward a promotion, so a cached Observe
+  would stall the ladder rather than advance it. `needs_fresh_scoring` holds that rule.
+- Note that a `[worker]` configuration table exists and the plan named none. The plan asked
+  for `sodbreak worker` and listed no settings for it, so `WorkerSettings` adds
+  `poll_seconds`, `max_cycles`, `heartbeat_fraction`, and `remove_workspace`. The heartbeat
+  fraction is a share of `jira.lease_seconds`, so a renewal always lands inside the lease.
+- Note that `WorkspaceManager.head` carries a `# pragma: no cover` on its empty output guard.
+  `git rev-parse HEAD` exits non-zero on a repository with no commit, so the error path runs
+  first and the empty string branch is unreachable in practice.
+
 ## Compliance and reporting
 
 - Adopt `compliance-trestle` for real OSCAL assessment results. Version 5.2.1 shipped
@@ -130,6 +195,30 @@ Four limits come out of the phase 4 work. The first two bound what a sweep can m
   auditor rather than a developer. It is a heavy dependency for maturity level 1, so it waits.
 - Refresh the OWASP targets when a new edition lands. OWASP renumbers and renames categories
   between editions, and each target file records its edition in frontmatter for that reason.
+
+## Jira and the forges
+
+- Give `BitbucketForge` basic authentication for Bitbucket Cloud. It sends a bearer token
+  today, and a Cloud app password needs `Authorization: Basic` with the account name. A Data
+  Center personal access token does work as a bearer token, so the two paths differ.
+- Move the Jira search to `/rest/api/3/search/jql`. Jira Cloud has deprecated the offset based
+  `/search` endpoint, and `atlassian-python-api` still calls it. The Data Center paging path
+  sodbreak uses has the longer life of the two, so this is not urgent.
+- Note that the plan's verification section names `SODBREAK_REPO_URL`. The real variable is
+  `SODBREAK_FORGE__REPO_URL`, because `config.py` sets `env_nested_delimiter="__"`. Use the
+  nested name when you run the scratch repository check.
+- Note that the `Forge` protocol holds no `clone`, `create_branch`, or `push`. The plan listed
+  all three. `forges/workspace.py` owns every git operation instead, so one implementation
+  covers both forges and the protocol covers the API calls alone.
+- Note that `respx` cannot mock the Jira client. The plan named `respx` for the Jira calls,
+  and `respx` patches `httpx` alone. `atlassian-python-api` sends its requests through
+  `requests`. So the Jira tests use a `JiraApi` protocol fake for the logic, plus a recording
+  `requests` transport adapter for the one path that must prove the real URL and the real
+  headers. `respx` still covers both forges, because those call `httpx` directly. Revisit
+  this if `atlassian-python-api` gains an `httpx` transport.
+- Note that `@respx.mock` as a class decorator skips the class without a word. A test class
+  that needs a route must take the `respx_mock: respx.MockRouter` fixture parameter instead.
+  A silently skipped test reads as a passing test, so this one is worth remembering.
 
 ## Platform
 
@@ -145,8 +234,6 @@ Four limits come out of the phase 4 work. The first two bound what a sweep can m
 - Wire `SubAgents(shared_capabilities=[permissions, handler])` and turn `delegate_task` back
   on. The current build sets `sub_agents = false`, because a sub agent bypasses `Permissions`
   without that wiring.
-- Evaluate `BoxLiteSandbox`. It is a micro-VM and it offers an egress allowlist, which
-  `DockerContainer` does not.
 - Try the harness `github` extra for the pull request read path. It wraps GitHub's remote MCP
   server. Keep the `Forge` protocol for writes, because Bitbucket needs an HTTP client anyway.
   Note its own prompt injection warning: its results carry text from anyone who can open an

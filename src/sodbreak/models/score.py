@@ -13,22 +13,29 @@ to 100.
 :var MIN_LEVEL: The lowest rubric level.
 :var MAX_LEVEL: The highest rubric level.
 :var RUBRIC_LEVELS: Every valid rubric level, in order.
+:var MIN_MATURITY: The lowest project maturity.
+:var MAX_MATURITY: The highest project maturity.
 """
 
 from __future__ import annotations
 
 import enum
-from datetime import date
+from datetime import date, datetime
 
 from pydantic import BaseModel, Field, model_validator
 
 __all__ = [
     "MAX_LEVEL",
+    "MAX_MATURITY",
     "MIN_LEVEL",
+    "MIN_MATURITY",
     "RUBRIC_LEVELS",
     "ComplianceStatus",
     "Direction",
     "Exemption",
+    "MaturityMove",
+    "MaturityProposal",
+    "ProjectState",
     "Scorecard",
     "TargetScore",
     "level_to_score",
@@ -43,6 +50,12 @@ MAX_LEVEL = 5
 
 #: Every valid rubric level, in order. A target file has to anchor all of them.
 RUBRIC_LEVELS: tuple[int, ...] = (1, 2, 3, 4, 5)
+
+#: The lowest project maturity. Every target at maturity 1 is active here.
+MIN_MATURITY = 1
+
+#: The highest project maturity. Every shipped target is active here.
+MAX_MATURITY = 10
 
 
 class ComplianceStatus(enum.StrEnum):
@@ -220,3 +233,70 @@ class Scorecard(BaseModel):
         if not self.scores:
             return 0.0
         return sum(score.score for score in self.scores) / len(self.scores)
+
+    def is_fresh(self) -> bool:
+        """Report whether every verdict came from a council run.
+
+        A promotion rests on this. One cached verdict is enough to hold the streak,
+        because a promotion has no undo and a cache hit rests on no fresh judgment.
+
+        :returns: True when no score came from the cache. An empty scorecard returns False.
+        """
+        return bool(self.scores) and len(self.fresh()) == len(self.scores)
+
+
+class MaturityMove(enum.StrEnum):
+    """Which way the project maturity may move."""
+
+    HOLD = "hold"
+    PROMOTE = "promote"
+    DEMOTE = "demote"
+
+
+class MaturityProposal(BaseModel):
+    """A proposed change to the project maturity.
+
+    Promotion is the one decision in the loop with no undo that matters, so it reaches a
+    person as a proposal. Demotion is a proposal too. A project that quietly drops a band
+    hides the regression that caused it.
+    """
+
+    project_id: str = Field(min_length=1)
+    cycle_id: str = Field(min_length=1, description="The cycle whose scorecard raised it.")
+    move: MaturityMove = MaturityMove.HOLD
+    from_maturity: int = Field(ge=MIN_MATURITY, le=MAX_MATURITY)
+    to_maturity: int = Field(ge=MIN_MATURITY, le=MAX_MATURITY)
+    reason: str = Field(default="", description="One line a person reads before deciding.")
+    applied: bool = Field(
+        default=False,
+        description="The move has happened. Either a person confirmed it, or confirmation is off.",
+    )
+
+
+class ProjectState(BaseModel):
+    """The project maturity, and the streaks the promotion rule counts.
+
+    The rule is a quorum with hysteresis. A single good cycle moves nothing, and a single
+    bad cycle demotes nothing. :attr:`passing_streak` and :attr:`failing_streak` carry the
+    hysteresis across cycles, so they have to be durable.
+    """
+
+    project_id: str = Field(min_length=1)
+    maturity: int = Field(default=MIN_MATURITY, ge=MIN_MATURITY, le=MAX_MATURITY)
+    passing_streak: int = Field(
+        default=0,
+        ge=0,
+        description="Consecutive cycles that met the quorum on a fresh scorecard.",
+    )
+    failing_streak: int = Field(
+        default=0,
+        ge=0,
+        description="Consecutive cycles that fell below the quorum.",
+    )
+    last_cycle_id: str | None = None
+    last_quorum: float = Field(default=0.0, ge=0.0, le=1.0)
+    proposal: MaturityProposal | None = Field(
+        default=None,
+        description="The open proposal. A cycle that no longer qualifies withdraws it.",
+    )
+    updated_at: datetime | None = None

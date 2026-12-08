@@ -104,6 +104,13 @@ class TestPrefixes:
     def test_the_meta_sort_key_is_not_a_prefix_of_a_ballot(self) -> None:
         assert not keys.ballot_key("c-1", 1, "m-1")[1].startswith(keys.META)
 
+    def test_the_verdict_prefix_selects_verdicts_and_nothing_else(self) -> None:
+        """A resumed cycle reads its verdicts back with this prefix."""
+        prefix = keys.verdict_prefix()
+        assert keys.verdict_key("cy-1", "zen-explicit")[1].startswith(prefix)
+        assert not keys.plan_key("cy-1")[1].startswith(prefix)
+        assert not keys.stage_key("cy-1", 0, "improve")[1].startswith(prefix)
+
 
 class TestBlobKeys:
     """A blob key groups by cycle, so one prefix lists a whole cycle's output."""
@@ -118,12 +125,24 @@ class TestBlobKeys:
     def test_a_diff_key_names_the_cycle_and_the_step(self) -> None:
         assert keys.diff_blob_key("cy-1", "step-3") == "diffs/cy-1/step-3.patch"
 
+    def test_the_two_scorecards_of_one_cycle_get_two_keys(self) -> None:
+        """Improve and Observe both score the project, so the stage name is in the key."""
+        improve = keys.scorecard_blob_key("cy-1", "improve")
+        observe = keys.scorecard_blob_key("cy-1", "observe")
+        assert improve == "scorecards/cy-1/improve.json"
+        assert improve != observe
+
+    def test_a_plan_key_names_the_cycle(self) -> None:
+        assert keys.plan_blob_key("cy-1") == "plans/cy-1/plan.json"
+
     @pytest.mark.parametrize(
         "key",
         [
             keys.transcript_blob_key("cy-1", "c-7"),
             keys.evidence_blob_key("cy-1", "zen-explicit"),
             keys.diff_blob_key("cy-1", "step-3"),
+            keys.scorecard_blob_key("cy-1", "improve"),
+            keys.plan_blob_key("cy-1"),
         ],
     )
     def test_no_blob_key_starts_with_a_separator(self, key: str) -> None:
