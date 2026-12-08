@@ -64,6 +64,17 @@ suite rather than `make docs`.
 :prog: sodbreak config
 ```
 
+## sodbreak targets
+
+`validate` belongs in CI. It reports every bad file in one run, and it exits 2 when it finds
+one. See [targets](targets.md) for the file format and the maturity ladder.
+
+```{argparse}
+:module: sodbreak.cli.targets_cmd
+:func: get_argparse
+:prog: sodbreak targets
+```
+
 ## sodbreak storage
 
 Both actions repeat safely, so a deployment hook runs `init` on every upgrade. See

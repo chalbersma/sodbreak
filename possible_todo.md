@@ -46,6 +46,23 @@ k3d. Two pre-commit hooks wait on those directories too: `cfn-lint` on the templ
   transcript in the blob store already holds the readable copy. DynamoDB deletes an expired
   item at no cost.
 
+## Targets and the golden set
+
+Two honest limits in the phase 3 work. Both are worth fixing, and neither blocks a council.
+
+- Align the OWASP bodies with the published 2025 prose. The ten category codes and titles
+  come from the 2025 index, and `edition: "2025"` records that. The guidance bodies, the
+  evidence blocks, and the rubric anchors come from general knowledge of each control rather
+  than from the published text. So a body may emphasize a control the current edition
+  de-emphasizes. A later pass should read each category page and align the three body
+  headings against it. Until then, treat the codes as verified and the prose as my own.
+- Extend the case format to a paired tree, so direction accuracy becomes measurable. A council
+  judges `better`, `same`, or `worse` against a previous verdict. That needs a before tree and
+  an after tree, and a case holds one tree. `expected_direction` already sits on
+  `GoldenCase` for the later format, and no current case sets it. So the sweep cannot compute
+  its `direction_acc` column from this set, and the column stays empty rather than wrong.
+  A paired case would hold two `## Files` sections, or name a sibling case as its baseline.
+
 ## Councils and the experiment
 
 - Add a replay mode that reruns a logged council against a new model mix. The transcript holds

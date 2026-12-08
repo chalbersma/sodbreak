@@ -455,7 +455,11 @@ class Settings(BaseSettings):
     web: WebSettings = Field(default_factory=WebSettings)
     logs: LoggingSettings = Field(default_factory=LoggingSettings)
     golden: GoldenSettings = Field(default_factory=GoldenSettings)
-    targets_root: Path = Path("src/sodbreak/targets/library")
+
+    # None means the shipped library, which sodbreak.targets.library_path() finds through
+    # importlib.resources. A relative default would break in an installed wheel, because
+    # the library then sits in site-packages rather than beside the checkout.
+    targets_root: Path | None = None
 
     # Secrets. These read from the environment only. SecretDeniedTomlSource drops them
     # from a TOML file, and SecretStr keeps them out of a repr or a log line.

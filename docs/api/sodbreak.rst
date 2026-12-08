@@ -15,6 +15,7 @@ Subpackages
    sodbreak.cli
    sodbreak.models
    sodbreak.storage
+   sodbreak.targets
 
 Submodules
 ----------
@@ -23,4 +24,5 @@ Submodules
    :maxdepth: 4
 
    sodbreak.config
+   sodbreak.golden
    sodbreak.logging

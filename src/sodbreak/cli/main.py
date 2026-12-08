@@ -57,6 +57,11 @@ SUBCOMMANDS: tuple[Subcommand, ...] = (
         module="storage_cmd",
         help="Create or inspect the record table and the blob bucket.",
     ),
+    Subcommand(
+        name="targets",
+        module="targets_cmd",
+        help="List, show, or validate the markdown policy files councils score against.",
+    ),
 )
 
 
