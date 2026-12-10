@@ -84,12 +84,18 @@ jobs:
   docs:
     name: docs
     runs-on: ubuntu-latest
+    env:
+      # mise reads MISE_ENV from the environment, and it then layers mise.docs.toml on
+      # mise.toml. That adds java, plantuml, and merman for the diagram renderers. This
+      # sits at the job level rather than on one step, because every later step needs it.
+      #
+      # mise-action takes no `mise_env` input. It warned and dropped the value, so the
+      # renderers were never installed and six diagrams failed to render. `-W` then failed
+      # the build, which is the gate working.
+      MISE_ENV: docs
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v3
-        with:
-          # MISE_ENV=docs adds java, plantuml, and merman for the diagram renderers.
-          mise_env: docs
       - name: Install graphviz
         # PlantUML needs graphviz for a class or component diagram, and mise does not
         # package it. This is the one OS package the build installs outside mise.
