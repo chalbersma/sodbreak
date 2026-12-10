@@ -4,6 +4,12 @@
 #
 # sodbreak must also run against Bitbucket. A matching bitbucket-pipelines.yml is future work.
 # See possible_todo.md.
+#
+# Keep actions/checkout at v7 or later. This repository uses the SHA-256 object format.
+# Version 5 runs `git init` with no `--object-format`, so the runner builds a SHA-1
+# repository and every fetch fails with "mismatched algorithms: client sha1; server sha256".
+# Version 6 added the fix. It asks the API for the format and passes the flag when it reads
+# sha256. A downgrade breaks all four jobs before any command runs.
 
 name: ci
 
@@ -29,7 +35,7 @@ jobs:
     name: secrets
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           # gitleaks scans the history, so a shallow clone would miss an older commit.
           fetch-depth: 0
@@ -44,7 +50,7 @@ jobs:
     name: lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: jdx/mise-action@v3
       - name: Install dependencies
         run: uv sync --all-groups
@@ -55,7 +61,7 @@ jobs:
     name: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: jdx/mise-action@v3
       - name: Restore the uv cache
         uses: actions/cache@v4
@@ -79,7 +85,7 @@ jobs:
     name: docs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: jdx/mise-action@v3
         with:
           # MISE_ENV=docs adds java, plantuml, and merman for the diagram renderers.
