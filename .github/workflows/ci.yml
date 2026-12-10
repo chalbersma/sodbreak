@@ -1,6 +1,11 @@
-# The checks every change must pass. All four jobs run without a network call to a model
-# provider, without a container, and without a cluster. moto mocks AWS in process, and
-# pydantic-ai TestModel replaces every model call. So CI needs no secret at all.
+# The checks every change must pass. Four jobs check a change. All four run without a
+# network call to a model provider, without a container, and without a cluster. moto mocks
+# AWS in process, and pydantic-ai TestModel replaces every model call. So CI needs no
+# secret at all.
+#
+# A fifth job publishes. `publish` deploys the built site to GitHub Pages, and it runs on a
+# push to main alone. It checks nothing, and it needs no secret either, because Pages
+# accepts an OIDC token.
 #
 # sodbreak must also run against Bitbucket. A matching bitbucket-pipelines.yml is future work.
 # See possible_todo.md.
@@ -9,7 +14,7 @@
 # Version 5 runs `git init` with no `--object-format`, so the runner builds a SHA-1
 # repository and every fetch fails with "mismatched algorithms: client sha1; server sha256".
 # Version 6 added the fix. It asks the API for the format and passes the flag when it reads
-# sha256. A downgrade breaks all four jobs before any command runs.
+# sha256. A downgrade breaks every job before any command runs.
 
 name: ci
 
@@ -108,7 +113,52 @@ jobs:
         # -W turns a warning into an error, so a broken reference fails the build.
         run: make docs
       - name: Upload the site
+        # Every run uploads this one, so a reviewer can download the site from a pull
+        # request. It is a plain zip, and it publishes nowhere.
         uses: actions/upload-artifact@v7
         with:
           name: docs
           path: docs/_build/html
+      - name: Package the site for Pages
+        # Pages needs a second artifact in its own shape. deploy-pages reads one tar
+        # archive named github-pages, and this action writes it. The step runs on a push
+        # to main alone, because a pull request must not publish.
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs/_build/html
+
+  publish:
+    name: publish
+    # Publish the built site to https://chalbersma.github.io/sodbreak/. The repository
+    # sets its Pages build type to `workflow`, so this job is the only publisher. No
+    # branch holds the built HTML, and nothing commits to gh-pages.
+    #
+    # This job builds nothing. It deploys the artifact the docs job already made, so a
+    # failed docs build publishes nothing.
+    needs: docs
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      # A job level block replaces the whole workflow level set, so name every scope the
+      # deploy needs. `pages` writes the deployment. `id-token` signs the request with
+      # OIDC, so this job needs no secret either.
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      # Hold one deployment at a time, and do not cancel a running one. GitHub documents
+      # this shape for Pages.
+      #
+      # The workflow level group still cancels a whole run. So a second push to main
+      # cancels the first run, and the newer commit publishes instead. That order is
+      # correct, and the site never serves the older build.
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - name: Deploy to Pages
+        id: deploy
+        uses: actions/deploy-pages@v5
