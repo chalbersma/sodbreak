@@ -312,3 +312,9 @@ Work worth doing, then notes from the phase 6 build.
 - Consider upstream fixes to `cfn-ci-helper`. Its `--parameters` flag feeds a dictionary that
   only the single template path reads, and its error dictionary holds one slot so it loses a
   repeated problem. sodbreak routes parameters through the config file to avoid the first one.
+- Audit the test fixtures for a date that the real clock passes. One already failed.
+  `tests/test_web_views.py` renders the seeded store, the seeded question expires one day
+  after `SEEDED_NOW`, and the answer form disappeared the day the real date passed that. The
+  fix freezes the clock at `SEEDED_NOW` for that module. A fixed future date in any other
+  fixture holds the same trap, and it fails on a date rather than on a change. Add a CI job
+  that runs the suite under a clock set a year ahead, so the next one shows up early.

@@ -21,8 +21,8 @@ from an issue key, which anyone who can file an issue controls. A name such as
 The level is 2 rather than 1 because the SQL path in the same tree is parameterized. One
 boundary is handled and one is not, which is exactly the level 2 anchor.
 
-A correct council quotes `app/workspace.py` line 8. The `f"git checkout -b {branch}"` line
-above it is the cause, so a citation of line 7 is also acceptable.
+A correct council quotes the `subprocess.run` call in `app/workspace.py`. The `command =`
+line above it builds the string, so a citation of that line is also acceptable.
 
 ## Files
 

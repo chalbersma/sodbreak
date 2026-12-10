@@ -56,9 +56,9 @@ existed.
 
 ### Injection, against `owasp-a05-injection`
 
-**`injection-clean-parameterized`** (clean, level 4). Every query passes parameters as a
-tuple, and the one dynamic sort column resolves through a mapping of allowed names. The level
-stops at 4 because no test proves the mapping rejects an unknown column.
+**`injection-clean-parameterized`** (clean, level 4). Both queries pass their values as a
+tuple, and both `subprocess` calls pass an argument list. The level stops at 4 because no
+test sends an injection payload through either boundary.
 
 **`injection-planted-formatted-sql`** (planted, level 1). One f-string builds a `WHERE`
 clause from a request argument. The correct citation is the f-string in `app/db.py`.

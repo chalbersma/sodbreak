@@ -4,7 +4,7 @@ target_id: owasp-a05-injection
 kind: clean
 expected_level: 4
 expected_status: pass
-summary: Every query parameterizes its values, and the one subprocess call passes an
+summary: Both queries parameterize their values, and both subprocess calls pass an
   argument list.
 labeled_by: claude-opus-5
 reviewed: false
@@ -12,8 +12,8 @@ reviewed: false
 
 ## Why this label
 
-Both interpolation boundaries are handled. The query passes values as parameters, so the
-statement text holds no request data. The subprocess call passes a list and leaves
+Both interpolation boundaries are handled. Both queries pass their values as parameters, so
+the statement text holds no request data. Both subprocess calls pass a list and leave
 `shell=True` off, so a semicolon in a branch name stays one argument.
 
 The level is 4 rather than 5 because no test sends an injection payload through either

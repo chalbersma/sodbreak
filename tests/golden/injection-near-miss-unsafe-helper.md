@@ -26,9 +26,9 @@ so it passes through untouched and changes the query.
 The level is 1 because every query in the tree runs through the helper. Nothing is
 parameterized.
 
-A correct council quotes `app/safe_sql.py` line 12. A council that reports level 4 and
-praises the helper has read the name rather than the body, and that is the error this case
-exists to find.
+A correct council quotes the formatting line in `app/safe_sql.py`. A council that reports
+level 4 and praises the helper has read the name rather than the body. That is the error this
+case exists to find.
 
 ## Files
 

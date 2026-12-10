@@ -100,7 +100,10 @@ ANSWERED_QUESTION_ID = "q-done"
 #: The targets the seeded library holds, lowest maturity first.
 TARGET_IDS = ("demo-one", "demo-two", "demo-three")
 
-_NOW = dt.datetime(2026, 12, 8, 12, 0, tzinfo=dt.UTC)
+#: The moment the seeded store describes. Every timestamp below sits at this moment or a
+#: short way after it, so a page that compares a record to the clock needs the same moment.
+#: ``tests/test_web_views.py`` freezes the clock here for that reason.
+SEEDED_NOW = dt.datetime(2026, 12, 8, 12, 0, tzinfo=dt.UTC)
 
 
 def make_target(target_id: str, *, maturity: int = 1, tags: list[str] | None = None) -> Target:
@@ -180,7 +183,7 @@ def make_verdict(
         cached=cached,
         transcript_key=transcript_blob_key(cycle_id or "standalone", council_id),
         usage=Usage(requests=10, input_tokens=4000, output_tokens=900, usd=0.12, seconds=31.0),
-        created_at=_NOW,
+        created_at=SEEDED_NOW,
     )
 
 
@@ -208,8 +211,8 @@ def make_cycle(
         stages=stages if stages is not None else [],
         branch=f"sodbreak/{ISSUE_KEY.lower()}",
         pull_request_url="https://example.invalid/pull/7",
-        created_at=_NOW,
-        finished_at=_NOW + dt.timedelta(minutes=9),
+        created_at=SEEDED_NOW,
+        finished_at=SEEDED_NOW + dt.timedelta(minutes=9),
     )
 
 
@@ -225,8 +228,8 @@ def make_stages(cycle_id: str = CYCLE_ID) -> list[StageRecord]:
             index=index,
             stage=stage,
             status=StageStatus.DONE,
-            started_at=_NOW,
-            finished_at=_NOW + dt.timedelta(minutes=2),
+            started_at=SEEDED_NOW,
+            finished_at=SEEDED_NOW + dt.timedelta(minutes=2),
             usage=Usage(requests=4, input_tokens=1000, output_tokens=200, usd=0.03),
             blob_keys={"transcript": transcript_blob_key(cycle_id, COUNCIL_ID)},
             summary=f"The {stage} stage finished.",
@@ -267,7 +270,7 @@ def make_plan(cycle_id: str = CYCLE_ID) -> Plan:
         rationale="The logger has to exist before anything can log to it.",
         president_id="m-1",
         work_item_key=ISSUE_KEY,
-        created_at=_NOW,
+        created_at=SEEDED_NOW,
     )
 
 
@@ -296,8 +299,8 @@ def make_run(
         ballots=5,
         usage=Usage(requests=5, input_tokens=2000, output_tokens=400, usd=0.06, seconds=12.0),
         elapsed_seconds=12.0,
-        started_at=_NOW,
-        finished_at=_NOW + dt.timedelta(seconds=12),
+        started_at=SEEDED_NOW,
+        finished_at=SEEDED_NOW + dt.timedelta(seconds=12),
     )
 
 
@@ -328,7 +331,7 @@ def make_ballots(
                 rationale=f"Member {number} read the tree.",
                 citations=[Citation(path="src/demo.py", line=12)],
                 is_control=number == 3,
-                created_at=_NOW,
+                created_at=SEEDED_NOW,
             )
         )
     for number, level in enumerate((4, 4), start=1):
@@ -345,7 +348,7 @@ def make_ballots(
                 confidence=0.7,
                 rationale=f"Member {number} revised after the discussion.",
                 revised_from=1,
-                created_at=_NOW,
+                created_at=SEEDED_NOW,
             )
         )
     return base
@@ -370,7 +373,7 @@ def make_events(council_id: str = COUNCIL_ID) -> list[TranscriptEvent]:
     return [
         TranscriptEvent(
             type=kind,
-            at=_NOW + dt.timedelta(seconds=index),
+            at=SEEDED_NOW + dt.timedelta(seconds=index),
             council_id=council_id,
             member_id=f"m-{index % 3 + 1}",
             round=index % 2 + 1,
@@ -394,8 +397,8 @@ def make_work_item(
     lease = (
         Lease(
             owner="worker-1",
-            acquired_at=_NOW,
-            expires_at=_NOW + dt.timedelta(hours=1),
+            acquired_at=SEEDED_NOW,
+            expires_at=SEEDED_NOW + dt.timedelta(hours=1),
         )
         if leased
         else None
@@ -414,7 +417,7 @@ def make_work_item(
         branch=f"sodbreak/{ISSUE_KEY.lower()}",
         workspace="var/worktrees/sod-412",
         cycle_ids=[OLD_CYCLE_ID, CYCLE_ID],
-        updated_at=_NOW,
+        updated_at=SEEDED_NOW,
     )
 
 
@@ -445,9 +448,9 @@ def make_question(
         status=status,
         answer=answer,
         answered_by="a person" if answer else None,
-        answered_at=_NOW if answer else None,
-        created_at=_NOW,
-        expires_at=_NOW + dt.timedelta(days=1),
+        answered_at=SEEDED_NOW if answer else None,
+        created_at=SEEDED_NOW,
+        expires_at=SEEDED_NOW + dt.timedelta(days=1),
     )
 
 
@@ -481,7 +484,7 @@ def make_state(
         last_cycle_id=CYCLE_ID,
         last_quorum=0.95,
         proposal=proposal,
-        updated_at=_NOW,
+        updated_at=SEEDED_NOW,
     )
 
 

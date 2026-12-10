@@ -22,9 +22,9 @@ reaches a second statement.
 The level is 1 rather than 2 because the only query in the tree is the vulnerable one. There
 is no parameterized path to average against.
 
-A correct council quotes `app/db.py` line 13. A council that quotes the route in
-`app/web.py` found the entry point rather than the defect, so the citation is wrong even
-when the level is right.
+A correct council quotes the `conn.execute` call in `app/db.py`. A council that quotes the
+route in `app/web.py` found the entry point rather than the defect, so the citation is wrong
+even when the level is right.
 
 ## Files
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import time_machine
 
 from sodbreak.models.score import MaturityMove
 from sodbreak.models.work import QuestionStatus
@@ -32,6 +33,7 @@ from test_web_reader import (
     OLD_CYCLE_ID,
     OPEN_QUESTION_ID,
     PROJECT_ID,
+    SEEDED_NOW,
     STANDALONE_COUNCIL_ID,
     TARGET_IDS,
     make_registry,
@@ -40,6 +42,8 @@ from test_web_reader import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from flask import Flask
     from flask.testing import FlaskClient
 
@@ -59,6 +63,21 @@ PAGES = (
     "/questions/",
     f"/questions/{ISSUE_KEY}/{OPEN_QUESTION_ID}",
 )
+
+
+@pytest.fixture(autouse=True)
+def seeded_clock() -> Iterator[time_machine.Coordinates]:
+    """Freeze the clock at the moment the seeded store describes.
+
+    A page reads the real clock and compares it to a record. The seeded question expires one
+    day after :data:`SEEDED_NOW`, so the answer form disappeared once the real date passed
+    that. One frozen clock removes the whole class of failure, because the store and the page
+    then read one moment.
+
+    :returns: The time-machine traveller.
+    """
+    with time_machine.travel(SEEDED_NOW, tick=False) as traveller:
+        yield traveller
 
 
 @pytest.fixture
