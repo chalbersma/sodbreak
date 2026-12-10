@@ -39,7 +39,7 @@ jobs:
         with:
           # gitleaks scans the history, so a shallow clone would miss an older commit.
           fetch-depth: 0
-      - uses: jdx/mise-action@v3
+      - uses: jdx/mise-action@v5
         with:
           experimental: true
       - name: Scan the history and the working tree for secrets
@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v3
+      - uses: jdx/mise-action@v5
       - name: Install dependencies
         run: uv sync --all-groups
       - name: Check style and formatting
@@ -62,9 +62,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v3
+      - uses: jdx/mise-action@v5
       - name: Restore the uv cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.UV_CACHE_DIR }}
           key: uv-${{ runner.os }}-${{ hashFiles('uv.lock') }}
@@ -75,7 +75,7 @@ jobs:
         run: make test
       - name: Upload the coverage report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage
           path: .coverage
@@ -89,13 +89,15 @@ jobs:
       # mise.toml. That adds java, plantuml, and merman for the diagram renderers. This
       # sits at the job level rather than on one step, because every later step needs it.
       #
-      # mise-action takes no `mise_env` input. It warned and dropped the value, so the
+      # mise-action v3 took no `mise_env` input. It warned and dropped the value, so the
       # renderers were never installed and six diagrams failed to render. `-W` then failed
-      # the build, which is the gate working.
+      # the build, which is the gate working. Version 5 does take the input, and the
+      # variable still beats it, because `make docs` resolves both renderers through PATH
+      # in a later step.
       MISE_ENV: docs
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v3
+      - uses: jdx/mise-action@v5
       - name: Install graphviz
         # PlantUML needs graphviz for a class or component diagram, and mise does not
         # package it. This is the one OS package the build installs outside mise.
@@ -106,7 +108,7 @@ jobs:
         # -W turns a warning into an error, so a broken reference fails the build.
         run: make docs
       - name: Upload the site
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: docs
           path: docs/_build/html
