@@ -1,0 +1,70 @@
+# Every environment variable sodbreak reads. Copy this file to .envrc and fill in the values.
+#
+#   cp .envrc.example .envrc && direnv allow
+#
+# git ignores .envrc. Never commit it, and never copy a value out of it into a tracked file.
+# A gitleaks pre-commit hook scans staged changes, so a pasted credential fails the commit.
+#
+# This file holds names only. Every value below is empty on purpose.
+
+# ---------------------------------------------------------------------------------------
+# Model providers. pydantic-ai reads these itself, so they carry no SODBREAK_ prefix.
+# Set only the ones your [models] table uses.
+# ---------------------------------------------------------------------------------------
+export ANTHROPIC_API_KEY=
+export FIREWORKS_API_KEY=
+# A self hosted LiteLLM gateway, for the `litellm:` model prefix.
+export LITELLM_API_BASE=
+export LITELLM_API_KEY=
+
+# ---------------------------------------------------------------------------------------
+# Jira. The work queue reads a JQL query, so the account needs browse and comment rights
+# on the project only.
+# ---------------------------------------------------------------------------------------
+export SODBREAK_JIRA__URL=
+export SODBREAK_JIRA_USER=
+export SODBREAK_JIRA_TOKEN=
+
+# ---------------------------------------------------------------------------------------
+# The git forge. Set the token for the forge you use. The token needs permission to push a
+# branch and to open a pull request. It must not need merge rights: a human reviews and
+# merges every pull request sodbreak opens.
+# ---------------------------------------------------------------------------------------
+export SODBREAK_FORGE__KIND=
+export SODBREAK_FORGE__ORG=
+export SODBREAK_FORGE__REPO=
+export SODBREAK_GITHUB_TOKEN=
+export SODBREAK_BITBUCKET_TOKEN=
+# Bitbucket Data Center needs its base URL. Bitbucket Cloud and GitHub do not.
+export SODBREAK_FORGE__BASE_URL=
+# What git clones. Leave it empty to derive an HTTPS URL from the kind, org, and repo.
+# Point it at a local path to run a cycle against a scratch repository.
+export SODBREAK_FORGE__REPO_URL=
+
+# ---------------------------------------------------------------------------------------
+# The web application. Flask signs its session cookie and its CSRF token with this key.
+# Generate one with: python -c 'import secrets; print(secrets.token_urlsafe(48))'
+# ---------------------------------------------------------------------------------------
+export SODBREAK_WEB_SECRET_KEY=
+
+# ---------------------------------------------------------------------------------------
+# AWS. Leave the endpoint variables unset in the cloud. boto3 then reaches real AWS.
+# Set them to point at DynamoDB Local and MinIO instead. The application code never
+# passes endpoint_url, so these two variables are the whole local and cloud switch.
+# ---------------------------------------------------------------------------------------
+export AWS_REGION=
+export AWS_PROFILE=
+# export AWS_ENDPOINT_URL_DYNAMODB=http://localhost:8000
+# export AWS_ENDPOINT_URL_S3=http://localhost:9000
+
+# ---------------------------------------------------------------------------------------
+# sodbreak itself. Every key in config/sodbreak.toml has a variable. A nested key uses a
+# double underscore. These are the ones worth overriding per developer.
+# ---------------------------------------------------------------------------------------
+# export SODBREAK_CONFIG_FILE=config/sodbreak.toml
+# export SODBREAK_PROJECT__ID=sodbreak
+# export SODBREAK_PROJECT__MATURITY=1
+# export SODBREAK_COUNCIL__DEFAULT__MEMBERS=5
+# export SODBREAK_ACT__SANDBOX=docker
+# export SODBREAK_STORAGE__BACKEND=dynamo
+# export SODBREAK_LOGS__LEVEL=INFO

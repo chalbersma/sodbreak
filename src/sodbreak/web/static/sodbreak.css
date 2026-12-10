@@ -1,0 +1,365 @@
+/*
+ * The whole stylesheet. One file, no build step, no bundler.
+ *
+ * The status colors carry meaning, so each one also shows a word in the cell. Color alone
+ * would fail a reader who cannot see the difference.
+ */
+
+:root {
+  --ink: #1b1d22;
+  --paper: #fbfbfa;
+  --line: #d8d6d1;
+  --muted: #6b6f76;
+  --ok: #1f7a4c;
+  --warn: #9a6400;
+  --bad: #a32020;
+  --link: #1b4f9c;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 16px/1.5 ui-sans-serif, system-ui, sans-serif;
+}
+
+a {
+  color: var(--link);
+}
+
+code,
+pre {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
+  font-size: 0.9em;
+}
+
+/* --- the frame ------------------------------------------------------------------- */
+
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: baseline;
+  padding: 0.75rem 1.5rem;
+  border-bottom: 1px solid var(--line);
+  background: #fff;
+}
+
+.bar .brand {
+  font-weight: 700;
+  text-decoration: none;
+  color: var(--ink);
+}
+
+.bar .project {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.bar nav {
+  display: flex;
+  gap: 1rem;
+  margin-left: auto;
+}
+
+.badge {
+  display: inline-block;
+  min-width: 1.4em;
+  padding: 0 0.35em;
+  border-radius: 1em;
+  background: var(--bad);
+  color: #fff;
+  font-size: 0.75rem;
+  text-align: center;
+}
+
+main {
+  max-width: 68rem;
+  margin: 0 auto;
+  padding: 1.5rem;
+}
+
+footer {
+  max-width: 68rem;
+  margin: 0 auto;
+  padding: 1.5rem;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+h1 {
+  margin-top: 0;
+  font-size: 1.6rem;
+}
+
+h2 {
+  margin-top: 2rem;
+  font-size: 1.15rem;
+}
+
+h3 {
+  font-size: 1rem;
+}
+
+.lead {
+  color: var(--muted);
+  max-width: 48rem;
+}
+
+.note {
+  color: var(--muted);
+  font-size: 0.85rem;
+  max-width: 48rem;
+}
+
+.warn {
+  padding: 0.5rem 0.75rem;
+  border-left: 3px solid var(--warn);
+  background: #fff8e8;
+}
+
+.reason {
+  padding: 0.5rem 0.75rem;
+  border-left: 3px solid var(--line);
+  background: #fff;
+  white-space: pre-wrap;
+}
+
+/* --- messages -------------------------------------------------------------------- */
+
+.flashes {
+  list-style: none;
+  max-width: 68rem;
+  margin: 1rem auto 0;
+  padding: 0 1.5rem;
+}
+
+.flash {
+  padding: 0.5rem 0.75rem;
+  border-left: 3px solid var(--ok);
+  background: #fff;
+}
+
+.flash.error {
+  border-left-color: var(--bad);
+}
+
+/* --- tables ---------------------------------------------------------------------- */
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.5rem 0 1rem;
+  background: #fff;
+}
+
+th,
+td {
+  padding: 0.4rem 0.6rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+  font-size: 0.9rem;
+}
+
+th {
+  color: var(--muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+tr.inactive td {
+  color: var(--muted);
+}
+
+.status-pass td,
+.status-done td,
+td.status-pass {
+  box-shadow: inset 3px 0 0 var(--ok);
+}
+
+.status-fail td,
+.status-failed td,
+td.status-fail {
+  box-shadow: inset 3px 0 0 var(--bad);
+}
+
+.status-blocked td,
+.status-exempt td,
+.status-open td,
+td.status-exempt {
+  box-shadow: inset 3px 0 0 var(--warn);
+}
+
+tr.at-level td {
+  background: #eef5ee;
+  font-weight: 600;
+}
+
+/* --- pairs, cards, and forms ------------------------------------------------------ */
+
+.pairs {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.25rem 1rem;
+  margin: 1rem 0;
+}
+
+.pairs dt {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.pairs dd {
+  margin: 0;
+}
+
+.card {
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #fff;
+}
+
+.card.proposal {
+  border-left: 3px solid var(--warn);
+}
+
+.button {
+  padding: 0.4rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+
+.button.primary {
+  border-color: var(--ok);
+  background: var(--ok);
+  color: #fff;
+}
+
+label {
+  display: block;
+  margin-bottom: 0.25rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+input[type="text"],
+select {
+  width: 100%;
+  max-width: 32rem;
+  padding: 0.4rem;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  font: inherit;
+  margin-bottom: 0.75rem;
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.5rem 0 1rem;
+  font-size: 0.85rem;
+}
+
+.filters a {
+  padding: 0.15rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 1em;
+  background: #fff;
+  text-decoration: none;
+}
+
+.filters a.on {
+  border-color: var(--link);
+  background: var(--link);
+  color: #fff;
+}
+
+.tag {
+  padding: 0 0.4em;
+  border: 1px solid var(--line);
+  border-radius: 1em;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+/* --- long text and transcripts ---------------------------------------------------- */
+
+pre.body {
+  max-height: 32rem;
+  overflow: auto;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  background: #fff;
+  white-space: pre-wrap;
+}
+
+.steps li {
+  margin-bottom: 0.75rem;
+}
+
+.steps .meta {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.transcript {
+  list-style: none;
+  padding: 0;
+}
+
+.transcript .event {
+  padding: 0.5rem 0.75rem;
+  border-left: 3px solid var(--line);
+  margin-bottom: 0.4rem;
+  background: #fff;
+}
+
+.transcript .event.verdict {
+  border-left-color: var(--ok);
+}
+
+.transcript .event.dissent {
+  border-left-color: var(--bad);
+}
+
+.transcript .when,
+.transcript .who {
+  color: var(--muted);
+  font-size: 0.8rem;
+  margin-right: 0.5rem;
+}
+
+.transcript .what {
+  font-weight: 600;
+  margin-right: 0.5rem;
+}
+
+.payload {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0 0.75rem;
+  margin: 0.25rem 0 0;
+  font-size: 0.85rem;
+}
+
+.payload dt {
+  color: var(--muted);
+}
+
+.payload dd {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

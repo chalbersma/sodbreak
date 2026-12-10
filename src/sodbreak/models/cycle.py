@@ -1,0 +1,164 @@
+"""One cycle of Improve, Plan, Act, and Observe.
+
+The four stages always run in that order, and :data:`STAGE_ORDER` holds it. Improve scores
+the project. Plan writes the next plan. Act carries it out and opens a pull request.
+Observe scores the project again and compares.
+
+A cycle is the unit the budget applies to. :mod:`sodbreak.loop.budget` enforces the cycle
+ceilings itself, because the harness sees one run at a time and cannot see a total across
+several runs.
+
+:var STAGE_ORDER: The four stages, in the order they run.
+"""
+
+from __future__ import annotations
+
+import enum
+from datetime import datetime
+
+from pydantic import BaseModel, Field
+
+from sodbreak.models.usage import Usage
+
+__all__ = [
+    "STAGE_ORDER",
+    "Cycle",
+    "CycleStatus",
+    "Stage",
+    "StageRecord",
+    "StageStatus",
+]
+
+
+class Stage(enum.StrEnum):
+    """One of the four stages of a cycle."""
+
+    IMPROVE = "improve"
+    PLAN = "plan"
+    ACT = "act"
+    OBSERVE = "observe"
+
+
+#: The stages in the order they run. The engine walks this tuple.
+STAGE_ORDER: tuple[Stage, ...] = (Stage.IMPROVE, Stage.PLAN, Stage.ACT, Stage.OBSERVE)
+
+
+class StageStatus(enum.StrEnum):
+    """How one stage of a cycle ended."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    DONE = "done"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+
+class CycleStatus(enum.StrEnum):
+    """How one cycle stands.
+
+    ``BLOCKED`` means the cycle waits on a human. An approval request and an unanswered
+    question both land here, and the question queue in the web UI is how they clear.
+    """
+
+    PENDING = "pending"
+    RUNNING = "running"
+    BLOCKED = "blocked"
+    DONE = "done"
+    FAILED = "failed"
+
+
+class StageRecord(BaseModel):
+    """What happened in one stage.
+
+    :attr:`blob_keys` points at the large output. A transcript, a diff, and an evidence
+    pack all live in the blob store, and the record holds the key. This keeps the record
+    small and the audit trail complete.
+    """
+
+    cycle_id: str = Field(min_length=1)
+    index: int = Field(ge=0, description="Position in the cycle, counting from zero.")
+    stage: Stage
+    status: StageStatus = StageStatus.PENDING
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    usage: Usage = Field(default_factory=Usage)
+    blob_keys: dict[str, str] = Field(
+        default_factory=dict,
+        description="A label mapped to a blob store key, such as transcript or diff.",
+    )
+    summary: str = Field(default="", description="One line for the dashboard.")
+    error: str | None = Field(default=None, description="Why the stage failed, when it did.")
+
+    def elapsed_seconds(self) -> float | None:
+        """Return the wall time the stage took.
+
+        :returns: The elapsed seconds, or None while the stage has not finished.
+        """
+        if self.started_at is None or self.finished_at is None:
+            return None
+        return (self.finished_at - self.started_at).total_seconds()
+
+
+class Cycle(BaseModel):
+    """One pass of the four stages."""
+
+    id: str = Field(min_length=1)
+    project_id: str = Field(min_length=1)
+    maturity: int = Field(ge=1, le=10, description="The project maturity this cycle ran at.")
+    status: CycleStatus = CycleStatus.PENDING
+    work_item_key: str | None = Field(
+        default=None,
+        description="The Jira issue that supplied the work. None for a scheduled cycle.",
+    )
+    stages: list[StageRecord] = Field(default_factory=list)
+    dry_run: bool = Field(
+        default=False,
+        description="Run every stage but open no pull request and push no branch.",
+    )
+    branch: str | None = None
+    pull_request_url: str | None = None
+    created_at: datetime | None = None
+    finished_at: datetime | None = None
+
+    def stage_record(self, stage: Stage) -> StageRecord | None:
+        """Return the record for one stage.
+
+        Observe and Improve both score the project, so a later design may run one stage
+        twice. This returns the first match, which is the one the engine wrote.
+
+        :param stage: The stage to look up.
+        :returns: The record, or None when the stage has not started.
+        """
+        for record in self.stages:
+            if record.stage is stage:
+                return record
+        return None
+
+    def usage(self) -> Usage:
+        """Return the cost of every stage so far.
+
+        :returns: The rolled up usage.
+        """
+        return Usage.total([record.usage for record in self.stages])
+
+    def is_finished(self) -> bool:
+        """Report whether the cycle needs no more work.
+
+        :returns: True when the cycle is done or failed.
+        """
+        return self.status in (CycleStatus.DONE, CycleStatus.FAILED)
+
+    def next_stage(self) -> Stage | None:
+        """Return the stage the engine should run next.
+
+        :returns: The next stage, or None when every stage has finished.
+        """
+        finished = {
+            record.stage
+            for record in self.stages
+            if record.status in (StageStatus.DONE, StageStatus.SKIPPED)
+        }
+        for stage in STAGE_ORDER:
+            if stage not in finished:
+                return stage
+        return None

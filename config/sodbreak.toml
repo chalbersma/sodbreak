@@ -1,0 +1,169 @@
+# Default configuration for sodbreak. This file belongs in git.
+#
+# Three sources supply a value. This file holds the defaults. The environment overrides the
+# file. A command line flag overrides both. So `sodbreak config show` is the only honest
+# answer to "what is this process using".
+#
+# Every key here has an environment variable. The prefix is SODBREAK_ and a nested key uses a
+# double underscore, so SODBREAK_COUNCIL__DEFAULT__MEMBERS=7 sets the default council size.
+#
+# Secrets must not appear in this file. sodbreak drops a secret key if it finds one here, so a
+# credential written below has no effect. Put secrets in .envrc, which git ignores.
+
+[project]
+id = "sodbreak"
+# Maturity gates the target library. A target activates when its own maturity value is at or
+# below this one. Start at 1 and work up, so the early cycles stay cheap and focused.
+maturity = 1
+# The rubric level that counts as a pass. Each target defines five anchored levels.
+pass_level = 4
+# Promotion is a quorum with hysteresis, not a unanimity rule. A unanimity rule lets one hard
+# target freeze the project forever.
+promote_quorum = 0.9
+promote_cycles = 2
+# A target in outright FAIL blocks a promotion whatever the quorum says, so the quorum cannot
+# hide a real problem.
+promote_blocking_fail = 0
+# Promotion is the one decision with no useful undo, so a human confirms it.
+promote_confirm = true
+demote_cycles = 3
+
+# The council that scores one target. This shape is what the central experiment varies, so
+# every part of it is configuration. `sodbreak council sweep` reads a grid of these.
+[council.default]
+members = 5
+rounds = 2
+election = "plurality"
+# median | president. The median is robust to one outlier. The sweep settles which wins.
+aggregator = "median"
+# Hold one member out of the discussion. Its final ballot shows what the discussion was worth,
+# at no extra model calls.
+control_member = true
+# Skip a council when the evidence hash matches the last verdict. Thirty active targets would
+# otherwise cost about 600 model calls per cycle, mostly re-deciding nothing.
+cache_verdicts = true
+model_mix = [
+  "councilor.fast",
+  "councilor.fast",
+  "councilor.deep",
+  "councilor.deep",
+  "councilor.contrarian",
+]
+
+# The single council that writes the next plan. A plan is prose, so a merge beats a median.
+[council.meta]
+members = 3
+rounds = 2
+election = "median_ballot"
+aggregator = "president"
+control_member = false
+model_mix = ["planner.deep", "planner.deep", "planner.contrarian"]
+
+# The only place a model name appears. Council code names a role and never a model, so one
+# edit here swaps the whole mix. pydantic-ai resolves the prefix itself.
+[models]
+"councilor.fast" = "fireworks:llama-v3p3-70b-instruct"
+"councilor.deep" = "fireworks:deepseek-v3"
+"councilor.contrarian" = "anthropic:claude-sonnet-5"
+"planner.deep" = "anthropic:claude-opus-5-5"
+"planner.contrarian" = "fireworks:deepseek-v3"
+"actor" = "anthropic:claude-opus-5-5"
+"evidence" = "anthropic:claude-sonnet-5"
+# A self hosted LiteLLM gateway works through the litellm prefix. It talks HTTP to the
+# gateway and needs no Python package.
+# "councilor.alt" = "litellm:my-model"
+
+[jira]
+url = ""
+project_key = "SOD"
+jql = "project = SOD AND status = 'Ready for Agent' ORDER BY priority DESC"
+lease_seconds = 3600
+page_size = 50
+comment_on_question = true
+
+[forge]
+kind = "github"
+base_url = ""
+org = ""
+repo = ""
+# What git clones. Empty derives an HTTPS URL from the kind, the org, and the repo. A test
+# points this at a scratch repository on disk.
+repo_url = ""
+default_branch = "main"
+branch_prefix = "sodbreak/"
+# One bare mirror per repository, with a git worktree per issue. A full clone per issue
+# re-downloads the whole history every time.
+mirror_root = "var/mirrors"
+worktree_root = "var/worktrees"
+
+[act]
+# docker | kubernetes | local. The harness documentation says its own allowlists are
+# best effort and not a security boundary, so an unattended run uses a real sandbox.
+sandbox = "docker"
+# Matches the first token of a command only. An empty list means allow-all in the harness,
+# not deny-all, so sodbreak rejects an empty list at startup.
+allowed_commands = ["git", "python", "uv", "pytest", "ruff", "make"]
+# The harness refuses a command that holds any of these substrings. Without them
+# "git status; curl http://elsewhere" passes the allowlist on the first word. The > entry
+# covers >> and the < entry covers a heredoc.
+denied_operators = [";", "&&", "||", "|", "&", "$(", "`", ">", "<"]
+permissions_mode = "auto"
+shell_timeout = 120.0
+container_image = "python:3.14-slim-trixie"
+working_dir = "/work"
+# A sub agent bypasses Permissions unless SubAgents receives the shared capabilities.
+sub_agents = false
+
+[worker]
+# How long the worker waits after a poll that claimed nothing.
+poll_seconds = 30.0
+# Stop after this many cycles. 0 runs until something stops the worker.
+max_cycles = 0
+# Renew the lease after this share of jira.lease_seconds passes. A long Act run outlives
+# one lease period, and a lapsed lease lets a second worker claim the same issue.
+heartbeat_fraction = 0.5
+# Remove the worktree once a cycle finishes. A long lived worker fills a disk without this.
+remove_workspace = true
+
+[budget]
+max_cycle_tokens = 2000000
+max_cycle_usd = 25.0
+max_act_runs = 3
+# These three map onto harness UsageLimits fields. Note that request_limit defaults to 50
+# even when a caller passes nothing, so sodbreak always sets it on purpose.
+act_request_limit = 200
+act_tool_calls_limit = 400
+act_run_usd = 5.0
+council_run_usd = 2.0
+
+[storage]
+# dynamo | memory
+backend = "dynamo"
+table_name = "sodbreak"
+bucket = "sodbreak-artifacts"
+region = "us-east-1"
+status_index = "gsi_status"
+# No endpoint URL appears here. boto3 reads AWS_ENDPOINT_URL_DYNAMODB and AWS_ENDPOINT_URL_S3
+# from the environment, and the Helm chart sets them on the local path only. So the
+# application code is identical locally and in the cloud.
+
+[web]
+host = "127.0.0.1"
+port = 8000
+api_prefix = "/api/v1"
+api_title = "sodbreak"
+api_version = "v1"
+openapi_version = "3.1.0"
+debug = false
+
+[logs]
+level = "INFO"
+# A cluster reads JSON. Pass --text-logs at a terminal.
+json_output = true
+
+[golden]
+root = "tests/golden"
+# The review gate. While any case carries `reviewed: false`, the sweep prints a warning
+# banner and writes no result file. This keeps an unreviewed label from becoming the
+# benchmark by default.
+require_reviewed = true

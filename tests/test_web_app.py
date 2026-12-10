@@ -1,0 +1,243 @@
+"""Cover the application factory.
+
+One factory serves three callers. ``sodbreak serve`` calls it with resolved settings,
+gunicorn reaches it through :mod:`sodbreak.web.wsgi`, and a test calls it with memory
+stores. So a defect here reaches every caller at once.
+
+:class:`TestErrorResponses` is the one class worth reading twice. flask-smorest registers
+one handler for every :class:`werkzeug.exceptions.HTTPException`, and a handler registered
+for one status code beats it. So the page handler has to check the request path, or the API
+answers an HTML page to a JSON client.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from sodbreak.config import Settings
+from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
+from sodbreak.web.app import SECRET_KEY_LENGTH, create_app
+from sodbreak.web.context import EXTENSION_KEY, context
+from test_web_reader import make_registry
+
+if TYPE_CHECKING:
+    from flask import Flask
+
+PREFIX = "/api/v1"
+
+
+def build(settings: Settings | None = None, **kwargs: Any) -> Flask:
+    """Build an application over memory stores.
+
+    :param settings: The settings. ``None`` loads them.
+    :param kwargs: Extra arguments for the factory.
+    :returns: The application.
+    """
+    kwargs.setdefault("records", MemoryRecordStore())
+    kwargs.setdefault("blobs", MemoryBlobStore())
+    kwargs.setdefault("registry", make_registry())
+    return create_app(settings, **kwargs)
+
+
+@pytest.fixture
+def app(no_config_file: Any) -> Flask:
+    """Build one application with the default settings.
+
+    :param no_config_file: Keeps a developer's own config file out of the test.
+    :returns: The application.
+    """
+    return build()
+
+
+class TestTheFactory:
+    def test_it_builds_with_no_settings(self, app: Flask) -> None:
+        """A gunicorn worker reaches the factory this way, through the wsgi module."""
+        assert app.name == "sodbreak.web.app"
+
+    def test_it_reads_a_config_file(self, config_file: Any) -> None:
+        """A container mounts the file, and the environment overrides it."""
+        app = build(config_file=str(config_file))
+        with app.app_context():
+            assert context().settings.project.id != ""
+
+    def test_it_stores_the_context_under_one_key(self, app: Flask) -> None:
+        """Every handler reads the context back through that key."""
+        assert EXTENSION_KEY in app.extensions
+
+    def test_the_context_holds_every_collaborator(self, app: Flask) -> None:
+        """A missing one would raise on the first request rather than at startup."""
+        held = app.extensions[EXTENSION_KEY]
+        for name in ("settings", "reader", "registry", "feedback", "writer"):
+            assert getattr(held, name) is not None
+
+    def test_the_context_needs_an_application(self) -> None:
+        """A handler outside a request context reads nothing, and the error says so."""
+        with pytest.raises(RuntimeError):
+            context()
+
+    def test_a_foreign_application_is_refused(self) -> None:
+        """A Flask application somebody else built holds no context, so the read fails loudly."""
+        from flask import Flask as PlainFlask
+
+        other = PlainFlask(__name__)
+        other.extensions[EXTENSION_KEY] = "not a context"
+        with other.app_context(), pytest.raises(RuntimeError, match="create_app"):
+            context()
+
+    def test_it_builds_the_stores_when_none_arrive(self, no_config_file: Any) -> None:
+        """``sodbreak serve`` passes no store, so the factory builds the configured one."""
+        settings = Settings(storage={"backend": "memory"}, web_secret_key="a key")
+        app = create_app(settings, registry=make_registry())
+        with app.app_context():
+            assert context().reader.health()["status"] == "ok"
+
+
+class TestConfiguration:
+    def test_the_api_options_come_from_the_settings(self, no_config_file: Any) -> None:
+        """flask-smorest reads them from ``app.config`` rather than from a constructor."""
+        app = build(Settings(web={"api_title": "another name"}, web_secret_key="a key"))
+        assert app.config["API_TITLE"] == "another name"
+
+    def test_the_openapi_document_sits_under_the_api_prefix(self, app: Flask) -> None:
+        """A client finds the document beside the endpoints it describes."""
+        assert app.config["OPENAPI_URL_PREFIX"] == PREFIX
+        assert app.test_client().get(f"{PREFIX}/openapi.json").status_code == 200
+
+    @pytest.mark.parametrize(
+        "name",
+        ["project_id", "api_prefix", "htmx_url", "htmx_integrity"],
+    )
+    def test_every_template_global_is_set(self, app: Flask, name: str) -> None:
+        """``base.html`` reads all four, so a missing one renders an empty attribute."""
+        assert name in app.jinja_env.globals
+
+    def test_htmx_is_not_configured_by_default(self, app: Flask) -> None:
+        """An empty default loads no third party script, which is the safe default."""
+        assert app.jinja_env.globals["htmx_url"] == ""
+
+    def test_a_configured_htmx_url_reaches_the_page(self, no_config_file: Any) -> None:
+        """A deployment names the URL and the hash the browser checks it against."""
+        app = build(
+            Settings(
+                web={"htmx_url": "https://cdn.invalid/htmx.js", "htmx_integrity": "sha384-x"},
+                web_secret_key="a key",
+            )
+        )
+        body = app.test_client().get("/").text
+        assert "https://cdn.invalid/htmx.js" in body
+        assert "sha384-x" in body
+
+    def test_the_debug_setting_reaches_the_application(self, no_config_file: Any) -> None:
+        """``sodbreak serve --debug`` arrives through the settings, not through a flag."""
+        assert build(Settings(web={"debug": True}, web_secret_key="a key")).debug
+
+
+class TestTheSecretKey:
+    def test_a_configured_key_is_used(self, no_config_file: Any) -> None:
+        """One key across two gunicorn workers is what keeps a session working."""
+        app = build(Settings(web_secret_key="the configured key"))
+        assert app.config["SECRET_KEY"] == "the configured key"
+
+    def test_a_missing_key_is_generated(self, no_config_file: Any) -> None:
+        """A developer with a scratch store wants a dashboard, not a configuration error."""
+        app = build(Settings())
+        assert len(app.config["SECRET_KEY"]) >= SECRET_KEY_LENGTH
+
+    def test_a_missing_key_logs_a_warning(
+        self,
+        no_config_file: Any,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The warning names the variable to set, because the failure is silent otherwise."""
+        with caplog.at_level(logging.WARNING):
+            build(Settings())
+        assert "SODBREAK_WEB_SECRET_KEY" in caplog.text
+
+    def test_two_generated_keys_differ(self, no_config_file: Any) -> None:
+        """A fixed fallback key would be worse than no key at all."""
+        first = build(Settings()).config["SECRET_KEY"]
+        assert first != build(Settings()).config["SECRET_KEY"]
+
+    def test_the_key_never_reaches_a_page(self, no_config_file: Any) -> None:
+        """A session key in the markup would hand out every session."""
+        app = build(Settings(web_secret_key="a-very-distinctive-key"))
+        assert "a-very-distinctive-key" not in app.test_client().get("/").text
+
+
+class TestRegistration:
+    def test_both_halves_answer(self, app: Flask) -> None:
+        """One application holds the pages and the API, so one process serves both."""
+        client = app.test_client()
+        assert client.get("/").status_code == 200
+        assert client.get(f"{PREFIX}/health").status_code == 200
+
+    def test_the_api_blueprints_carry_a_prefixed_name(self, app: Flask) -> None:
+        """Pages and endpoints share one namespace, so the API names cannot collide."""
+        names = set(app.blueprints)
+        assert "api-targets" in names
+        assert "targets" in names
+
+    def test_the_api_routes_sit_under_the_prefix(self, no_config_file: Any) -> None:
+        """A changed prefix must move every endpoint, not only the document."""
+        app = build(Settings(web={"api_prefix": "/v2"}, web_secret_key="a key"))
+        assert app.test_client().get("/v2/health").status_code == 200
+        assert app.test_client().get(f"{PREFIX}/health").status_code == 404
+
+    def test_the_stylesheet_is_served(self, app: Flask) -> None:
+        """No bundler runs, so the one stylesheet is the whole front end build."""
+        assert app.test_client().get("/static/sodbreak.css").status_code == 200
+
+
+class TestErrorResponses:
+    def test_a_page_404_renders_html(self, app: Flask) -> None:
+        """A person keeps the navigation rather than reading a Werkzeug default."""
+        response = app.test_client().get("/no/such/page")
+        assert response.status_code == 404
+        assert "<html" in response.text
+
+    def test_an_api_404_stays_json(self, app: Flask) -> None:
+        """This is the defect the path check fixes. A client must not read markup."""
+        response = app.test_client().get(f"{PREFIX}/cycles/nope")
+        assert response.status_code == 404
+        assert response.mimetype == "application/json"
+        body = response.get_json()
+        assert body is not None
+        assert "no cycle" in body["message"]
+
+    def test_an_unknown_api_path_stays_json(self, app: Flask) -> None:
+        """A typed URL reaches the Flask 404, not a flask-smorest ``abort``."""
+        response = app.test_client().get(f"{PREFIX}/no/such/endpoint")
+        assert response.status_code == 404
+        assert response.mimetype == "application/json"
+
+    def test_an_api_405_stays_json(self, app: Flask) -> None:
+        """Every write to the API is a 405, and a client reads the reason."""
+        response = app.test_client().post(f"{PREFIX}/health")
+        assert response.status_code == 405
+        assert response.mimetype == "application/json"
+
+    def test_a_moved_prefix_moves_the_path_check(self, no_config_file: Any) -> None:
+        """The check reads the configured prefix rather than a literal string."""
+        app = build(Settings(web={"api_prefix": "/v2"}, web_secret_key="a key"))
+        assert app.test_client().get("/v2/cycles/nope").mimetype == "application/json"
+
+    def test_the_error_page_renders_with_a_broken_store(self, no_config_file: Any) -> None:
+        """The header context processor runs on an error page too, so it must not raise."""
+
+        class Broken(MemoryRecordStore):
+            """A store that fails every query."""
+
+            def query_status(self, *args: Any, **kwargs: Any) -> Any:
+                """Fail.
+
+                :raises RuntimeError: Always.
+                """
+                raise RuntimeError("the table is gone")
+
+        app = build(records=Broken())
+        response = app.test_client().get("/no/such/page")
+        assert response.status_code == 404
+        assert "<html" in response.text

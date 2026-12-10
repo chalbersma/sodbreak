@@ -1,0 +1,176 @@
+"""The application factory.
+
+:func:`create_app` builds one Flask application. ``sodbreak serve`` calls it with the
+resolved settings, gunicorn reaches it through :mod:`sodbreak.web.wsgi`, and a test calls
+it with in-memory stores. One factory covers all three, so no code path is exercised in
+production alone.
+
+The factory takes the stores as arguments rather than building them from the settings
+alone. That is what lets a test pass the memory implementation without patching a factory
+function, and it keeps boto3 out of the import path of every web test.
+
+:class:`~sodbreak.web.context.WebContext` holds what the handlers need, and
+:func:`~sodbreak.web.context.context` reads it back.
+
+:var SECRET_KEY_LENGTH: How many bytes a generated session key holds.
+"""
+
+from __future__ import annotations
+
+import secrets
+from typing import TYPE_CHECKING, Any
+
+from flask import Flask, render_template, request
+from flask_smorest import Api
+from flask_wtf import CSRFProtect
+
+from sodbreak.config import load_settings
+from sodbreak.jira.feedback import FeedbackChannel
+from sodbreak.logging import get_logger
+from sodbreak.storage import blob_store, record_store
+from sodbreak.targets.registry import load_registry
+from sodbreak.web.api import register_api
+from sodbreak.web.context import EXTENSION_KEY, WebContext
+from sodbreak.web.reader import StoreReader
+from sodbreak.web.views import register_views
+from sodbreak.web.writer import StoreWriter
+
+if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
+    from sodbreak.config import Settings
+    from sodbreak.storage import BlobStore, RecordStore
+    from sodbreak.targets.registry import TargetRegistry
+
+__all__ = ["SECRET_KEY_LENGTH", "create_app"]
+
+LOGGER = get_logger(__name__)
+
+#: How many bytes a generated session key holds.
+SECRET_KEY_LENGTH = 32
+
+#: The HTTP status codes that get a rendered page rather than the Flask default.
+_ERROR_CODES = (404, 500)
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    records: RecordStore | None = None,
+    blobs: BlobStore | None = None,
+    registry: TargetRegistry | None = None,
+    config_file: str | None = None,
+) -> Flask:
+    """Build the application.
+
+    :param settings: The resolved settings. ``None`` loads them.
+    :param records: The record store. ``None`` builds the configured one.
+    :param blobs: The blob store. ``None`` builds the configured one.
+    :param registry: The target library. ``None`` loads the shipped one.
+    :param config_file: A TOML file to load settings from. Ignored when ``settings`` holds
+        a value.
+    :returns: The configured application.
+    """
+    resolved = settings if settings is not None else load_settings(config_file=config_file)
+    app = Flask(__name__)
+    _configure(app, resolved)
+
+    store = records if records is not None else record_store(resolved)
+    bucket = blobs if blobs is not None else blob_store(resolved)
+    app.extensions[EXTENSION_KEY] = WebContext(
+        settings=resolved,
+        reader=StoreReader.from_settings(resolved, records=store, blobs=bucket),
+        registry=registry if registry is not None else load_registry(),
+        feedback=FeedbackChannel.from_settings(resolved, records=store),
+        writer=StoreWriter(records=store, project_id=resolved.project.id),
+    )
+
+    CSRFProtect(app)
+    api = Api(app)
+    register_api(api, prefix=resolved.web.api_prefix)
+    register_views(app)
+    _register_error_pages(app, api, resolved.web.api_prefix)
+    LOGGER.info(
+        "built the web application",
+        extra={"project": resolved.project.id, "api_prefix": resolved.web.api_prefix},
+    )
+    return app
+
+
+def _configure(app: Flask, settings: Settings) -> None:
+    """Apply the settings to the Flask configuration.
+
+    flask-smorest reads its options from ``app.config`` rather than from a constructor
+    argument, so this runs before :class:`flask_smorest.Api` sees the application.
+
+    :param app: The application.
+    :param settings: The resolved settings.
+    """
+    app.config.update(
+        SECRET_KEY=_secret_key(settings),
+        API_TITLE=settings.web.api_title,
+        API_VERSION=settings.web.api_version,
+        OPENAPI_VERSION=settings.web.openapi_version,
+        OPENAPI_URL_PREFIX=settings.web.api_prefix,
+        OPENAPI_JSON_PATH="openapi.json",
+        API_SPEC_OPTIONS={
+            "info": {
+                "description": (
+                    "Read what the sodbreak loop recorded. Every endpoint is a read. "
+                    "The loop and the worker own every write."
+                )
+            }
+        },
+    )
+    app.debug = settings.web.debug
+    app.jinja_env.globals["project_id"] = settings.project.id
+    app.jinja_env.globals["api_prefix"] = settings.web.api_prefix
+    app.jinja_env.globals["htmx_url"] = settings.web.htmx_url
+    app.jinja_env.globals["htmx_integrity"] = settings.web.htmx_integrity
+
+
+def _secret_key(settings: Settings) -> str:
+    """Return the session key, or generate one.
+
+    A generated key logs a warning rather than raising. A developer who runs
+    ``sodbreak serve`` against a scratch store wants a dashboard, not a configuration
+    error. A generated key does break a session across a restart and across two gunicorn
+    workers, so the warning says what to set.
+
+    :param settings: The resolved settings.
+    :returns: The key.
+    """
+    configured = settings.web_secret_key
+    if configured is not None:
+        return configured.get_secret_value()
+    LOGGER.warning(
+        "no web secret key is configured, so this process generated one. A session and a "
+        "CSRF token will not survive a restart. Set SODBREAK_WEB_SECRET_KEY to fix it"
+    )
+    return secrets.token_urlsafe(SECRET_KEY_LENGTH)
+
+
+def _register_error_pages(app: Flask, api: Api, prefix: str) -> None:
+    """Render an error page rather than the Flask default.
+
+    An API path keeps the JSON body instead. flask-smorest registers one handler for every
+    :class:`werkzeug.exceptions.HTTPException`, and a handler registered for one status code
+    beats it. So a handler added here would turn the API's own 404 into an HTML page, and an
+    API client would read a stylesheet link rather than a message.
+
+    :param app: The application.
+    :param api: The flask-smorest API, whose handler builds the JSON body.
+    :param prefix: The URL prefix the API sits under.
+    """
+
+    def render_error(error: Any) -> Any:
+        """Render one error, as a page or as JSON.
+
+        :param error: The raised error.
+        :returns: The JSON body for an API path, otherwise the page and the status code.
+        """
+        if request.path.startswith(prefix):
+            return api.handle_http_exception(error)
+        code = getattr(error, "code", 500)
+        return render_template("error.html", code=code, error=error), code
+
+    for code in _ERROR_CODES:
+        app.register_error_handler(code, render_error)

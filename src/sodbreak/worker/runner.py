@@ -1,0 +1,356 @@
+"""The polling loop.
+
+The worker holds three jobs. It claims one issue from the queue, it runs one cycle against
+that issue, and it reports the outcome back to the queue. Everything else arrives already
+built, so this module holds no construction logic and no stage logic.
+
+Four behaviours in here need stating, because each one is a decision rather than an
+implementation detail.
+
+A blocked issue keeps its lease
+    A blocked cycle waits on a person. Releasing the lease would make the issue claimable
+    again at once, and the worker would re-claim it on the next poll and block again. So
+    the lease stays, and its expiry doubles as the retry delay. A person has a full lease
+    period to answer.
+
+A failed cycle releases the lease, and a failed item is not claimable
+    :meth:`~sodbreak.models.work.WorkItem.is_claimable` refuses a ``DONE`` item and a
+    ``FAILED`` one. So releasing the lease on a failure returns the record to a clean state
+    without feeding the item back into the queue.
+
+A long run renews the lease
+    An Act run can outlive one lease period. A lapsed lease lets a second worker claim the
+    same issue, and two agents would then write to one branch. So the worker renews in the
+    background while a cycle runs. ``worker.heartbeat_fraction`` sets the interval.
+
+One bad cycle does not stop the worker
+    The engine already catches a failing stage. It does not catch a failure before the
+    first stage, such as git refusing to create the worktree. The loop catches that, marks
+    the item failed, and polls again. An unattended worker that dies on one bad issue stops
+    working on every other issue too, which is the worse failure.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import enum
+import logging
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from sodbreak.loop.engine import CycleEngine
+from sodbreak.models.cycle import CycleStatus
+from sodbreak.models.work import WorkItemStatus
+
+if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
+    from pathlib import Path
+
+    from sodbreak.act.protocol import ActExecutor
+    from sodbreak.config import Settings
+    from sodbreak.forges.base import Forge
+    from sodbreak.forges.workspace import WorkspaceManager
+    from sodbreak.jira.feedback import FeedbackChannel
+    from sodbreak.jira.queue import WorkQueue
+    from sodbreak.llm.registry import ModelRegistry
+    from sodbreak.loop.engine import CycleResult
+    from sodbreak.models.work import WorkItem
+    from sodbreak.storage.base import BlobStore, RecordStore
+    from sodbreak.targets.registry import TargetRegistry
+
+__all__ = ["MIN_HEARTBEAT_SECONDS", "Worker", "WorkerReport", "WorkerStop"]
+
+LOGGER = logging.getLogger(__name__)
+
+#: The shortest lease renewal interval the worker uses, whatever the configuration says.
+MIN_HEARTBEAT_SECONDS = 1.0
+
+
+class WorkerStop(enum.StrEnum):
+    """Why the polling loop ended.
+
+    Every value except :attr:`INTERRUPT` is a normal exit. A caller reads this to decide
+    the process exit code.
+    """
+
+    MAX_CYCLES = "max_cycles"
+    MAX_POLLS = "max_polls"
+    IDLE = "idle"
+    INTERRUPT = "interrupt"
+
+
+@dataclass(slots=True)
+class WorkerReport:
+    """What one worker run produced.
+
+    :ivar cycles: One result per cycle that ran, in run order.
+    :ivar polls: How many times the worker asked the queue for work.
+    :ivar idle_polls: How many of those polls claimed nothing.
+    :ivar stop: Why the loop ended.
+    """
+
+    cycles: list[CycleResult] = field(default_factory=list)
+    polls: int = 0
+    idle_polls: int = 0
+    stop: WorkerStop = WorkerStop.IDLE
+
+    @property
+    def done(self) -> int:
+        """Count the cycles that finished every stage.
+
+        :returns: The count.
+        """
+        return sum(1 for result in self.cycles if result.cycle.status is CycleStatus.DONE)
+
+    @property
+    def blocked(self) -> int:
+        """Count the cycles that stopped on a question for a person.
+
+        :returns: The count.
+        """
+        return sum(1 for result in self.cycles if result.blocked)
+
+    @property
+    def failed(self) -> int:
+        """Count the cycles that gave up.
+
+        :returns: The count.
+        """
+        return sum(1 for result in self.cycles if result.failed)
+
+    def usd(self) -> float:
+        """Add up what every cycle spent.
+
+        The stage records carry the usage, because the engine charges the budget there.
+
+        :returns: The total, in US dollars.
+        """
+        return sum(record.usage.usd for result in self.cycles for record in result.cycle.stages)
+
+    def summary(self) -> str:
+        """Render the run as one line, for a log entry or the CLI.
+
+        :returns: The summary.
+        """
+        return (
+            f"{len(self.cycles)} cycles, {self.done} done, {self.blocked} blocked, "
+            f"{self.failed} failed, {self.polls} polls, {self.usd():.4f} usd, "
+            f"stopped on {self.stop}"
+        )
+
+
+@dataclass(slots=True)
+class Worker:
+    """Poll the queue, run one cycle per claimed issue, and report the outcome.
+
+    :ivar queue: The work queue that holds the lease.
+    :ivar engine: The cycle engine. One engine serves every cycle, because the engine
+        creates its own workspace for each one.
+    :ivar poll_seconds: How long to wait after a poll that claimed nothing.
+    :ivar heartbeat_seconds: How often to renew the lease while a cycle runs. ``0.0``
+        renews nothing, which suits a short dry run.
+    :ivar dry_run: Push nothing and open no pull request.
+    """
+
+    queue: WorkQueue
+    engine: CycleEngine
+    poll_seconds: float = 30.0
+    heartbeat_seconds: float = 0.0
+    dry_run: bool = False
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: Settings,
+        *,
+        queue: WorkQueue,
+        registry: ModelRegistry,
+        targets: TargetRegistry,
+        root: Path,
+        records: RecordStore | None = None,
+        blobs: BlobStore | None = None,
+        executor: ActExecutor | None = None,
+        git: WorkspaceManager | None = None,
+        forge: Forge | None = None,
+        feedback: FeedbackChannel | None = None,
+        use_cache: bool = True,
+        test_models: bool = False,
+        dry_run: bool = False,
+    ) -> Worker:
+        """Build the worker and its engine from the resolved settings.
+
+        :param settings: The resolved settings.
+        :param queue: The work queue.
+        :param registry: The role to model mapping.
+        :param targets: The loaded target library.
+        :param root: The tree to score when there is no workspace.
+        :param records: The record store.
+        :param blobs: The blob store.
+        :param executor: The Act implementation. ``None`` skips the Act stage.
+        :param git: The workspace manager. ``None`` works in ``root``.
+        :param forge: The forge that opens the pull request.
+        :param feedback: The question channel.
+        :param use_cache: Allow a verdict cache hit.
+        :param test_models: Every model is a test model, so no cost ceiling applies.
+        :param dry_run: Push nothing and open no pull request.
+        :returns: The worker.
+        """
+        engine = CycleEngine(
+            settings=settings,
+            registry=registry,
+            targets=targets,
+            root=root,
+            records=records,
+            blobs=blobs,
+            executor=executor,
+            git=git,
+            forge=forge,
+            feedback=feedback,
+            use_cache=use_cache,
+            test_models=test_models,
+            remove_workspace=settings.worker.remove_workspace,
+        )
+        return cls(
+            queue=queue,
+            engine=engine,
+            poll_seconds=settings.worker.poll_seconds,
+            heartbeat_seconds=heartbeat_interval(settings),
+            dry_run=dry_run,
+        )
+
+    # --- one issue -----------------------------------------------------------------------
+
+    async def run_item(self, item: WorkItem) -> CycleResult | None:
+        """Run one cycle for one claimed issue, and report the outcome to the queue.
+
+        :param item: The leased work item.
+        :returns: What the cycle produced, or None when the cycle could not start.
+        """
+        self.queue.set_status(item.key, WorkItemStatus.RUNNING)
+        beat = self._start_heartbeat(item.key)
+        try:
+            result = await self.engine.run(work_item=item, dry_run=self.dry_run)
+        except Exception:
+            LOGGER.exception("cycle for %s raised, so the item is failed", item.key)
+            self.queue.set_status(item.key, WorkItemStatus.FAILED, release=True)
+            return None
+        finally:
+            await _stop(beat)
+        self._report(item, result)
+        return result
+
+    def _report(self, item: WorkItem, result: CycleResult) -> None:
+        """Write the cycle outcome back onto the work item.
+
+        :param item: The work item the cycle ran for.
+        :param result: What the cycle produced.
+        """
+        if result.blocked:
+            status, release = WorkItemStatus.BLOCKED, False
+        elif result.failed:
+            status, release = WorkItemStatus.FAILED, True
+        else:
+            status, release = WorkItemStatus.DONE, True
+        self.queue.set_status(item.key, status, release=release, cycle_id=result.cycle.id)
+        LOGGER.info(
+            "%s is %s after cycle %s: %s",
+            item.key,
+            status,
+            result.cycle.id,
+            result.stage_summary(),
+        )
+
+    def _start_heartbeat(self, issue_key: str) -> asyncio.Task[None] | None:
+        """Start the lease renewal task for one issue.
+
+        :param issue_key: The Jira issue key.
+        :returns: The task, or None when renewal is off.
+        """
+        if self.heartbeat_seconds <= 0.0:
+            return None
+        return asyncio.create_task(self._heartbeat(issue_key))
+
+    async def _heartbeat(self, issue_key: str) -> None:
+        """Renew the lease until the task is cancelled.
+
+        A renewal that returns ``None`` means this worker no longer holds the lease. The
+        loop stops there rather than reacquiring. Reacquiring would open a window for a
+        second worker between the release and the claim.
+
+        :param issue_key: The Jira issue key.
+        """
+        while True:
+            await asyncio.sleep(self.heartbeat_seconds)
+            if self.queue.renew(issue_key) is None:
+                LOGGER.warning("the lease on %s is gone, so renewal stops", issue_key)
+                return
+
+    # --- the loop ------------------------------------------------------------------------
+
+    async def run(
+        self,
+        *,
+        max_cycles: int = 0,
+        max_polls: int = 0,
+        stop_when_idle: bool = False,
+        jql: str | None = None,
+    ) -> WorkerReport:
+        """Poll the queue until a stop condition holds.
+
+        :param max_cycles: Stop after this many cycles. ``0`` means no limit.
+        :param max_polls: Stop after this many polls. ``0`` means no limit.
+        :param stop_when_idle: Stop on the first poll that claims nothing, rather than
+            waiting. An operator that wants to drain the queue once sets this.
+        :param jql: The query to poll. ``None`` uses ``jira.jql``.
+        :returns: What the run produced. A keyboard interrupt returns the partial report
+            rather than raising, so an operator who stops a worker still reads the total.
+        """
+        report = WorkerReport()
+        try:
+            while True:
+                report.polls += 1
+                item = self.queue.next_item(jql)
+                if item is None:
+                    report.idle_polls += 1
+                    if stop_when_idle:
+                        report.stop = WorkerStop.IDLE
+                        break
+                else:
+                    result = await self.run_item(item)
+                    if result is not None:
+                        report.cycles.append(result)
+                    if 0 < max_cycles <= len(report.cycles):
+                        report.stop = WorkerStop.MAX_CYCLES
+                        break
+                if 0 < max_polls <= report.polls:
+                    report.stop = WorkerStop.MAX_POLLS
+                    break
+                if item is None:
+                    await asyncio.sleep(self.poll_seconds)
+        except KeyboardInterrupt:
+            report.stop = WorkerStop.INTERRUPT
+        LOGGER.info("worker finished: %s", report.summary())
+        return report
+
+
+def heartbeat_interval(settings: Settings) -> float:
+    """Work out how often the worker renews its lease.
+
+    :param settings: The resolved settings.
+    :returns: The interval in seconds, never below :data:`MIN_HEARTBEAT_SECONDS`.
+    """
+    share = settings.jira.lease_seconds * settings.worker.heartbeat_fraction
+    return max(share, MIN_HEARTBEAT_SECONDS)
+
+
+async def _stop(task: asyncio.Task[None] | None) -> None:
+    """Cancel the heartbeat task and wait for it to finish.
+
+    :param task: The task, or None when renewal was off.
+    """
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        return

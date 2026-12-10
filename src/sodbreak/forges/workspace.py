@@ -1,0 +1,667 @@
+"""One bare mirror per repository, and one git worktree per issue.
+
+Every issue needs its own working tree, its own index, and its own branch. A full clone
+per issue gives that, and it re-downloads the whole history every time. On a large
+repository that is minutes of wall time per issue and one copy of the history per
+concurrent issue.
+
+A worktree off one shared mirror gives identical isolation in seconds, and it stores the
+history once. So this module keeps a bare mirror at ``<mirror_root>/<kind>/<org>/<repo>.git``
+and runs ``git worktree add`` for each issue.
+
+Four details carry the whole design.
+
+The mirror is bare with a remote tracking refspec, not ``--mirror``
+    A ``--mirror`` clone fetches ``+refs/*:refs/*``, so ``git remote update --prune`` would
+    delete every local branch the remote does not have. That is exactly the set of work
+    branches. So :meth:`WorkspaceManager.ensure_mirror` sets
+    ``+refs/heads/*:refs/remotes/origin/*`` instead. Remote branches then live under
+    ``refs/remotes/origin/``, work branches live under ``refs/heads/``, and a prune touches
+    only the first set.
+
+Garbage collection runs in one place
+    Worktrees of one mirror share the object store, so two workers must not run ``git gc``
+    at the same time. ``gc.auto`` is set to 0 on the mirror, and
+    :meth:`WorkspaceManager.collect_garbage` is the only caller. Run it under the same
+    lease the work queue already holds.
+
+The token never reaches a command line or a config file
+    ``git`` reads it from the environment through a credential helper. A token in a URL
+    lands in ``.git/config`` and in ``ps`` output. The helper here echoes the value of
+    :data:`TOKEN_ENV`, so the token travels in the process environment only.
+
+The agent never pushes
+    :meth:`WorkspaceManager.push` is platform code, and it calls
+    :func:`~sodbreak.forges.base.guard_branch` first. The default branch is refused by
+    name. An approval prompt is a prompt. This is a boundary.
+
+Platform code commits, so the trailers are guaranteed
+    :func:`commit_message` builds the message, and :meth:`WorkspaceManager.commit` writes
+    it. A model that wrote its own message would get the format right most of the time,
+    and the trailers are what join the diff to the plan step and the target. So sodbreak
+    builds them. :meth:`WorkspaceManager.commit` also disables the repository's git hooks,
+    because a hook is a script in the working tree and the agent can write it. A hook
+    would then run on the host rather than inside the sandbox.
+
+:var SCRATCH_DIR: The directory the harness writes to inside a working tree.
+:var TOKEN_ENV: The environment variable the git credential helper reads.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from pydantic import BaseModel, Field, SecretStr
+
+from sodbreak.forges.base import ForgeError, RepoRef, guard_branch, token_value
+
+if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
+    from collections.abc import Sequence
+
+    from sodbreak.config import Settings
+
+__all__ = [
+    "SCRATCH_DIR",
+    "TOKEN_ENV",
+    "Commit",
+    "GitError",
+    "Workspace",
+    "WorkspaceManager",
+    "commit_message",
+    "repo_url_for",
+    "run_git",
+]
+
+#: The harness writes its scratch files here, inside the working directory. The manager
+#: excludes it, so the agent cannot commit platform scratch by accident.
+SCRATCH_DIR = ".pydantic-ai-harness/"
+
+#: The variable the credential helper reads. The token never appears in an argument.
+TOKEN_ENV = "SODBREAK_GIT_TOKEN"
+
+#: A git credential helper that reads the token from the environment. The shell function
+#: itself appears in the argument list, and the token does not.
+CREDENTIAL_HELPER = f'!f() {{ echo username=sodbreak; echo "password=${TOKEN_ENV}"; }}; f'
+
+#: Separators for ``git log --format``. A newline cannot separate records, because a commit
+#: subject may hold one. These two control characters cannot appear in a commit message.
+_FIELD_SEPARATOR = "\x1f"
+_RECORD_SEPARATOR = "\x1e"
+
+
+class GitError(ForgeError):
+    """A git command failed.
+
+    The message holds the command and the standard error output. It never holds the
+    token, because no git command this module runs takes the token as an argument.
+    """
+
+
+class Commit(BaseModel):
+    """One commit on a work branch.
+
+    The commit message carries the trace. A reviewer reading a diff finds the plan step
+    that asked for it and the target it advances, both from the trailers.
+    """
+
+    sha: str = Field(min_length=7)
+    subject: str = ""
+    body: str = ""
+
+    def short_sha(self) -> str:
+        """Return the abbreviated commit id.
+
+        :returns: The first seven characters.
+        """
+        return self.sha[:7]
+
+    def trailer(self, name: str) -> str | None:
+        """Read one commit message trailer.
+
+        ``Advances``, ``Plan-Step``, and ``Jira`` are the three the loop writes. Reading
+        them back is how a cycle record joins up with a diff a person is looking at.
+
+        :param name: The trailer name, without the colon.
+        :returns: The value, or None when the message carries no such trailer.
+        """
+        prefix = f"{name}:"
+        for line in reversed(self.body.splitlines()):
+            if line.startswith(prefix):
+                return line[len(prefix) :].strip()
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class Workspace:
+    """One working tree, on one work branch, for one issue.
+
+    :ivar path: The working tree root. The Act stage mounts this into the sandbox.
+    :ivar branch: The work branch. Every write goes here, never to the default branch.
+    :ivar name: The worktree directory name, normally the Jira issue key.
+    """
+
+    path: Path
+    branch: str
+    name: str
+
+
+def repo_url_for(ref: RepoRef, configured: str = "") -> str:
+    """Return the URL git should clone.
+
+    :param ref: The repository.
+    :param configured: ``forge.repo_url``. A value here wins, so a test can point at a
+        scratch repository on disk and reach no network.
+    :raises GitError: Nothing is configured and the kind has no hosted default.
+    :returns: A URL or a local path that git accepts.
+    """
+    if configured:
+        return configured
+    hosts = {"github": "https://github.com", "bitbucket": "https://bitbucket.org"}
+    host = hosts.get(ref.kind)
+    if host is None:
+        raise GitError(
+            f"forge.kind is {ref.kind!r}, which has no hosted default. Set forge.repo_url."
+        )
+    return f"{host}/{ref.org}/{ref.repo}.git"
+
+
+def commit_message(
+    subject: str,
+    *,
+    body: str = "",
+    targets: Sequence[str] = (),
+    step_ids: Sequence[str] = (),
+    work_item_key: str = "",
+) -> str:
+    """Build one conventional commit message, with the trace in the trailers.
+
+    The format is required rather than suggested. A reviewer who reads a diff finds the
+    plan step that asked for it, the target it advances, and the issue that paid for it.
+    That is only true when every commit carries the same three trailers, so platform code
+    builds the message instead of the model.
+
+    ::
+
+        feat(api): require authentication on the cycle endpoints
+
+        Advances: api-authn-authz, owasp-a01-access-control
+        Plan-Step: step-3, step-4
+        Jira: SOD-412
+
+    :param subject: The conventional commit subject line.
+    :param body: The explanation, as one or more paragraphs.
+    :param targets: The target ids this commit advances.
+    :param step_ids: The plan steps this commit carries out.
+    :param work_item_key: The Jira issue key.
+    :raises GitError: The subject is empty.
+    :returns: The message, with no trailing newline.
+    """
+    line = " ".join(subject.split())
+    if not line:
+        raise GitError("A commit needs a subject line")
+    blocks = [line]
+    if body.strip():
+        blocks.append(body.strip())
+    trailers = []
+    if targets:
+        trailers.append(f"Advances: {', '.join(targets)}")
+    if step_ids:
+        trailers.append(f"Plan-Step: {', '.join(step_ids)}")
+    if work_item_key:
+        trailers.append(f"Jira: {work_item_key}")
+    if trailers:
+        blocks.append("\n".join(trailers))
+    return "\n\n".join(blocks)
+
+
+def run_git(
+    arguments: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> str:
+    """Run one git command and return its output.
+
+    ``GIT_TERMINAL_PROMPT`` is 0 on every call. Without it a missing credential makes git
+    wait on a prompt, and an unattended worker then hangs rather than fails.
+
+    :param arguments: The git arguments, with no ``git`` at the front.
+    :param cwd: The working directory.
+    :param env: Extra environment variables, such as the credential token.
+    :raises GitError: git is absent, or the command exited non-zero.
+    :returns: The standard output, with trailing whitespace removed.
+    """
+    binary = shutil.which("git")
+    if binary is None:
+        raise GitError("git is not installed. mise install supplies it")
+    environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})}
+    result = subprocess.run(  # the return code is read below
+        [binary, *arguments],
+        cwd=cwd,
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        printable = " ".join(["git", *arguments])
+        detail = (result.stderr or result.stdout).strip()
+        raise GitError(f"{printable} exited {result.returncode}: {detail}")
+    return result.stdout.rstrip()
+
+
+@dataclass(slots=True)
+class WorkspaceManager:
+    """Owns the mirror, the worktrees, and the push.
+
+    Build this with :meth:`from_settings`. Every git operation in sodbreak goes through
+    one of these methods, so the branch guard and the credential handling live in one
+    place rather than in two forge implementations.
+
+    :ivar ref: The repository, which names the default branch and the branch prefix.
+    :ivar repo_url: What git clones.
+    :ivar mirror_root: Where the bare mirrors live.
+    :ivar worktree_root: Where the per issue working trees live.
+    :ivar token: The forge credential. ``None`` suits a public repository and a local path.
+    :ivar committer_name: Who the commits name as the author.
+    :ivar committer_email: The address the commits carry. The identity passes through ``git
+        -c``, so no global or repository git configuration changes.
+    """
+
+    ref: RepoRef
+    repo_url: str
+    mirror_root: Path = field(default_factory=lambda: Path("var/mirrors"))
+    worktree_root: Path = field(default_factory=lambda: Path("var/worktrees"))
+    token: SecretStr | None = None
+    committer_name: str = "sodbreak"
+    committer_email: str = "sodbreak@sodbreak.invalid"
+
+    @classmethod
+    def from_settings(
+        cls, settings: Settings, *, token: SecretStr | None = None
+    ) -> WorkspaceManager:
+        """Build the manager from the resolved settings.
+
+        :param settings: The resolved settings.
+        :param token: The forge credential. ``None`` reads the one that matches
+            ``forge.kind``, so a GitHub repository uses the GitHub token.
+        :returns: The manager.
+        """
+        forge = settings.forge
+        ref = RepoRef(
+            kind=forge.kind,
+            base_url=forge.base_url,
+            org=forge.org or "local",
+            repo=forge.repo or "repo",
+            default_branch=forge.default_branch,
+            branch_prefix=forge.branch_prefix,
+        )
+        if token is None:
+            token = settings.bitbucket_token if forge.kind == "bitbucket" else settings.github_token
+        return cls(
+            ref=ref,
+            repo_url=repo_url_for(ref, forge.repo_url),
+            mirror_root=forge.mirror_root,
+            worktree_root=forge.worktree_root,
+            token=token,
+            committer_name=forge.committer_name,
+            committer_email=forge.committer_email,
+        )
+
+    @property
+    def mirror_path(self) -> Path:
+        """Return the bare mirror directory for this repository.
+
+        :returns: The path, which may not exist yet.
+        """
+        return self.mirror_root / self.ref.mirror_name()
+
+    def base_ref(self) -> str:
+        """Return the ref a new work branch starts from.
+
+        :returns: The remote tracking ref of the default branch.
+        """
+        return f"refs/remotes/origin/{self.ref.default_branch}"
+
+    def _needs_credentials(self) -> bool:
+        """Report whether the clone URL needs a credential helper.
+
+        A local path and an SSH URL both authenticate some other way, so a helper for
+        either would ask for a password that nothing wants.
+
+        :returns: True for an HTTP or HTTPS URL with a token configured.
+        """
+        return self.token is not None and self.repo_url.startswith(("http://", "https://"))
+
+    def _git_env(self) -> dict[str, str]:
+        """Build the extra environment one git command needs.
+
+        :returns: The token under :data:`TOKEN_ENV`, or an empty mapping.
+        """
+        if not self._needs_credentials():
+            return {}
+        return {TOKEN_ENV: token_value(self.token)}
+
+    def _auth_arguments(self) -> list[str]:
+        """Build the ``-c`` arguments that wire the credential helper.
+
+        :returns: The arguments, or an empty list when no credential is needed.
+        """
+        if not self._needs_credentials():
+            return []
+        return ["-c", f"credential.helper={CREDENTIAL_HELPER}"]
+
+    def _git(self, *arguments: str, cwd: Path | None = None) -> str:
+        """Run one git command against the mirror or a worktree.
+
+        :param arguments: The git arguments.
+        :param cwd: The working directory. ``None`` uses the mirror.
+        :returns: The standard output.
+        """
+        return run_git(
+            [*self._auth_arguments(), *arguments],
+            cwd=cwd if cwd is not None else self.mirror_path,
+            env=self._git_env(),
+        )
+
+    def ensure_mirror(self) -> Path:
+        """Create the bare mirror if it is absent, then refresh it.
+
+        The refspec is the load bearing line. See the module docstring.
+
+        :returns: The mirror path.
+        """
+        path = self.mirror_path
+        if not (path / "HEAD").exists():
+            path.mkdir(parents=True, exist_ok=True)
+            run_git(["init", "--bare", "--quiet", str(path)])
+            run_git(["remote", "add", "origin", self.repo_url], cwd=path)
+            run_git(
+                ["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+                cwd=path,
+            )
+            run_git(["config", "gc.auto", "0"], cwd=path)
+        self.refresh()
+        return path
+
+    def refresh(self) -> None:
+        """Fetch the remote branches and prune the ones that went away.
+
+        This prunes remote tracking refs only. A work branch lives under ``refs/heads/``,
+        which this never touches.
+        """
+        self._git("remote", "update", "--prune")
+
+    def collect_garbage(self) -> None:
+        """Pack the shared object store.
+
+        Call this under the queue lease and nowhere else. Worktrees of one mirror share
+        the object store, and two concurrent collections corrupt it.
+        """
+        self._git("gc", "--quiet")
+
+    def worktree_path(self, name: str) -> Path:
+        """Return the working tree directory for one issue.
+
+        :param name: The worktree name, normally the Jira issue key.
+        :returns: The path, which may not exist yet.
+        """
+        return self.worktree_root / self.ref.mirror_name().removesuffix(".git") / name
+
+    def _branch_exists(self, branch: str) -> bool:
+        """Report whether the mirror already holds one local branch.
+
+        :param branch: The branch name.
+        :returns: True when the ref exists.
+        """
+        try:
+            self._git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
+        except GitError:
+            return False
+        return True
+
+    def add(self, name: str, branch: str) -> Workspace:
+        """Create the working tree for one issue, on its work branch.
+
+        The call is idempotent. A worker that restarts mid cycle finds its own worktree
+        and keeps the work in it, rather than resetting the branch and losing commits.
+
+        :param name: The worktree name, normally the Jira issue key.
+        :param branch: The work branch.
+        :raises ProtectedBranchError: The branch is the default branch or misses the prefix.
+        :raises GitError: A directory is in the way, or git refused.
+        :returns: The workspace.
+        """
+        guard_branch(branch, self.ref)
+        self.ensure_mirror()
+        path = self.worktree_path(name)
+        if path.exists():
+            return self._adopt(path, branch, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if self._branch_exists(branch):
+            self._git("worktree", "add", str(path), branch)
+        else:
+            self._git("worktree", "add", "-b", branch, str(path), self.base_ref())
+        self.exclude_scratch(path)
+        return Workspace(path=path, branch=branch, name=name)
+
+    def _adopt(self, path: Path, branch: str, name: str) -> Workspace:
+        """Reuse a working tree that is already on disk.
+
+        :param path: The existing directory.
+        :param branch: The branch the caller expects.
+        :param name: The worktree name.
+        :raises GitError: The directory is not a worktree, or it sits on another branch.
+        :returns: The workspace.
+        """
+        try:
+            current = run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=path)
+        except GitError as exc:
+            raise GitError(
+                f"{path} exists and is not a git worktree. Remove it, or pick another name."
+            ) from exc
+        if current != branch:
+            raise GitError(
+                f"{path} is on branch {current!r}, and this cycle wants {branch!r}. "
+                "Remove the worktree first."
+            )
+        return Workspace(path=path, branch=branch, name=name)
+
+    def exclude_scratch(self, path: Path) -> Path:
+        """Keep the harness scratch directory out of every commit.
+
+        The harness writes to :data:`SCRATCH_DIR` inside the working directory. Inside a
+        git worktree that path would land in a commit. So this appends it to
+        ``info/exclude`` rather than to the repository's own ``.gitignore``, because
+        sodbreak must not commit a change it did not plan.
+
+        git resolves ``info/exclude`` against the common directory, so one write covers
+        every worktree of the mirror.
+
+        :param path: A working tree.
+        :returns: The exclude file that now holds the entry.
+        """
+        common = Path(
+            run_git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=path)
+        )
+        exclude = common / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        lines = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
+        if SCRATCH_DIR not in lines:
+            lines.append(SCRATCH_DIR)
+            exclude.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return exclude
+
+    def remove(self, workspace: Workspace) -> None:
+        """Remove one working tree and leave the branch alone.
+
+        The branch survives on purpose. A pull request points at it, and a reviewer needs
+        it until the merge.
+
+        :param workspace: The workspace to remove.
+        """
+        self._git("worktree", "remove", "--force", str(workspace.path))
+
+    def prune(self) -> None:
+        """Forget worktrees whose directories went away.
+
+        A crashed worker leaves a registration behind. Without this, git refuses to
+        create the same worktree again.
+        """
+        self._git("worktree", "prune")
+
+    def commit(
+        self,
+        workspace: Workspace,
+        message: str,
+        *,
+        stage_all: bool = True,
+        allow_empty: bool = False,
+    ) -> Commit | None:
+        """Commit the working tree onto the work branch.
+
+        Three parts of this are deliberate.
+
+        The identity passes through ``git -c``, so the call changes no global and no
+        repository configuration. A worker that ran this twice would otherwise leave state
+        behind in the mirror.
+
+        The hooks are disabled twice over. ``--no-verify`` skips the pre-commit and the
+        commit message hooks, and ``core.hooksPath`` points at a path with no hook in it.
+        A hook is a script inside the repository, and the agent can write one. It would
+        then run on the host rather than inside the sandbox, which is the one place a
+        sandboxed agent could reach out. So no hook from the target repository runs here.
+
+        An empty commit returns ``None`` rather than raising. An Act run that changed
+        nothing is a result the Observe stage judges, not an error.
+
+        :param workspace: The workspace to commit.
+        :param message: The message, from :func:`commit_message`.
+        :param stage_all: Stage every change, including a new file. The harness scratch
+            directory stays out, because :meth:`exclude_scratch` already excluded it.
+        :param allow_empty: Write a commit even when nothing changed.
+        :raises ProtectedBranchError: The branch is the default branch.
+        :raises GitError: git refused the commit.
+        :returns: The new commit, or ``None`` when nothing was staged.
+        """
+        guard_branch(workspace.branch, self.ref)
+        if stage_all:
+            run_git(["add", "--all"], cwd=workspace.path)
+        staged = run_git(["diff", "--cached", "--name-only"], cwd=workspace.path)
+        if not staged and not allow_empty:
+            return None
+        arguments = [
+            "-c",
+            f"user.name={self.committer_name}",
+            "-c",
+            f"user.email={self.committer_email}",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--no-verify",
+        ]
+        if allow_empty:
+            arguments.append("--allow-empty")
+        arguments += ["--message", message]
+        run_git(arguments, cwd=workspace.path)
+        return self.head(workspace)
+
+    def head(self, workspace: Workspace) -> Commit:
+        """Read the commit the work branch points at.
+
+        :param workspace: The workspace to read.
+        :raises GitError: The branch holds no commit.
+        :returns: The commit.
+        """
+        template = f"%H{_FIELD_SEPARATOR}%s{_FIELD_SEPARATOR}%b"
+        output = run_git(["log", "-1", f"--format={template}"], cwd=workspace.path)
+        sha, _, rest = output.partition(_FIELD_SEPARATOR)
+        subject, _, body = rest.partition(_FIELD_SEPARATOR)
+        if not sha:  # pragma: no cover - git exits non-zero first, so run_git raises instead
+            raise GitError(f"the branch {workspace.branch} holds no commit")
+        return Commit(sha=sha, subject=subject, body=body.strip("\n"))
+
+    def push(self, workspace: Workspace) -> str:
+        """Push the work branch.
+
+        This runs in platform code, not in the agent's shell, and that is the point. The
+        harness lists ``git push`` among the commands it asks about, and an ask is a
+        prompt rather than a boundary.
+
+        :param workspace: The workspace holding the branch.
+        :raises ProtectedBranchError: The branch is the default branch.
+        :returns: The branch that was pushed.
+        """
+        branch = guard_branch(workspace.branch, self.ref)
+        self._git(
+            "push",
+            "origin",
+            f"refs/heads/{branch}:refs/heads/{branch}",
+            cwd=workspace.path,
+        )
+        return branch
+
+    def commits(self, workspace: Workspace) -> list[Commit]:
+        """List the commits the work branch added.
+
+        One trap sits in the parse. Python counts the four separator characters as
+        whitespace, so any bare ``strip`` or ``rstrip`` eats a separator. A commit with no
+        message body then arrives with two fields rather than three, because the trailing
+        separator went with the newline. So this reads the record with ``partition``,
+        which gives an empty string for an absent field instead of raising.
+
+        :param workspace: The workspace to read.
+        :returns: The commits, oldest first.
+        """
+        template = f"%H{_FIELD_SEPARATOR}%s{_FIELD_SEPARATOR}%b{_RECORD_SEPARATOR}"
+        output = run_git(
+            ["log", "--reverse", f"--format={template}", f"{self.base_ref()}..HEAD"],
+            cwd=workspace.path,
+        )
+        found: list[Commit] = []
+        for record in output.split(_RECORD_SEPARATOR):
+            cleaned = record.strip("\n")
+            if _FIELD_SEPARATOR not in cleaned:
+                continue
+            sha, _, rest = cleaned.partition(_FIELD_SEPARATOR)
+            subject, _, body = rest.partition(_FIELD_SEPARATOR)
+            found.append(Commit(sha=sha, subject=subject, body=body.strip("\n")))
+        return found
+
+    def diff(self, workspace: Workspace) -> str:
+        """Return the change the work branch made, as a patch.
+
+        The cycle writes this to the blob store, so a reviewer can read what one cycle
+        did without a checkout.
+
+        :param workspace: The workspace to read.
+        :returns: A unified diff. An empty string means the branch changed nothing.
+        """
+        return run_git(["diff", f"{self.base_ref()}...HEAD"], cwd=workspace.path)
+
+    def changed_files(self, workspace: Workspace) -> list[str]:
+        """List the files the work branch changed.
+
+        :param workspace: The workspace to read.
+        :returns: The paths, relative to the working tree root.
+        """
+        output = run_git(
+            ["diff", "--name-only", f"{self.base_ref()}...HEAD"],
+            cwd=workspace.path,
+        )
+        return [line for line in output.splitlines() if line]
+
+    def is_dirty(self, workspace: Workspace) -> bool:
+        """Report whether the working tree holds uncommitted changes.
+
+        The Act stage checks this after a run. An agent that edited files and committed
+        nothing produced no pull request, and that is a failure worth naming.
+
+        :param workspace: The workspace to read.
+        :returns: True when a tracked file differs or an untracked file appeared.
+        """
+        return bool(run_git(["status", "--porcelain"], cwd=workspace.path))

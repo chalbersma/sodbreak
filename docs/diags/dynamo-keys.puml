@@ -1,0 +1,57 @@
+@startuml
+' The single table key design. One table holds every record kind.
+' Regenerate the rendered image through "make docs".
+
+skinparam shadowing false
+skinparam defaultFontName sans-serif
+skinparam ArrowColor #44546A
+skinparam class {
+  BackgroundColor #FFFFFF
+  BorderColor #44546A
+  HeaderBackgroundColor #E7ECF3
+}
+
+title sodbreak record table: one table, one status index
+
+class "PROJECT#<id>" as project <<partition>> {
+  META : project, maturity, streaks
+  TARGET#<target_id> : target state, latest score
+}
+
+class "CYCLE#<cycle_id>" as cycle <<partition>> {
+  META : status, timestamps, usage
+  STAGE#<n>#<stage> : stage record, blob keys
+  VERDICT#<target_id> : verdict, spread, dissent blob key
+}
+
+class "COUNCIL#<council_id>" as council <<partition>> {
+  BALLOT#<round>#<member_id> : one ballot
+}
+
+class "WORK#<issue_key>" as work <<partition>> {
+  META : Jira issue, workspace, branch, lease
+  QUESTION#<id> : one question for a human
+}
+
+class "gsi_status" as gsi <<index>> {
+  hash  : status
+  range : updated_at
+  --
+  sparse. A record joins the index
+  only when it carries a status.
+}
+
+note top of gsi
+  The queue views and the dashboard read
+  this index. The table itself answers
+  every single-partition read.
+end note
+
+project ..> cycle : a cycle advances\na project
+cycle ..> council : a verdict cites\nits ballots
+work ..> cycle : an issue starts\na cycle
+cycle ..> gsi : running cycles
+work ..> gsi : leased work
+project ..> gsi : failing targets
+
+@enduml

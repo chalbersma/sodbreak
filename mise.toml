@@ -1,0 +1,12 @@
+# The tools every sodbreak task needs. A local developer and the Dockerfile read this one file,
+# so the two cannot drift. Two more files extend it: MISE_ENV=docs adds mise.docs.toml for the
+# diagram renderers, and MISE_ENV=deploy adds mise.deploy.toml for helm, kubectl, and k3d.
+# Run `mise install` once after a clone. Python packages come from uv, not from here.
+[tools]
+uv = "0.13"
+# 3.14 is the floor, not a preference. argparse gained the `color` keyword in 3.14, and every
+# CLI module in this project passes it. See docs on the get_argparse pattern.
+python = "3.14"
+# Scans staged changes for secrets. The pre-commit hook runs this binary rather than downloading
+# its own copy, so the hook and a manual run use one version.
+gitleaks = "8.30.1"

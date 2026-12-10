@@ -1,0 +1,29 @@
+flowchart TD
+    jira["Jira<br/>JQL query"] --> queue["Work queue<br/>DynamoDB lease"]
+    queue --> engine["Cycle engine"]
+
+    engine --> improve["Improve<br/>assessment councils"]
+    improve --> plan["Plan<br/>meta council"]
+    plan --> act["Act<br/>ActExecutor"]
+    act --> observe["Observe<br/>assessment councils"]
+    observe -->|"scorecard"| engine
+
+    targets["Target library<br/>markdown policies"] --> improve
+    targets --> observe
+
+    act --> workspace["Workspace<br/>git worktree"]
+    workspace --> pr["Pull request<br/>human review"]
+
+    improve --> records[("DynamoDB<br/>records")]
+    plan --> records
+    act --> records
+    observe --> records
+
+    improve --> blobs[("Object store<br/>transcripts")]
+    plan --> blobs
+    act --> blobs
+    observe --> blobs
+
+    records --> web["Flask web UI<br/>htmx"]
+    blobs --> web
+    records --> api["flask-smorest API"]

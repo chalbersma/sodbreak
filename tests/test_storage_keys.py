@@ -1,0 +1,159 @@
+"""Tests for the single table key design.
+
+Two properties carry real weight here. A stage key must sort into run order, and a ballot
+key must sort into round order. Both rely on a zero padded number, and both would break
+silently at ten items. So each one gets a test that reaches past nine.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from sodbreak.storage import keys
+
+
+class TestPartitions:
+    """Each partition groups the records one reader wants together."""
+
+    def test_the_project_record_sits_under_the_project_partition(self) -> None:
+        assert keys.project_key("sodbreak") == ("PROJECT#sodbreak", "META")
+
+    def test_a_target_state_shares_the_project_partition(self) -> None:
+        project, _ = keys.project_key("sodbreak")
+        partition, sort = keys.target_state_key("sodbreak", "zen-explicit")
+        assert partition == project
+        assert sort == "TARGET#zen-explicit"
+
+    def test_the_cycle_record_sits_under_the_cycle_partition(self) -> None:
+        assert keys.cycle_key("cy-1") == ("CYCLE#cy-1", "META")
+
+    @pytest.mark.parametrize(
+        "builder",
+        [
+            lambda: keys.stage_key("cy-1", 0, "improve"),
+            lambda: keys.verdict_key("cy-1", "zen-explicit"),
+            lambda: keys.plan_key("cy-1"),
+        ],
+    )
+    def test_every_cycle_record_shares_one_partition(self, builder) -> None:
+        cycle, _ = keys.cycle_key("cy-1")
+        assert builder()[0] == cycle
+
+    def test_the_council_record_sits_under_the_council_partition(self) -> None:
+        assert keys.council_key("c-1") == ("COUNCIL#c-1", "META")
+
+    def test_a_ballot_shares_the_council_partition(self) -> None:
+        council, _ = keys.council_key("c-1")
+        assert keys.ballot_key("c-1", 1, "m-1")[0] == council
+
+    def test_the_work_record_sits_under_the_work_partition(self) -> None:
+        assert keys.work_key("SOD-412") == ("WORK#SOD-412", "META")
+
+    def test_a_question_shares_the_work_partition(self) -> None:
+        work, _ = keys.work_key("SOD-412")
+        partition, sort = keys.question_key("SOD-412", "q-1")
+        assert partition == work
+        assert sort == "QUESTION#q-1"
+
+
+class TestSortOrder:
+    """A prefix query has to return run order, not alphabetical order."""
+
+    def test_a_stage_key_pads_its_index(self) -> None:
+        assert keys.stage_key("cy-1", 2, "act")[1] == "STAGE#02#act"
+
+    def test_the_stages_sort_into_run_order(self) -> None:
+        names = ["improve", "plan", "act", "observe"]
+        sorts = [keys.stage_key("cy-1", index, name)[1] for index, name in enumerate(names)]
+        assert sorted(sorts) == sorts
+
+    def test_a_stage_index_past_nine_still_sorts(self) -> None:
+        early = keys.stage_key("cy-1", 9, "act")[1]
+        late = keys.stage_key("cy-1", 10, "act")[1]
+        assert early < late
+
+    def test_a_ballot_key_pads_its_round(self) -> None:
+        assert keys.ballot_key("c-1", 2, "m-3")[1] == "BALLOT#02#m-3"
+
+    def test_a_ballot_round_past_nine_still_sorts(self) -> None:
+        early = keys.ballot_key("c-1", 9, "m-1")[1]
+        late = keys.ballot_key("c-1", 10, "m-1")[1]
+        assert early < late
+
+    def test_the_rounds_sort_before_the_members(self) -> None:
+        first = keys.ballot_key("c-1", 1, "m-9")[1]
+        second = keys.ballot_key("c-1", 2, "m-1")[1]
+        assert first < second
+
+
+class TestPrefixes:
+    """A prefix selects one round, or every round."""
+
+    def test_the_prefix_for_every_round_matches_a_ballot_key(self) -> None:
+        prefix = keys.ballot_round_prefix()
+        assert keys.ballot_key("c-1", 3, "m-1")[1].startswith(prefix)
+
+    def test_the_prefix_for_one_round_matches_that_round(self) -> None:
+        prefix = keys.ballot_round_prefix(2)
+        assert keys.ballot_key("c-1", 2, "m-1")[1].startswith(prefix)
+
+    def test_the_prefix_for_one_round_excludes_another_round(self) -> None:
+        prefix = keys.ballot_round_prefix(2)
+        assert not keys.ballot_key("c-1", 1, "m-1")[1].startswith(prefix)
+
+    def test_the_meta_sort_key_is_not_a_prefix_of_a_ballot(self) -> None:
+        assert not keys.ballot_key("c-1", 1, "m-1")[1].startswith(keys.META)
+
+    def test_the_verdict_prefix_selects_verdicts_and_nothing_else(self) -> None:
+        """A resumed cycle reads its verdicts back with this prefix."""
+        prefix = keys.verdict_prefix()
+        assert keys.verdict_key("cy-1", "zen-explicit")[1].startswith(prefix)
+        assert not keys.plan_key("cy-1")[1].startswith(prefix)
+        assert not keys.stage_key("cy-1", 0, "improve")[1].startswith(prefix)
+
+
+class TestBlobKeys:
+    """A blob key groups by cycle, so one prefix lists a whole cycle's output."""
+
+    def test_a_transcript_key_names_the_cycle_and_the_council(self) -> None:
+        assert keys.transcript_blob_key("cy-1", "c-7") == "transcripts/cy-1/c-7.jsonl"
+
+    def test_an_evidence_key_names_the_cycle_and_the_target(self) -> None:
+        key = keys.evidence_blob_key("cy-1", "zen-explicit")
+        assert key == "evidence/cy-1/zen-explicit.json"
+
+    def test_a_diff_key_names_the_cycle_and_the_step(self) -> None:
+        assert keys.diff_blob_key("cy-1", "step-3") == "diffs/cy-1/step-3.patch"
+
+    def test_the_two_scorecards_of_one_cycle_get_two_keys(self) -> None:
+        """Improve and Observe both score the project, so the stage name is in the key."""
+        improve = keys.scorecard_blob_key("cy-1", "improve")
+        observe = keys.scorecard_blob_key("cy-1", "observe")
+        assert improve == "scorecards/cy-1/improve.json"
+        assert improve != observe
+
+    def test_a_plan_key_names_the_cycle(self) -> None:
+        assert keys.plan_blob_key("cy-1") == "plans/cy-1/plan.json"
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            keys.transcript_blob_key("cy-1", "c-7"),
+            keys.evidence_blob_key("cy-1", "zen-explicit"),
+            keys.diff_blob_key("cy-1", "step-3"),
+            keys.scorecard_blob_key("cy-1", "improve"),
+            keys.plan_blob_key("cy-1"),
+        ],
+    )
+    def test_no_blob_key_starts_with_a_separator(self, key: str) -> None:
+        assert not key.startswith("/")
+
+    def test_one_prefix_selects_every_transcript_of_one_cycle(self) -> None:
+        same = keys.transcript_blob_key("cy-1", "c-8")
+        other = keys.transcript_blob_key("cy-2", "c-9")
+        assert same.startswith("transcripts/cy-1/")
+        assert not other.startswith("transcripts/cy-1/")
+
+    def test_a_standalone_council_still_gets_a_transcript_key(self) -> None:
+        key = keys.transcript_blob_key("standalone", "c-7")
+        assert key == "transcripts/standalone/c-7.jsonl"

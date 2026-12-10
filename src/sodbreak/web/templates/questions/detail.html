@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}Question {{ question.id }}{% endblock %}
+{% block heading %}{{ question.text }}{% endblock %}
+
+{% block content %}
+  <dl class="pairs">
+    <dt>Issue</dt>
+    <dd><a href="{{ url_for('work.detail', issue_key=question.issue_key) }}">{{ question.issue_key }}</a></dd>
+    <dt>Kind</dt><dd>{{ question.kind }}</dd>
+    <dt>Status</dt><dd>{{ question.status }}</dd>
+    <dt>Cycle</dt>
+    <dd>
+      {% if question.cycle_id %}
+        <a href="{{ url_for('cycles.detail', cycle_id=question.cycle_id) }}">{{ question.cycle_id }}</a>
+      {% else %}
+        none recorded
+      {% endif %}
+    </dd>
+    <dt>Plan step</dt><dd>{{ question.step_id or 'none recorded' }}</dd>
+    <dt>Asked</dt><dd>{{ question.created_at or 'not recorded' }}</dd>
+    <dt>Expires</dt>
+    <dd>
+      {% if question.expires_at %}
+        {{ question.expires_at }}. No answer by then counts as a refusal.
+      {% else %}
+        never, so it waits
+      {% endif %}
+    </dd>
+  </dl>
+
+  {% if question.context %}
+    <section>
+      <h2>What the loop was doing</h2>
+      <pre class="body">{{ question.context }}</pre>
+    </section>
+  {% endif %}
+
+  <section>
+    <h2>Answer</h2>
+    {% if question.is_open(now) %}
+      <form method="post"
+            action="{{ url_for('questions.answer', issue_key=question.issue_key, question_id=question.id) }}">
+        {{ form.hidden_tag() }}
+        {% if question.options %}
+          <label for="answer">Pick one</label>
+          <select id="answer" name="answer">
+            {% for option in question.options %}
+              <option value="{{ option }}">{{ option }}</option>
+            {% endfor %}
+          </select>
+        {% else %}
+          <label for="answer">Your answer</label>
+          <input id="answer" name="answer" type="text" maxlength="2000" required>
+        {% endif %}
+        {{ form.submit(class="button primary") }}
+      </form>
+      <p class="note">
+        A Jira comment answers this too. Write a line that reads
+        <code>sodbreak answer {{ question.id }}: your answer</code>.
+      </p>
+    {% elif question.answer %}
+      <p class="reason">{{ question.answer }}</p>
+      <p class="note">
+        {{ question.answered_by or 'somebody' }} answered it {{ question.answered_at }}.
+        A second answer is refused, because the first one may already have changed what the
+        loop did.
+      </p>
+    {% else %}
+      <p>This question is {{ question.status }} and it takes no answer.</p>
+    {% endif %}
+  </section>
+{% endblock %}

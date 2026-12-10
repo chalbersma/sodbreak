@@ -1,0 +1,137 @@
+# Thin wrappers around uv, mise, and pre-commit. Every target here is one command a human or
+# a CI job runs. The logic lives in the tools, not in this file.
+#
+# Run `make` with no target for the list.
+
+.DEFAULT_GOAL := help
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+
+UV ?= uv
+# Every Python path ruff checks. The pre-commit hook checks every tracked Python file, so
+# this list has to cover the same ground. A shorter list lets `make lint` pass while the
+# commit hook fails, which wastes a commit.
+PYTHON_SRC := src tests docs/conf.py docs/_tools
+COV_MIN ?= 85
+
+.PHONY: help
+help: ## Show this list
+	@grep -hE '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) \
+		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
+
+# ---------------------------------------------------------------------------------------
+# Setup
+# ---------------------------------------------------------------------------------------
+
+.PHONY: tools
+tools: ## Install the OS tools from mise.toml (python, uv, gitleaks)
+	mise install
+
+.PHONY: tools-docs
+tools-docs: ## Install the diagram renderers from mise.docs.toml (java, plantuml, merman)
+	MISE_ENV=docs mise install
+
+.PHONY: tools-deploy
+tools-deploy: ## Install the cluster tools from mise.deploy.toml (helm, kubectl, k3d)
+	MISE_ENV=deploy mise install
+
+.PHONY: install
+install: ## Create the virtual environment and install every dependency group
+	$(UV) sync --all-groups
+
+.PHONY: hooks
+hooks: ## Install the git pre-commit hooks
+	$(UV) run pre-commit install
+
+.PHONY: setup
+setup: tools install hooks ## Do everything a fresh clone needs
+
+# ---------------------------------------------------------------------------------------
+# Quality
+# ---------------------------------------------------------------------------------------
+
+.PHONY: lint
+lint: ## Check style and formatting without changing a file
+	$(UV) run ruff check $(PYTHON_SRC)
+	$(UV) run ruff format --check $(PYTHON_SRC)
+
+.PHONY: format
+format: ## Fix what ruff can fix, then format
+	$(UV) run ruff check --fix $(PYTHON_SRC)
+	$(UV) run ruff format $(PYTHON_SRC)
+
+.PHONY: test
+test: ## Run the test suite with coverage. Needs no network, no container, and no cluster.
+	$(UV) run pytest --cov=sodbreak --cov-report=term-missing --cov-fail-under=$(COV_MIN)
+
+.PHONY: test-fast
+test-fast: ## Run the test suite with no coverage report
+	$(UV) run pytest -q
+
+.PHONY: secrets
+secrets: ## Scan the git history and the working tree for secrets
+	# Two passes, because neither one covers the other. `git` reads the commit history and
+	# sees no uncommitted file. `dir` reads the files on disk, including an untracked one,
+	# which `pre-commit run --all-files` skips.
+	gitleaks git --config .gitleaks.toml --redact --verbose
+	gitleaks dir --config .gitleaks.toml --redact --verbose
+
+.PHONY: precommit
+precommit: ## Run every pre-commit hook against every file
+	$(UV) run pre-commit run --all-files
+
+.PHONY: check
+check: lint test secrets ## Everything CI runs
+
+# ---------------------------------------------------------------------------------------
+# Running it locally
+# ---------------------------------------------------------------------------------------
+
+.PHONY: dev
+dev: ## Serve the dashboard and the API against an in-memory store on port 8000
+	# The memory backend needs no container and no cluster, so the store starts empty and
+	# it empties again on exit. Every page renders, because a page with nothing to show is
+	# what a fresh install looks like. Point SODBREAK_STORAGE__BACKEND at dynamo to read a
+	# real store instead.
+	#
+	# This target sets no session key, so the process generates one and logs a warning. The
+	# `sodbreak-env-assignment` gitleaks rule blocks a SODBREAK_ secret value in a tracked
+	# file, and this file is tracked. A generated key changes on every reload, so a form the
+	# browser opened before a code change reports itself stale. Reload the page and retry.
+	# Export SODBREAK_WEB_SECRET_KEY from .envrc to hold one key across a restart.
+	SODBREAK_STORAGE__BACKEND=memory \
+		$(UV) run sodbreak serve --debug
+
+.PHONY: dev-check
+dev-check: ## Build the web application, print every route as JSON, and exit
+	SODBREAK_STORAGE__BACKEND=memory $(UV) run sodbreak serve --check
+
+# ---------------------------------------------------------------------------------------
+# Documentation
+# ---------------------------------------------------------------------------------------
+
+.PHONY: apidoc
+apidoc: ## Regenerate the autodoc stub pages under docs/api
+	$(UV) run sphinx-apidoc --force --separate --module-first --no-toc \
+		--output-dir docs/api src/sodbreak
+
+.PHONY: docs
+docs: ## Build the Sphinx site. A warning fails the build.
+	MISE_ENV=docs $(UV) run sphinx-build -W --keep-going -b html docs docs/_build/html
+
+.PHONY: docs-serve
+docs-serve: docs ## Build the site and serve it on port 8080
+	$(UV) run python -m http.server 8080 --directory docs/_build/html
+
+.PHONY: docs-clean
+docs-clean: ## Remove the built site and the generated diagrams
+	rm -rf docs/_build
+
+# ---------------------------------------------------------------------------------------
+# Housekeeping
+# ---------------------------------------------------------------------------------------
+
+.PHONY: clean
+clean: docs-clean ## Remove build output and caches
+	rm -rf .pytest_cache .ruff_cache .coverage htmlcov dist
+	find . -name __pycache__ -type d -prune -exec rm -rf {} +
