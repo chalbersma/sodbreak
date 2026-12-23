@@ -35,7 +35,7 @@ The web UI needs no cluster
 
 The real stores need containers
 : A cycle that survives a restart needs DynamoDB and S3 rather than the memory backend.
-  `compose.yaml` runs DynamoDB Local, MinIO, the web process, and the worker. `make stack-up`
+  `compose.yaml` runs DynamoDB Local, SeaweedFS, the web process, and the worker. `make stack-up`
   starts it. See [running locally](running-locally.md).
 
 ## Everyday commands

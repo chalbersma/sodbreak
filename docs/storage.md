@@ -138,13 +138,16 @@ No code passes `endpoint_url` to boto3. AWS reads service specific endpoint vari
 boto3 honors them.
 
 ```bash
-export AWS_ENDPOINT_URL_DYNAMODB=http://dynamodb-local:8000
-export AWS_ENDPOINT_URL_S3=http://minio:9000
+export AWS_ENDPOINT_URL_DYNAMODB=http://dynamodb:8000
+export AWS_ENDPOINT_URL_S3=http://seaweedfs:8333
 ```
 
+Those two host names are the compose service names. See [running
+locally](running-locally.md).
+
 The local path sets both. The cloud path sets neither. So the application carries no local
-branch at all, and the same image runs in both places. The Helm chart sets the variables in
-its ConfigMap on the local path only.
+branch at all, and the same image runs in both places. Unsetting these two variables is the
+whole switch to real AWS.
 
 ### Two DynamoDB Local constraints
 

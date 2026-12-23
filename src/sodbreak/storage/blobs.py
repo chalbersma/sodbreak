@@ -1,6 +1,6 @@
 """The object store, for transcripts, evidence packs, and diffs.
 
-S3 runs in the cloud. MinIO runs locally. One boto3 client serves both, because boto3 reads
+S3 runs in the cloud. SeaweedFS runs locally. One boto3 client serves both, because boto3 reads
 ``AWS_ENDPOINT_URL_S3`` from the environment. So this module passes no endpoint URL.
 
 The client is lazy, for the same reason it is lazy in :mod:`sodbreak.storage.dynamo`. moto

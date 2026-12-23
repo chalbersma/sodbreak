@@ -35,13 +35,19 @@ unsetting those two variables is the whole switch to real AWS.
 - `KubernetesSandbox` for the Act stage, which needs the `cluster` extra. The compose worker
   uses `DockerContainer` through the mounted socket instead.
 
-**Two notes on the compose stack itself.**
+**Three notes on the compose stack itself.**
 
-- Pin MinIO again, or replace it. `compose.yaml` pins `RELEASE.2025-10-15T17-29-55Z`, the last
-  community release. Docker Hub refuses an unauthenticated query for that repository, so the
-  pin could not be verified from here. If the image no longer pulls, `localstack/localstack`
-  serves S3 and DynamoDB together in its free tier, and version 4.9.2 verified clean. That
-  swap would replace two services with one.
+- Confirm SeaweedFS covers every S3 call the blob store makes. MinIO now gates its image
+  behind a registry login, so the stack runs `chrislusf/seaweedfs:3.97` instead. A probe
+  verified `create_bucket`, `put_object`, `get_object`, `list_objects_v2`, and `head_bucket`
+  against boto3. Two calls in `storage/blobs.py` stay unverified: `head_object` and
+  `delete_object`. Both are ordinary, so the risk is low rather than absent. A contract test
+  that runs the existing `BlobStore` suite against a live container would close this, and it
+  would cover DynamoDB Local in the same shape.
+- Reduce the SeaweedFS start time, or stop paying it. `server -s3` runs a master, a volume
+  server, a filer, and the S3 gateway, and the gateway waits about 40 seconds for the master.
+  `storage-init` retries for 80 seconds to cover it. Running the four components as separate
+  services may start faster, and it would make a health check possible.
 - Give the worker a way to run without the host Docker socket. The socket grants control of
   the host daemon, which works against the reason the Act sandbox exists. Running
   `sodbreak worker` on the host avoids it today. A rootless daemon, or `BoxLiteSandbox`, may

@@ -133,8 +133,8 @@ The code never passes `endpoint_url` to boto3. Two environment variables do the 
 and cloud switch instead.
 
 ```bash
-AWS_ENDPOINT_URL_DYNAMODB=http://dynamodb-local:8000
-AWS_ENDPOINT_URL_S3=http://minio:9000
+AWS_ENDPOINT_URL_DYNAMODB=http://dynamodb:8000
+AWS_ENDPOINT_URL_S3=http://seaweedfs:8333
 ```
 
 The local path sets both. The cloud path sets neither, and boto3 reaches real AWS. So the

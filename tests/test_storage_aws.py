@@ -541,9 +541,9 @@ class TestEndpointSwitching:
     def test_the_environment_redirects_the_blob_store(
         self, aws_credentials: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://minio:9000")
+        monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://seaweedfs:8333")
         store = S3BlobStore(bucket=BUCKET, region=REGION)
-        assert store.client.meta.endpoint_url == "http://minio:9000"
+        assert store.client.meta.endpoint_url == "http://seaweedfs:8333"
 
     def test_an_unset_endpoint_reaches_aws(self, aws_credentials: None) -> None:
         store = DynamoRecordStore(table_name=TABLE, region=REGION)

@@ -124,7 +124,7 @@ stack-up: ## Build the images and start the local stack on port 8000
 	@echo
 	@echo "  dashboard      http://127.0.0.1:8000"
 	@echo "  api            http://127.0.0.1:8000/api/v1/openapi.json"
-	@echo "  minio console  http://127.0.0.1:9001  (sodbreaklocal / sodbreaklocal)"
+	@echo "  blob browser   http://127.0.0.1:8888"
 	@echo
 	@echo "  follow the logs with: make stack-logs"
 

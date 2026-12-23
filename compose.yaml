@@ -5,8 +5,9 @@
 #   docker compose down              stop, and keep the data
 #   docker compose down -v           stop, and discard the data
 #
-# Four services run. DynamoDB Local holds the records, MinIO holds the transcripts, a one
-# shot job creates the table and the bucket, and then the web process and the worker start.
+# Five services run. DynamoDB Local holds the records, SeaweedFS holds the transcripts, a
+# one shot job creates the table and the bucket, and then the web process and the worker
+# start.
 #
 # ## No secret appears in this file
 #
@@ -17,7 +18,7 @@
 #
 # ## The AWS credentials below are not secrets
 #
-# DynamoDB Local and MinIO accept any key. The values are literal and deliberate. boto3
+# DynamoDB Local and SeaweedFS accept any key. The values are literal and deliberate. boto3
 # refuses to sign a request with no credential, so an empty value would fail before it
 # reached either service.
 
@@ -37,9 +38,22 @@ services:
   # at /home/dynamodblocal/data rather than somewhere tidier.
   #
   # `-disableTelemetry` keeps a local run from reporting to AWS.
+  #
+  # ## Why this one service runs as root
+  #
+  # The image has no /home/dynamodblocal/data directory, so Docker creates the volume mount
+  # point itself and owns it as root. The image runs as uid 1000, which then cannot create
+  # its SQLite file. The error is `SQLiteException: [14] unable to open database file`,
+  # repeated every three seconds, and the port stays open the whole time. So a client sees a
+  # hang rather than a refusal.
+  #
+  # Root inside this container buys nothing. It holds no credential, it accepts any key, and
+  # its port binds to the host loopback. The alternative is a derived image that creates one
+  # directory, which is more moving parts for the same result.
   # -------------------------------------------------------------------------------------
   dynamodb:
     image: amazon/dynamodb-local:3.3.2
+    user: root
     working_dir: /home/dynamodblocal
     command: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-dbPath", "./data", "-disableTelemetry"]
     ports:
@@ -53,21 +67,26 @@ services:
   # The blob store. It holds one JSON Lines transcript per council, and one patch per plan
   # step.
   #
-  # The tag is the last community release, from October 2025. If that image no longer pulls,
-  # `possible_todo.md` records the fallback.
+  # ## Why this is not MinIO
+  #
+  # MinIO now gates its container image behind a registry login, on Docker Hub and on
+  # quay.io. A stack that needs a login is not a stack you can start from a clean clone. So
+  # this service runs SeaweedFS, which is public and maintained.
+  #
+  # `server -s3` starts four components in one container: a master, a volume server, a
+  # filer, and the S3 gateway. Startup takes about 40 seconds, which is why `storage-init`
+  # below retries rather than probes.
   # -------------------------------------------------------------------------------------
-  minio:
-    image: minio/minio:RELEASE.2025-10-15T17-29-55Z
-    command: ["server", "/data", "--console-address", ":9001"]
-    environment:
-      MINIO_ROOT_USER: sodbreaklocal
-      MINIO_ROOT_PASSWORD: sodbreaklocal
+  seaweedfs:
+    image: chrislusf/seaweedfs:3.97
+    command: ["server", "-s3", "-dir=/data"]
     ports:
-      - "127.0.0.1:9000:9000"
-      # The browser console, for reading a stored transcript by hand.
-      - "127.0.0.1:9001:9001"
+      # The S3 API. boto3 talks to this one.
+      - "127.0.0.1:8333:8333"
+      # The filer browser, for reading a stored transcript by hand.
+      - "127.0.0.1:8888:8888"
     volumes:
-      - minio-data:/data
+      - seaweedfs-data:/data
     restart: unless-stopped
 
   # -------------------------------------------------------------------------------------
@@ -89,23 +108,26 @@ services:
     image: sodbreak:local
     depends_on:
       - dynamodb
-      - minio
+      - seaweedfs
     environment: &store_env
       SODBREAK_STORAGE__BACKEND: dynamo
       # These two variables are the whole local switch. The application never passes
       # endpoint_url to boto3, so the identical code reaches real AWS with these unset.
       AWS_ENDPOINT_URL_DYNAMODB: http://dynamodb:8000
-      AWS_ENDPOINT_URL_S3: http://minio:9000
+      AWS_ENDPOINT_URL_S3: http://seaweedfs:8333
       AWS_REGION: us-east-1
       AWS_DEFAULT_REGION: us-east-1
       AWS_ACCESS_KEY_ID: sodbreaklocal
       AWS_SECRET_ACCESS_KEY: sodbreaklocal
+    # `timeout 20` bounds each attempt. Without it one attempt can hang for the whole boto3
+    # retry schedule, the loop never reaches its second pass, and the service sits in Up for
+    # as long as you leave it. A bounded attempt turns that into a visible retry count.
     command:
       - sh
       - -c
       - |
         for attempt in $$(seq 1 40); do
-          if sodbreak storage init --text-logs; then
+          if timeout 20 sodbreak storage init --text-logs; then
             echo "storage ready after attempt $$attempt"
             exit 0
           fi
@@ -114,6 +136,10 @@ services:
         done
         echo "the stores never answered" >&2
         exit 1
+    # This service builds the web target, which carries a health check against port 8000.
+    # It serves no port, so that check can only report unhealthy. Turn it off here.
+    healthcheck:
+      disable: true
     restart: "no"
 
   # -------------------------------------------------------------------------------------
@@ -136,8 +162,10 @@ services:
       <<: *store_env
       SODBREAK_WEB__HOST: 0.0.0.0
       SODBREAK_LOGS__JSON_OUTPUT: "false"
-      # Flask signs the session cookie and the CSRF token with this. Unset, the process
-      # generates one per start, and a form opened before a restart reports itself stale.
+      # Flask signs the session cookie and the CSRF token with this. Blank, each gunicorn
+      # worker generates its own, and a form opened before a restart reports itself stale.
+      # Set it in `.envrc` to keep a session across a restart. Note that `:-` sends an empty
+      # string rather than nothing, so `web/app.py` treats a blank value as absent.
       SODBREAK_WEB_SECRET_KEY: ${SODBREAK_WEB_SECRET_KEY:-}
     ports:
       - "127.0.0.1:8000:8000"
@@ -203,8 +231,12 @@ services:
     volumes:
       - ${PWD}/var:${PWD}/var
       - /var/run/docker.sock:/var/run/docker.sock
-    restart: unless-stopped
+    # Three tries, then stop. `unless-stopped` here produces a log loop, because a worker
+    # with no Jira site refuses to start and exits 2. That refusal is correct, and the stack
+    # starts with no Jira site at all. So the policy stops rather than retries, and the one
+    # line explaining why stays readable in `make stack-logs`.
+    restart: on-failure:3
 
 volumes:
   dynamodb-data:
-  minio-data:
+  seaweedfs-data:

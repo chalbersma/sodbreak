@@ -135,11 +135,18 @@ def _secret_key(settings: Settings) -> str:
     error. A generated key does break a session across a restart and across two gunicorn
     workers, so the warning says what to set.
 
+    An empty value counts as absent. A blank ``SODBREAK_WEB_SECRET_KEY`` reaches here as an
+    empty ``SecretStr`` rather than as ``None``, and Flask reads an empty key as no key at
+    all. Every page carrying a form then answers 500 with ``The session is unavailable
+    because no secret key was set``, which names the wrong cause. A shell that exports the
+    variable blank is ordinary, and ``${SODBREAK_WEB_SECRET_KEY:-}`` in a compose file
+    always does it.
+
     :param settings: The resolved settings.
     :returns: The key.
     """
     configured = settings.web_secret_key
-    if configured is not None:
+    if configured is not None and configured.get_secret_value():
         return configured.get_secret_value()
     LOGGER.warning(
         "no web secret key is configured, so this process generated one. A session and a "

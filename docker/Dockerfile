@@ -40,10 +40,19 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project
 
 # Step two. The project itself, which is fast.
-COPY pyproject.toml uv.lock README.md ./
+#
+# LICENSE is required, not decorative. `pyproject.toml` declares `license = { file =
+# "LICENSE" }`, and hatchling raises `OSError: License file does not exist` without it.
+COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src/ ./src/
+#
+# `--no-editable` matters. uv installs the project as an editable pointer by default, and
+# that pointer names /app/src. The runtime stage below copies the virtual environment and
+# never copies the source, so an editable install produces a venv holding the console script
+# and no package. The failure is `ModuleNotFoundError: No module named 'sodbreak'` at run
+# time, from a build that reported success.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev
+    uv sync --frozen --no-dev --no-editable
 
 # ---------------------------------------------------------------------------------------
 # The runtime base. It carries no build tool and no uv.

@@ -25,14 +25,14 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parent.parent
 
 #: Every service the stack runs.
-SERVICES = ("dynamodb", "minio", "storage-init", "web", "worker")
+SERVICES = ("dynamodb", "seaweedfs", "storage-init", "web", "worker")
 
 #: The services that reach the stores through boto3.
 CLIENTS = ("storage-init", "web", "worker")
 
 #: Every environment name that may hold a credential. Each one has to read the shell rather
 #: than carry a value. The two store credentials stay out of this tuple on purpose, because
-#: DynamoDB Local and MinIO accept any key and boto3 refuses to sign with none.
+#: DynamoDB Local and SeaweedFS accept any key and boto3 refuses to sign with none.
 CREDENTIALS = (
     "ANTHROPIC_API_KEY",
     "FIREWORKS_API_KEY",
@@ -90,7 +90,7 @@ class TestTheServices:
 
     def test_both_data_volumes_exist(self, compose: dict[str, Any]) -> None:
         """Without a named volume, `stack-down` would discard every record."""
-        assert set(compose["volumes"]) == {"dynamodb-data", "minio-data"}
+        assert set(compose["volumes"]) == {"dynamodb-data", "seaweedfs-data"}
 
 
 class TestTheRecordStore:
@@ -115,6 +115,32 @@ class TestTheRecordStore:
         assert "-disableTelemetry" in compose["services"]["dynamodb"]["command"]
 
 
+class TestTheBlobStore:
+    """Keep the object store pullable from a clean clone."""
+
+    def test_it_runs_no_gated_image(self, compose: dict[str, Any]) -> None:
+        """MinIO gates its image behind a registry login, on Docker Hub and on quay.io.
+
+        A stack that needs a login is not a stack a person starts from a clean clone. This
+        test fails a well meaning revert to the MinIO image. The file still names MinIO in a
+        comment, which records the reason, so this reads the images rather than the text.
+
+        :param compose: The parsed compose file.
+        """
+        images = [s.get("image", "") for s in compose["services"].values()]
+        assert not [image for image in images if "minio" in image.lower()]
+
+    def test_the_s3_gateway_port_matches_the_endpoint(self, compose: dict[str, Any]) -> None:
+        """SeaweedFS answers S3 on 8333, and it serves three other ports that are not S3.
+
+        A wrong port here reaches a live service that speaks a different protocol, so the
+        error reads as a confusing parse failure rather than as a refused connection.
+        """
+        env = compose["services"]["web"]["environment"]
+        assert env["AWS_ENDPOINT_URL_S3"].endswith(":8333")
+        assert "127.0.0.1:8333:8333" in compose["services"]["seaweedfs"]["ports"]
+
+
 class TestTheEndpointSwitch:
     """Point boto3 at the local services through the environment alone."""
 
@@ -127,7 +153,7 @@ class TestTheEndpointSwitch:
         """
         env = compose["services"][name]["environment"]
         assert env["AWS_ENDPOINT_URL_DYNAMODB"] == "http://dynamodb:8000"
-        assert env["AWS_ENDPOINT_URL_S3"] == "http://minio:9000"
+        assert env["AWS_ENDPOINT_URL_S3"] == "http://seaweedfs:8333"
 
     @pytest.mark.parametrize("name", CLIENTS)
     def test_the_service_names_the_dynamo_backend(self, compose: dict[str, Any], name: str) -> None:
@@ -258,6 +284,25 @@ class TestTheImageTargets:
         """The web image has no reason to hold it, and a smaller surface is the point."""
         worker_stage = dockerfile.split("AS worker\n")[-1]
         assert "dockercli" in worker_stage
+
+    def test_the_project_installs_as_a_wheel(self, dockerfile: str) -> None:
+        """An editable install points at /app/src, which the runtime stage never copies.
+
+        The venv then holds the console script and no package, so the build reports success
+        and every container exits with `ModuleNotFoundError: No module named 'sodbreak'`.
+        """
+        assert "--no-editable" in dockerfile
+
+    def test_the_builder_copies_every_metadata_file(self, dockerfile: str) -> None:
+        """`pyproject.toml` names files that hatchling reads, and a missing one fails late.
+
+        The build error is `OSError: License file does not exist`, raised from inside
+        hatchling during `uv sync`. It names no Dockerfile line, so it reads as a packaging
+        problem rather than as a missing COPY.
+        """
+        builder = dockerfile.split("AS builder\n")[-1].split("AS runtime\n")[0]
+        for name in ("pyproject.toml", "uv.lock", "README.md", "LICENSE"):
+            assert name in builder, f"the builder never copies {name}"
 
     def test_the_runtime_carries_git(self, dockerfile: str) -> None:
         """Install git in the image, because it is a runtime dependency.

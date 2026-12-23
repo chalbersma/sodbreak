@@ -156,6 +156,21 @@ class TestTheSecretKey:
             build(Settings())
         assert "SODBREAK_WEB_SECRET_KEY" in caplog.text
 
+    def test_a_blank_key_is_generated(self, no_config_file: Any) -> None:
+        """An empty value reaches here as an empty SecretStr rather than as None.
+
+        Flask reads an empty key as no key, so every page carrying a form answers 500. The
+        message names the wrong cause, and `${SODBREAK_WEB_SECRET_KEY:-}` in a compose file
+        produces exactly this. The local stack found it.
+        """
+        app = build(Settings(web_secret_key=""))
+        assert len(app.config["SECRET_KEY"]) >= SECRET_KEY_LENGTH
+
+    def test_a_blank_key_renders_a_form(self, no_config_file: Any) -> None:
+        """This is the failure a person sees. The dashboard carries the promotion form."""
+        app = build(Settings(storage={"backend": "memory"}, web_secret_key=""))
+        assert app.test_client().get("/").status_code == 200
+
     def test_two_generated_keys_differ(self, no_config_file: Any) -> None:
         """A fixed fallback key would be worse than no key at all."""
         first = build(Settings()).config["SECRET_KEY"]
