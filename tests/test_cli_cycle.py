@@ -696,7 +696,7 @@ class TestTheFeedbackChannel:
         self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A scratch run must not comment on a real issue, whatever the setting says."""
-        monkeypatch.setenv("SODBREAK_JIRA__URL", "https://example.atlassian.net")
+        monkeypatch.setenv("SODBREAK_JIRA_URL", "https://example.atlassian.net")
         monkeypatch.setenv("SODBREAK_JIRA_USER", "bot@example.com")
         monkeypatch.setenv("SODBREAK_JIRA_TOKEN", "not-a-real-token")
         args, settings = resolved("--dry-run")
@@ -708,7 +708,7 @@ class TestTheFeedbackChannel:
         self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A person reads the question in Jira, so a real run leaves the comment on."""
-        monkeypatch.setenv("SODBREAK_JIRA__URL", "https://example.atlassian.net")
+        monkeypatch.setenv("SODBREAK_JIRA_URL", "https://example.atlassian.net")
         monkeypatch.setenv("SODBREAK_JIRA_USER", "bot@example.com")
         monkeypatch.setenv("SODBREAK_JIRA_TOKEN", "not-a-real-token")
         args, settings = resolved()
@@ -736,7 +736,7 @@ class TestTheWorkItem:
         self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The summary a council plans against comes from Jira when a site is configured."""
-        monkeypatch.setenv("SODBREAK_JIRA__URL", "https://example.atlassian.net")
+        monkeypatch.setenv("SODBREAK_JIRA_URL", "https://example.atlassian.net")
         monkeypatch.setenv("SODBREAK_JIRA_USER", "bot@example.com")
         monkeypatch.setenv("SODBREAK_JIRA_TOKEN", "not-a-real-token")
 

@@ -5,7 +5,7 @@ no bundler enters the repository.
 
 htmx itself is not vendored, and ``web.htmx_url`` is empty by default. So every page renders
 and every link works out of the box, and the transcript fragment does not poll until a
-deployment sets ``SODBREAK_WEB__HTMX_URL`` or drops the file into ``static/``. A fragment
+deployment sets ``SODBREAK_WEB_HTMX_URL`` or drops the file into ``static/``. A fragment
 route answers either way, because a poll and a page load reach the same handler.
 
 Every page reads through :class:`~sodbreak.web.reader.StoreReader`, the same layer the API

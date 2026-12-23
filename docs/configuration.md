@@ -21,17 +21,43 @@ test override one field without a file.
 
 ## Environment variable names
 
-Every variable carries the `SODBREAK_` prefix. A nested key uses a double underscore.
+Every variable carries the `SODBREAK_` prefix. A nested key joins its parts with one
+underscore.
 
 | Setting | Variable |
 | --- | --- |
-| `project.maturity` | `SODBREAK_PROJECT__MATURITY` |
+| `project.maturity` | `SODBREAK_PROJECT_MATURITY` |
+| `act.sandbox` | `SODBREAK_ACT_SANDBOX` |
+| `storage.table_name` | `SODBREAK_STORAGE_TABLE_NAME` |
+| `forge.base_url` | `SODBREAK_FORGE_BASE_URL` |
 | `council.default.members` | `SODBREAK_COUNCIL__DEFAULT__MEMBERS` |
-| `act.sandbox` | `SODBREAK_ACT__SANDBOX` |
-| `storage.table_name` | `SODBREAK_STORAGE__TABLE_NAME` |
+
+The last row is the exception, and the next section explains it.
 
 `SODBREAK_CONFIG_FILE` replaces the file search. This gives the chart one variable to point
 at a mounted ConfigMap.
+
+### One underscore or two
+
+pydantic-settings wants two underscores between the parts of a nested key. So
+`SODBREAK_JIRA__URL` is the library spelling. That spelling is easy to mistype, and two real
+variables teach the single underscore right beside it. `SODBREAK_JIRA_USER` and
+`SODBREAK_WEB_SECRET_KEY` are both fields on `Settings` itself, so their one underscore is
+part of the name rather than a separator.
+
+So `sodbreak` accepts both forms. `UnderscoreEnvSettingsSource` reads the real field tree
+and resolves `SODBREAK_FORGE_BASE_URL` to `forge.base_url`. It matches whole field names
+rather than splitting on every underscore, which is why a field name holding an underscore
+works. The double underscore form still works, and it wins when both are set.
+
+One setting keeps needing the double underscore. `council` is a table keyed by a council
+name, so `SODBREAK_COUNCIL__DEFAULT__MEMBERS` holds data in the middle of the path and no
+field tree can predict it.
+
+:::{warning}
+A misspelled name is still dropped in silence, because `extra="ignore"` is set. Run
+`sodbreak config show` to read back what the process resolved.
+:::
 
 ## Secrets
 

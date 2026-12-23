@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import yaml
 
+from sodbreak.config import Settings, single_underscore_aliases
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -162,7 +164,7 @@ class TestTheEndpointSwitch:
         :param compose: The parsed compose file.
         :param name: The service name.
         """
-        assert compose["services"][name]["environment"]["SODBREAK_STORAGE__BACKEND"] == "dynamo"
+        assert compose["services"][name]["environment"]["SODBREAK_STORAGE_BACKEND"] == "dynamo"
 
     def test_no_service_hardcodes_a_real_aws_endpoint(self, compose: dict[str, Any]) -> None:
         """An amazonaws.com endpoint here would send local evidence to a real account."""
@@ -174,7 +176,7 @@ class TestTheWebService:
 
     def test_it_binds_every_interface(self, compose: dict[str, Any]) -> None:
         """`sodbreak serve` defaults to 127.0.0.1, which a container refuses from outside."""
-        assert compose["services"]["web"]["environment"]["SODBREAK_WEB__HOST"] == "0.0.0.0"
+        assert compose["services"]["web"]["environment"]["SODBREAK_WEB_HOST"] == "0.0.0.0"
 
     def test_it_waits_for_the_stores(self, compose: dict[str, Any]) -> None:
         """A web process that starts first reports every page as a server error."""
@@ -199,8 +201,8 @@ class TestTheWorkerService:
     def test_the_roots_are_absolute(self, compose: dict[str, Any]) -> None:
         """A relative root would resolve inside the container and break the same mount."""
         env = compose["services"]["worker"]["environment"]
-        assert env["SODBREAK_FORGE__MIRROR_ROOT"] == "${PWD}/var/mirrors"
-        assert env["SODBREAK_FORGE__WORKTREE_ROOT"] == "${PWD}/var/worktrees"
+        assert env["SODBREAK_FORGE_MIRROR_ROOT"] == "${PWD}/var/mirrors"
+        assert env["SODBREAK_FORGE_WORKTREE_ROOT"] == "${PWD}/var/worktrees"
 
     def test_it_mounts_the_docker_socket(self, compose: dict[str, Any]) -> None:
         """`DockerContainer` runs the docker executable, so the socket is required.
@@ -220,7 +222,7 @@ class TestTheWorkerService:
         The local sandbox runs the agent with no isolation at all, and an unattended run
         must not do that.
         """
-        assert compose["services"]["worker"]["environment"]["SODBREAK_ACT__SANDBOX"] == "docker"
+        assert compose["services"]["worker"]["environment"]["SODBREAK_ACT_SANDBOX"] == "docker"
 
 
 class TestTheSecrets:
@@ -311,3 +313,42 @@ class TestTheImageTargets:
         agent's shell, so the platform process needs the binary itself.
         """
         assert "git" in dockerfile.split("AS runtime\n")[-1]
+
+
+class TestTheVariableNames:
+    """Keep the names in the compose file and the example file spelled the same way."""
+
+    def test_every_shell_name_appears_in_the_example(self, compose: dict[str, Any]) -> None:
+        """A name the stack reads from the shell must be a name the example file teaches.
+
+        This is a real defect, not a tidiness rule. The right side of
+        ``SODBREAK_JIRA_URL: ${SODBREAK_JIRA_URL:-}`` reads the developer's own shell, which
+        direnv fills from `.envrc`. A rename on one side alone sends an empty string, and
+        `extra="ignore"` then drops it without a word. The worker refuses to start and the
+        reason points at Jira rather than at a misspelled name.
+        """
+        example = (ROOT / ".envrc.example").read_text(encoding="utf-8")
+        read_from_shell = {
+            name
+            for service in compose["services"].values()
+            for name, value in (service.get("environment") or {}).items()
+            if isinstance(value, str) and value.startswith("${SODBREAK_")
+        }
+        assert read_from_shell, "no service reads a SODBREAK_ name from the shell"
+        for name in sorted(read_from_shell):
+            assert f"export {name}=" in example, f"{name} is missing from .envrc.example"
+
+    def test_every_name_resolves_to_a_real_setting(self, compose: dict[str, Any]) -> None:
+        """A name no field claims reaches nothing, because ``extra="ignore"`` is set.
+
+        ``council`` is the one table a field tree cannot enumerate, so a name under it is
+        exempt. No service sets one today, and the check records that rather than assumes it.
+        """
+        known = set(single_underscore_aliases(Settings))
+        known |= set(single_underscore_aliases(Settings).values())
+        known |= {f"SODBREAK_{field.upper()}" for field in Settings.model_fields}
+        for service in compose["services"].values():
+            for name in service.get("environment") or {}:
+                if not name.startswith("SODBREAK_") or name.startswith("SODBREAK_COUNCIL__"):
+                    continue
+                assert name in known, f"{name} matches no setting"

@@ -181,7 +181,7 @@ class TestTheCheckFlag:
         no_config_file: Any,
     ) -> None:
         """The check reads the resolved settings, so a configured prefix shows up."""
-        monkeypatch.setenv("SODBREAK_WEB__API_PREFIX", "/v2")
+        monkeypatch.setenv("SODBREAK_WEB_API_PREFIX", "/v2")
         rules = {route["rule"] for route in check(capsys)}
         assert "/v2/health" in rules
 
@@ -236,7 +236,7 @@ class TestTheServingPath:
         no_config_file: Any,
     ) -> None:
         """A container sets the port through a ConfigMap, not through a flag."""
-        monkeypatch.setenv("SODBREAK_WEB__PORT", "9200")
+        monkeypatch.setenv("SODBREAK_WEB_PORT", "9200")
         serve_cmd.run(parse())
         assert served["port"] == 9200
 

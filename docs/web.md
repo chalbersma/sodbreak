@@ -86,7 +86,7 @@ script on every page with nothing checking what arrived. That is the failure the
 
 So a deployment does one of two things.
 
-1. Set `SODBREAK_WEB__HTMX_URL` and `SODBREAK_WEB__HTMX_INTEGRITY`. The browser then checks
+1. Set `SODBREAK_WEB_HTMX_URL` and `SODBREAK_WEB_HTMX_INTEGRITY`. The browser then checks
    the hash of what it loaded.
 2. Drop the file into `src/sodbreak/web/static/` and point the URL at it.
 

@@ -4,8 +4,10 @@ Three sources supply a value. A TOML file holds the defaults. The environment ov
 the file. A keyword argument overrides both. This order lets the Helm chart set everything
 through a ConfigMap and a Secret, and it lets a test override one field.
 
-Every environment variable carries the ``SODBREAK_`` prefix. A nested field uses a double
-underscore, so ``SODBREAK_COUNCIL__DEFAULT__MEMBERS=7`` sets the default council size.
+Every environment variable carries the ``SODBREAK_`` prefix. A nested field accepts one
+underscore or two, so ``SODBREAK_JIRA_URL`` and ``SODBREAK_JIRA__URL`` both set the Jira
+site. :class:`UnderscoreEnvSettingsSource` does that, and it explains the one case that
+still needs the double form.
 
 Secrets never enter the TOML file. :class:`SecretDeniedTomlSource` drops a secret key if a
 file supplies one, so a committed configuration file cannot carry a credential. Read
@@ -20,15 +22,19 @@ import enum
 import itertools
 import os
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
+    EnvSettingsSource,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
     TomlConfigSettingsSource,
 )
+
+if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
+    from collections.abc import Iterator, Mapping
 
 # autodoc documents the names listed here and nothing else. Without the list it would also
 # document every imported name, such as pydantic's Field, and then try to resolve that
@@ -52,10 +58,12 @@ __all__ = [
     "SecretDeniedTomlSource",
     "Settings",
     "StorageSettings",
+    "UnderscoreEnvSettingsSource",
     "WebSettings",
     "WorkerSettings",
     "default_config_paths",
     "load_settings",
+    "single_underscore_aliases",
 ]
 
 #: Files that supply defaults, in increasing order of precedence.
@@ -500,6 +508,110 @@ class SecretDeniedTomlSource(TomlConfigSettingsSource):
         return data
 
 
+def _leaf_paths(model: type[BaseModel], prefix: tuple[str, ...] = ()) -> Iterator[tuple[str, ...]]:
+    """Walk a settings model and yield the field path of every leaf.
+
+    A field whose annotation is a model gets walked. Every other field is a leaf, which
+    includes ``council``. That field is a ``dict`` keyed by a council name, so its keys
+    are data rather than fields and this function cannot enumerate them.
+
+    :param model: The model to walk.
+    :param prefix: The path that leads to this model.
+    :returns: One tuple of field names per leaf.
+    """
+    for name, field in model.model_fields.items():
+        path = (*prefix, name)
+        annotation = field.annotation
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            yield from _leaf_paths(annotation, path)
+        else:
+            yield path
+
+
+def single_underscore_aliases(settings_cls: type[BaseSettings]) -> dict[str, str]:
+    """Map a single underscore variable name to its double underscore equivalent.
+
+    ``SODBREAK_JIRA_URL`` maps to ``SODBREAK_JIRA__URL``. See
+    :class:`UnderscoreEnvSettingsSource` for why.
+
+    Both names come back upper case, which is what a person types in a shell. The lookup
+    folds case, because ``case_sensitive`` is false. A class that sets ``case_sensitive``
+    instead gets the literal spelling that pydantic-settings composes, which joins an
+    upper case prefix to a lower case field name.
+
+    Three rules keep the map unambiguous.
+
+    A nested path of one part gets no alias, because the two forms are already identical.
+    A field on :class:`Settings` itself always wins, so ``SODBREAK_WEB_SECRET_KEY`` keeps
+    reaching the ``web_secret_key`` secret even if :class:`WebSettings` later grows a
+    ``secret_key`` field. And a single underscore name that two paths both claim gets
+    dropped, because this code must not guess which one a person meant. The double
+    underscore form still reaches both.
+
+    :param settings_cls: The settings class to read the field tree from.
+    :returns: A single underscore name mapped to a double underscore name.
+    """
+    prefix = settings_cls.model_config.get("env_prefix", "")
+    delimiter = settings_cls.model_config.get("env_nested_delimiter") or "__"
+    folded = str.upper if not settings_cls.model_config.get("case_sensitive") else str
+    roots = {folded(f"{prefix}{name}") for name in settings_cls.model_fields}
+    aliases: dict[str, str] = {}
+    claimed: set[str] = set()
+    for path in _leaf_paths(settings_cls):
+        if len(path) < 2:
+            continue
+        flat = folded(f"{prefix}{'_'.join(path)}")
+        canonical = folded(f"{prefix}{delimiter.join(path)}")
+        if flat == canonical or flat in roots:
+            continue
+        if flat in aliases and aliases[flat] != canonical:
+            claimed.add(flat)
+        aliases[flat] = canonical
+    for name in claimed:
+        del aliases[name]
+    return aliases
+
+
+class UnderscoreEnvSettingsSource(EnvSettingsSource):
+    """An environment source that accepts one underscore where the nesting wants two.
+
+    ``SODBREAK_JIRA__URL`` is the pydantic-settings spelling, and it is easy to mistype.
+    ``extra="ignore"`` then drops ``SODBREAK_JIRA_URL`` in silence, and the process starts
+    with no Jira site and no complaint. Two variables make the trap worse:
+    ``SODBREAK_JIRA_USER`` and ``SODBREAK_WEB_SECRET_KEY`` are real names that carry one
+    underscore, so the file teaches both spellings at once.
+
+    So this source reads ``SODBREAK_JIRA_URL`` too. It builds the accepted names from the
+    real field tree rather than splitting a variable name on every underscore, because a
+    field name may hold an underscore itself. ``base_url``, ``mirror_root``, and
+    ``project_key`` all do.
+
+    The double underscore form keeps working, and it wins when both are set. So no
+    existing compose file, document, or test changes meaning.
+
+    One case keeps needing the double underscore. ``council`` is a ``dict`` keyed by a
+    council name, so ``SODBREAK_COUNCIL__DEFAULT__MEMBERS`` holds a key in the middle of
+    the path and no field tree can predict it.
+    """
+
+    def _load_env_vars(self) -> Mapping[str, str | None]:
+        """Read the environment and add a double underscore name for each single one.
+
+        This rewrites the name and never the value. Every later step, which includes the
+        prefix handling, the nesting, and the JSON decoding of a list field, then runs in
+        pydantic-settings exactly as before.
+
+        :returns: The environment, plus one entry per resolved single underscore name.
+        """
+        env = dict(super()._load_env_vars())
+        for flat, canonical in single_underscore_aliases(self.settings_cls).items():
+            source = self._apply_case_sensitive(flat)
+            target = self._apply_case_sensitive(canonical)
+            if target not in env and source in env:
+                env[target] = env[source]
+        return env
+
+
 class Settings(BaseSettings):
     """The resolved configuration for one sodbreak process.
 
@@ -572,7 +684,7 @@ class Settings(BaseSettings):
         cls,
         settings_cls: type[BaseSettings],
         init_settings: PydanticBaseSettingsSource,
-        env_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,  # noqa: ARG003 - replaced, see below
         dotenv_settings: PydanticBaseSettingsSource,  # noqa: ARG003 - required by the base class
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
@@ -583,16 +695,20 @@ class Settings(BaseSettings):
         rather than a dotenv file, and this process reads the environment that `direnv`
         already populated.
 
+        :class:`UnderscoreEnvSettingsSource` replaces the supplied environment source. It
+        does everything that source does, and it also accepts a single underscore in place
+        of the nesting delimiter.
+
         :param settings_cls: The settings class under construction.
         :param init_settings: Values the caller passed to the constructor.
-        :param env_settings: Values from the environment.
+        :param env_settings: Unused. The subclass above reads the environment instead.
         :param dotenv_settings: Unused. Listed because the base class passes it.
         :param file_secret_settings: Values from a secrets directory, such as a mounted volume.
         :returns: The sources, highest precedence first.
         """
         return (
             init_settings,
-            env_settings,
+            UnderscoreEnvSettingsSource(settings_cls),
             file_secret_settings,
             SecretDeniedTomlSource(settings_cls),
         )

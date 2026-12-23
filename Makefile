@@ -91,7 +91,7 @@ check: lint test secrets ## Everything CI runs
 dev: ## Serve the dashboard and the API against an in-memory store on port 8000
 	# The memory backend needs no container and no cluster, so the store starts empty and
 	# it empties again on exit. Every page renders, because a page with nothing to show is
-	# what a fresh install looks like. Point SODBREAK_STORAGE__BACKEND at dynamo to read a
+	# what a fresh install looks like. Point SODBREAK_STORAGE_BACKEND at dynamo to read a
 	# real store instead.
 	#
 	# This target sets no session key, so the process generates one and logs a warning. The
@@ -99,12 +99,12 @@ dev: ## Serve the dashboard and the API against an in-memory store on port 8000
 	# file, and this file is tracked. A generated key changes on every reload, so a form the
 	# browser opened before a code change reports itself stale. Reload the page and retry.
 	# Export SODBREAK_WEB_SECRET_KEY from .envrc to hold one key across a restart.
-	SODBREAK_STORAGE__BACKEND=memory \
+	SODBREAK_STORAGE_BACKEND=memory \
 		$(UV) run sodbreak serve --debug
 
 .PHONY: dev-check
 dev-check: ## Build the web application, print every route as JSON, and exit
-	SODBREAK_STORAGE__BACKEND=memory $(UV) run sodbreak serve --check
+	SODBREAK_STORAGE_BACKEND=memory $(UV) run sodbreak serve --check
 
 # ---------------------------------------------------------------------------------------
 # The local stack

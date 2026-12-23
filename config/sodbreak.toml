@@ -4,8 +4,9 @@
 # file. A command line flag overrides both. So `sodbreak config show` is the only honest
 # answer to "what is this process using".
 #
-# Every key here has an environment variable. The prefix is SODBREAK_ and a nested key uses a
-# double underscore, so SODBREAK_COUNCIL__DEFAULT__MEMBERS=7 sets the default council size.
+# Every key here has an environment variable. The prefix is SODBREAK_ and a nested key joins
+# its parts with one underscore, so SODBREAK_PROJECT_MATURITY=3 sets the project maturity.
+# The double underscore form also works, and the [council] table below still needs it.
 #
 # Secrets must not appear in this file. sodbreak drops a secret key if it finds one here, so a
 # credential written below has no effect. Put secrets in .envrc, which git ignores.

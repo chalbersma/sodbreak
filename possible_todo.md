@@ -235,7 +235,7 @@ Work worth doing, then notes from the phase 6 build.
   that work, so the target is the specification.
 - Vendor htmx, or name a URL and a hash. `web.htmx_url` and `web.htmx_integrity` default to
   empty, so no page loads a script and the council transcript does not refresh itself. A
-  deployment sets `SODBREAK_WEB__HTMX_URL` and `SODBREAK_WEB__HTMX_INTEGRITY`, or it drops the
+  deployment sets `SODBREAK_WEB_HTMX_URL` and `SODBREAK_WEB_HTMX_INTEGRITY`, or it drops the
   file into `src/sodbreak/web/static/`. An empty default beats a public CDN default, because
   an unchecked third party script is the failure `owasp-a08-integrity-failures` scores.
 - Give `StoreWriter.confirm_proposal` a conditional write. It reads the project record, then
@@ -270,7 +270,7 @@ Work worth doing, then notes from the phase 6 build.
   web image and leave one copy of the rule.
 - Note that `make dev` runs the memory backend and sets no session key. The store starts empty
   and it empties again on exit, so every page renders what a fresh install looks like. Point
-  `SODBREAK_STORAGE__BACKEND` at `dynamo` to read a real store instead.
+  `SODBREAK_STORAGE_BACKEND` at `dynamo` to read a real store instead.
 - Note why `make dev` sets no session key. A literal in the Makefile trips the
   `sodbreak-env-assignment` gitleaks rule, and the self naming word allowlist cannot exempt it.
   That rule captures the variable name as the secret, so gitleaks matches the allowlist against
@@ -299,8 +299,8 @@ Work worth doing, then notes from the phase 6 build.
   `/search` endpoint, and `atlassian-python-api` still calls it. The Data Center paging path
   sodbreak uses has the longer life of the two, so this is not urgent.
 - Note that the plan's verification section names `SODBREAK_REPO_URL`. The real variable is
-  `SODBREAK_FORGE__REPO_URL`, because `config.py` sets `env_nested_delimiter="__"`. Use the
-  nested name when you run the scratch repository check.
+  `SODBREAK_FORGE_REPO_URL`, because the setting is `forge.repo_url`. Use the nested name
+  when you run the scratch repository check.
 - Note that the `Forge` protocol holds no `clone`, `create_branch`, or `push`. The plan listed
   all three. `forges/workspace.py` owns every git operation instead, so one implementation
   covers both forges and the protocol covers the API calls alone.

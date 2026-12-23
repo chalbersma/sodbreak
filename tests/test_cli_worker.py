@@ -130,7 +130,7 @@ def jira_site(monkeypatch: pytest.MonkeyPatch, no_config_file: Path) -> Path:
     :param no_config_file: The temporary working directory, holding no configuration.
     :returns: The working directory.
     """
-    monkeypatch.setenv("SODBREAK_JIRA__URL", JIRA_URL)
+    monkeypatch.setenv("SODBREAK_JIRA_URL", JIRA_URL)
     monkeypatch.setenv("SODBREAK_JIRA_USER", "bot@example.com")
     monkeypatch.setenv("SODBREAK_JIRA_TOKEN", "not-a-real-token")
     return no_config_file
@@ -265,7 +265,7 @@ class TestTheBounds:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        monkeypatch.setenv("SODBREAK_WORKER__MAX_CYCLES", "4")
+        monkeypatch.setenv("SODBREAK_WORKER_MAX_CYCLES", "4")
         code, _, _ = run(capsys, "--library", str(library))
         assert code == EXIT_OK
         assert fake.calls[0]["max_cycles"] == 4
@@ -278,7 +278,7 @@ class TestTheBounds:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        monkeypatch.setenv("SODBREAK_WORKER__MAX_CYCLES", "4")
+        monkeypatch.setenv("SODBREAK_WORKER_MAX_CYCLES", "4")
         run(capsys, "--library", str(library), "--max-cycles", "1")
         assert fake.calls[0]["max_cycles"] == 1
 
@@ -291,7 +291,7 @@ class TestTheBounds:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         """``0`` means no limit, and it must not read as "flag absent"."""
-        monkeypatch.setenv("SODBREAK_WORKER__MAX_CYCLES", "4")
+        monkeypatch.setenv("SODBREAK_WORKER_MAX_CYCLES", "4")
         run(capsys, "--library", str(library), "--max-cycles", "0")
         assert fake.calls[0]["max_cycles"] == 0
 

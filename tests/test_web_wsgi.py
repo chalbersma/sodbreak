@@ -32,7 +32,7 @@ def load(monkeypatch: pytest.MonkeyPatch) -> Any:
     :param monkeypatch: The patching fixture, used to keep the import out of the cache.
     :returns: The imported module.
     """
-    monkeypatch.setenv("SODBREAK_STORAGE__BACKEND", "memory")
+    monkeypatch.setenv("SODBREAK_STORAGE_BACKEND", "memory")
     monkeypatch.delitem(sys.modules, MODULE, raising=False)
     return importlib.import_module(MODULE)
 
@@ -70,7 +70,7 @@ class TestTheEntryPoint:
         no_config_file: Path,
     ) -> None:
         """A ConfigMap is the only way a worker gets a value, so this path has to work."""
-        monkeypatch.setenv("SODBREAK_PROJECT__ID", "another-project")
+        monkeypatch.setenv("SODBREAK_PROJECT_ID", "another-project")
         module = load(monkeypatch)
         assert module.application.jinja_env.globals["project_id"] == "another-project"
 

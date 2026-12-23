@@ -1,6 +1,6 @@
 """Tests for :mod:`sodbreak.config`.
 
-Four behaviours matter more than the rest, so each one gets its own test class.
+Five behaviours matter more than the rest, so each one gets its own test class.
 
 1. Precedence. A keyword argument beats the environment, and the environment beats the
    TOML file.
@@ -8,6 +8,9 @@ Four behaviours matter more than the rest, so each one gets its own test class.
 3. Council shape. The member count, the mix cycling, and the control member rule drive
    the central experiment, so a silent change to any of them would corrupt a sweep.
 4. Lookup errors. A missing role or a missing shape must name what does exist.
+5. Variable names. A nested field accepts one underscore or two. ``extra="ignore"`` drops
+   an unknown name in silence, so a resolver that got one name wrong would look exactly
+   like a person who typed it wrong.
 """
 
 from __future__ import annotations
@@ -15,7 +18,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from sodbreak.config import (
     DEFAULT_CONFIG_PATHS,
@@ -27,9 +31,11 @@ from sodbreak.config import (
     ForgeSettings,
     Sandbox,
     Settings,
+    WebSettings,
     WorkerSettings,
     default_config_paths,
     load_settings,
+    single_underscore_aliases,
 )
 
 
@@ -342,3 +348,194 @@ class TestLookups:
         for name in settings.council:
             for role in settings.council_shape(name).roles():
                 assert settings.model_for_role(role)
+
+
+class TestTheAliasMap:
+    """The map decides which names the environment source accepts, so it gets read directly."""
+
+    def test_it_resolves_a_plain_nested_field(self) -> None:
+        """This is the case that started the change. The double underscore gets mistyped."""
+        assert single_underscore_aliases(Settings)["SODBREAK_JIRA_URL"] == "SODBREAK_JIRA__URL"
+
+    @pytest.mark.parametrize(
+        ("flat", "canonical"),
+        [
+            ("SODBREAK_FORGE_BASE_URL", "SODBREAK_FORGE__BASE_URL"),
+            ("SODBREAK_FORGE_MIRROR_ROOT", "SODBREAK_FORGE__MIRROR_ROOT"),
+            ("SODBREAK_FORGE_WORKTREE_ROOT", "SODBREAK_FORGE__WORKTREE_ROOT"),
+            ("SODBREAK_FORGE_REPO_URL", "SODBREAK_FORGE__REPO_URL"),
+            ("SODBREAK_JIRA_PROJECT_KEY", "SODBREAK_JIRA__PROJECT_KEY"),
+            ("SODBREAK_LOGS_JSON_OUTPUT", "SODBREAK_LOGS__JSON_OUTPUT"),
+            ("SODBREAK_ACT_ALLOWED_COMMANDS", "SODBREAK_ACT__ALLOWED_COMMANDS"),
+            ("SODBREAK_PROJECT_PROMOTE_BLOCKING_FAIL", "SODBREAK_PROJECT__PROMOTE_BLOCKING_FAIL"),
+        ],
+    )
+    def test_a_field_name_holding_an_underscore_resolves(self, flat: str, canonical: str) -> None:
+        """This is the risk the whole design turns on.
+
+        A resolver that split a variable name on every underscore would read
+        ``SODBREAK_FORGE_BASE_URL`` as ``forge.base.url`` and find nothing. So the map is
+        built from the real field tree, and each case here holds a field name that carries
+        an underscore of its own.
+        """
+        assert single_underscore_aliases(Settings)[flat] == canonical
+
+    @pytest.mark.parametrize("name", sorted(SECRET_FIELD_NAMES))
+    def test_no_secret_name_becomes_an_alias(self, name: str) -> None:
+        """``SODBREAK_JIRA_USER`` and ``SODBREAK_WEB_SECRET_KEY`` look nested and are not.
+
+        Each one is a field on :class:`Settings` itself, so its single underscore is part
+        of the name. An alias claiming either would move a credential to the wrong field.
+        """
+        assert f"SODBREAK_{name.upper()}" not in single_underscore_aliases(Settings)
+
+    def test_a_field_on_settings_itself_wins(self) -> None:
+        """The guard must hold for a collision that does not exist yet.
+
+        No submodel currently carries a field that would collide with a flat secret. A
+        later ``WebSettings.secret_key`` would, so this builds that class and checks the
+        rule rather than waiting for the bug.
+        """
+
+        class Colliding(BaseSettings):
+            """A settings class whose submodel field collides with a root field."""
+
+            model_config = SettingsConfigDict(env_prefix="X_", env_nested_delimiter="__")
+
+            web: WebSettings = Field(default_factory=WebSettings)
+            web_host: str = ""
+
+        assert "X_WEB_HOST" not in single_underscore_aliases(Colliding)
+        assert single_underscore_aliases(Colliding)["X_WEB_PORT"] == "X_WEB__PORT"
+
+    def test_an_ambiguous_name_gets_no_alias(self) -> None:
+        """Two paths claiming one name must not resolve to a guess.
+
+        ``a.b_c`` and ``a_b.c`` both flatten to ``X_A_B_C``. The map drops it, and the
+        double underscore form still reaches both.
+        """
+
+        class Inner(BaseModel):
+            """Holds the colliding leaf names."""
+
+            b_c: str = ""
+            c: str = ""
+
+        class Ambiguous(BaseSettings):
+            """Two submodels whose leaf paths flatten to one name."""
+
+            model_config = SettingsConfigDict(env_prefix="X_", env_nested_delimiter="__")
+
+            a: Inner = Field(default_factory=Inner)
+            a_b: Inner = Field(default_factory=Inner)
+
+        assert "X_A_B_C" not in single_underscore_aliases(Ambiguous)
+
+    def test_the_council_dict_gets_no_alias(self) -> None:
+        """``council`` is keyed by a council name, so no field tree can predict the key."""
+        aliases = single_underscore_aliases(Settings)
+        assert not [name for name in aliases if name.startswith("SODBREAK_COUNCIL")]
+
+
+class TestSingleUnderscoreEnvironment:
+    """Read the resolved settings, because the alias map alone proves only half of it."""
+
+    def test_one_underscore_sets_a_nested_field(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SODBREAK_JIRA_URL", "https://you.atlassian.net")
+        assert load_settings().jira.url == "https://you.atlassian.net"
+
+    def test_two_underscores_still_work(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every compose file, document, and test in this repository uses the double form."""
+        monkeypatch.setenv("SODBREAK_JIRA__URL", "https://you.atlassian.net")
+        assert load_settings().jira.url == "https://you.atlassian.net"
+
+    def test_two_underscores_win_over_one(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The canonical name wins, so adding this feature changed no existing meaning."""
+        monkeypatch.setenv("SODBREAK_JIRA_URL", "https://one.atlassian.net")
+        monkeypatch.setenv("SODBREAK_JIRA__URL", "https://two.atlassian.net")
+        assert load_settings().jira.url == "https://two.atlassian.net"
+
+    def test_a_lower_case_name_resolves(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``case_sensitive`` is false, so the lookup folds case like every other field."""
+        monkeypatch.setenv("sodbreak_jira_url", "https://you.atlassian.net")
+        assert load_settings().jira.url == "https://you.atlassian.net"
+
+    def test_a_list_field_still_decodes_json(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The source rewrites the name and never the value.
+
+        So pydantic-settings keeps doing the complex decoding. A source that returned the
+        raw string instead would fail validation on every list and dict field.
+        """
+        monkeypatch.setenv("SODBREAK_ACT_ALLOWED_COMMANDS", '["git", "make"]')
+        assert load_settings().act.allowed_commands == ["git", "make"]
+
+    def test_an_enum_field_resolves(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SODBREAK_ACT_SANDBOX", "kubernetes")
+        assert load_settings().act.sandbox is Sandbox.KUBERNETES
+
+    def test_a_path_field_resolves(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``mirror_root`` carries an underscore and a Path, so it tests both halves."""
+        monkeypatch.setenv("SODBREAK_FORGE_MIRROR_ROOT", "/tmp/mirrors")
+        assert load_settings().forge.mirror_root == Path("/tmp/mirrors")
+
+    def test_the_flat_secret_beside_it_still_resolves(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """This pair is the whole reason the double underscore was confusing.
+
+        ``SODBREAK_JIRA_USER`` is a field on :class:`Settings`. ``SODBREAK_JIRA_URL`` now
+        reaches ``jira.url``. Both must land where they belong from one environment.
+        """
+        monkeypatch.setenv("SODBREAK_JIRA_URL", "https://you.atlassian.net")
+        monkeypatch.setenv("SODBREAK_JIRA_USER", "you@example.com")
+        settings = load_settings()
+        assert settings.jira.url == "https://you.atlassian.net"
+        assert settings.jira_user is not None
+        assert settings.jira_user.get_secret_value() == "you@example.com"
+
+    def test_the_web_secret_key_still_resolves(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The second lookalike pair. ``web.host`` and ``web_secret_key`` sit side by side."""
+        monkeypatch.setenv("SODBREAK_WEB_HOST", "0.0.0.0")
+        monkeypatch.setenv("SODBREAK_WEB_SECRET_KEY", "not-a-real-value")
+        settings = load_settings()
+        assert settings.web.host == "0.0.0.0"
+        assert settings.web_secret_key is not None
+        assert settings.web_secret_key.get_secret_value() == "not-a-real-value"
+
+    def test_the_council_dict_still_needs_two(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A dict key sits in the middle of the path, so the double form stays required."""
+        monkeypatch.setenv("SODBREAK_COUNCIL__DEFAULT__MEMBERS", "7")
+        assert load_settings().council_shape().members == 7
+
+    def test_a_keyword_argument_still_wins(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Replacing the environment source must not disturb the precedence order."""
+        monkeypatch.setenv("SODBREAK_JIRA_URL", "https://env.atlassian.net")
+        settings = Settings(jira={"url": "https://init.atlassian.net"})
+        assert settings.jira.url == "https://init.atlassian.net"
+
+    def test_the_environment_still_beats_the_file(
+        self, config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The other half of the precedence check, through the new name."""
+        monkeypatch.setenv("SODBREAK_PROJECT_MATURITY", "7")
+        assert load_settings(config_file).project.maturity == 7

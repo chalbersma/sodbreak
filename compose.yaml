@@ -110,7 +110,7 @@ services:
       - dynamodb
       - seaweedfs
     environment: &store_env
-      SODBREAK_STORAGE__BACKEND: dynamo
+      SODBREAK_STORAGE_BACKEND: dynamo
       # These two variables are the whole local switch. The application never passes
       # endpoint_url to boto3, so the identical code reaches real AWS with these unset.
       AWS_ENDPOINT_URL_DYNAMODB: http://dynamodb:8000
@@ -160,8 +160,8 @@ services:
         condition: service_completed_successfully
     environment:
       <<: *store_env
-      SODBREAK_WEB__HOST: 0.0.0.0
-      SODBREAK_LOGS__JSON_OUTPUT: "false"
+      SODBREAK_WEB_HOST: 0.0.0.0
+      SODBREAK_LOGS_JSON_OUTPUT: "false"
       # Flask signs the session cookie and the CSRF token with this. Blank, each gunicorn
       # worker generates its own, and a form opened before a restart reports itself stale.
       # Set it in `.envrc` to keep a session across a restart. Note that `:-` sends an empty
@@ -206,12 +206,12 @@ services:
     working_dir: ${PWD}
     environment:
       <<: *store_env
-      SODBREAK_LOGS__JSON_OUTPUT: "false"
-      SODBREAK_ACT__SANDBOX: docker
+      SODBREAK_LOGS_JSON_OUTPUT: "false"
+      SODBREAK_ACT_SANDBOX: docker
       # The mirror and the worktree need one path that both the worker and the host daemon
       # read the same way. See the note above.
-      SODBREAK_FORGE__MIRROR_ROOT: ${PWD}/var/mirrors
-      SODBREAK_FORGE__WORKTREE_ROOT: ${PWD}/var/worktrees
+      SODBREAK_FORGE_MIRROR_ROOT: ${PWD}/var/mirrors
+      SODBREAK_FORGE_WORKTREE_ROOT: ${PWD}/var/worktrees
       # Every credential below comes from your shell, which direnv fills from .envrc.
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       FIREWORKS_API_KEY: ${FIREWORKS_API_KEY:-}
@@ -219,13 +219,13 @@ services:
       OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}
       LITELLM_API_BASE: ${LITELLM_API_BASE:-}
       LITELLM_API_KEY: ${LITELLM_API_KEY:-}
-      SODBREAK_JIRA__URL: ${SODBREAK_JIRA__URL:-}
+      SODBREAK_JIRA_URL: ${SODBREAK_JIRA_URL:-}
       SODBREAK_JIRA_USER: ${SODBREAK_JIRA_USER:-}
       SODBREAK_JIRA_TOKEN: ${SODBREAK_JIRA_TOKEN:-}
-      SODBREAK_FORGE__KIND: ${SODBREAK_FORGE__KIND:-github}
-      SODBREAK_FORGE__ORG: ${SODBREAK_FORGE__ORG:-}
-      SODBREAK_FORGE__REPO: ${SODBREAK_FORGE__REPO:-}
-      SODBREAK_FORGE__REPO_URL: ${SODBREAK_FORGE__REPO_URL:-}
+      SODBREAK_FORGE_KIND: ${SODBREAK_FORGE_KIND:-github}
+      SODBREAK_FORGE_ORG: ${SODBREAK_FORGE_ORG:-}
+      SODBREAK_FORGE_REPO: ${SODBREAK_FORGE_REPO:-}
+      SODBREAK_FORGE_REPO_URL: ${SODBREAK_FORGE_REPO_URL:-}
       SODBREAK_GITHUB_TOKEN: ${SODBREAK_GITHUB_TOKEN:-}
       SODBREAK_BITBUCKET_TOKEN: ${SODBREAK_BITBUCKET_TOKEN:-}
     volumes:
