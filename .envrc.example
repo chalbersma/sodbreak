@@ -8,14 +8,30 @@
 # This file holds names only. Every value below is empty on purpose.
 
 # ---------------------------------------------------------------------------------------
-# Model providers. pydantic-ai reads these itself, so they carry no SODBREAK_ prefix.
-# Set only the ones your [models] table uses.
+# Model providers. These carry no SODBREAK_ prefix, because pydantic-ai names them.
+# Set only the ones your [models] table uses. Run `sodbreak llm check` to confirm the set.
+# `sodbreak llm list` prints every backend and the variable behind each credential.
 # ---------------------------------------------------------------------------------------
+# pydantic-ai reads these two itself.
 export ANTHROPIC_API_KEY=
 export FIREWORKS_API_KEY=
-# A self hosted LiteLLM gateway, for the `litellm:` model prefix.
+
+# A self hosted Ollama server, for the `ollama:` model prefix. The URL has no default, so
+# the provider raises without it. The key is optional, because a local server needs none.
+export OLLAMA_BASE_URL=
+export OLLAMA_API_KEY=
+
+# A self hosted LiteLLM gateway, for the `litellm:` model prefix. Set the URL whenever a
+# role uses that prefix. LiteLLMProvider reads no variable of its own and its base URL
+# defaults to the OpenAI API, so an unset gateway does not fail. It sends your evidence
+# pack to OpenAI instead. sodbreak.llm.providers reads these two and passes them to the
+# provider, which is why the variable names work at all.
 export LITELLM_API_BASE=
 export LITELLM_API_KEY=
+
+# AWS Bedrock, for the `bedrock:` model prefix. With no bearer token this signs through the
+# ordinary boto3 chain, so AWS_PROFILE and EKS Pod Identity both work with nothing set here.
+export AWS_BEARER_TOKEN_BEDROCK=
 
 # ---------------------------------------------------------------------------------------
 # Jira. The work queue reads a JQL query, so the account needs browse and comment rights

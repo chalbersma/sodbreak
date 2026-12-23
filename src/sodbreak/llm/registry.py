@@ -9,6 +9,11 @@ The registry also supplies the test path. ``sodbreak council run --models test``
 registry that answers every role with a pydantic-ai ``TestModel``. A test and a smoke run then
 need no key and no network, and the council code takes no branch for it.
 
+:mod:`sodbreak.llm.providers` sits under this. That module says how to reach a backend, and
+this one says which backend fills a seat. The registry calls it for two things. It passes a
+constructor argument no environment variable supplies, such as a LiteLLM gateway URL. And
+:meth:`ModelRegistry.preflight` reports an unreachable role before the first call.
+
 :var TEST_MODEL: The value that selects the test path on the command line.
 :var MODEL_STRING_PATTERN: The shape a configured model string has to match.
 """
@@ -17,11 +22,18 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
+from typing import Any
 
 from pydantic_ai.models import Model
 from pydantic_ai.models.test import TestModel
 
 from sodbreak.config import Settings
+from sodbreak.llm.providers import (
+    build_model,
+    missing_for_model,
+    options_for,
+    provider_for_model,
+)
 
 __all__ = [
     "MODEL_STRING_PATTERN",
@@ -85,24 +97,49 @@ class ModelRegistry:
         models: Mapping[str, str] | None = None,
         *,
         test_models: Mapping[str, Model] | None = None,
+        provider_options: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         """Hold the role table.
 
         :param models: A role name mapped to a model string. Used for a real run.
         :param test_models: A role name mapped to a model instance. Used for a test run. A
             role in this mapping wins over the same role in ``models``.
+        :param provider_options: A provider name mapped to its constructor arguments, from
+            :func:`sodbreak.llm.providers.build_provider_options`. An absent provider gets
+            the model string unchanged, which is the normal path.
         """
         self._models = dict(models or {})
         self._test_models = dict(test_models or {})
+        self._provider_options = {
+            name: dict(options) for name, options in (provider_options or {}).items()
+        }
 
     @classmethod
-    def from_settings(cls, settings: Settings) -> ModelRegistry:
+    def from_settings(
+        cls,
+        settings: Settings,
+        *,
+        provider_options: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> ModelRegistry:
         """Build a registry from the ``[models]`` table.
 
+        Every provider the table names gets its options resolved from the environment. That
+        is what carries a LiteLLM gateway URL to the provider, because ``LiteLLMProvider``
+        reads no variable of its own.
+
         :param settings: The resolved configuration.
+        :param provider_options: An override per provider, such as a command line flag. It
+            replaces the environment resolution for that provider alone.
         :returns: A registry that answers every configured role.
         """
-        return cls(models=settings.models)
+        resolved: dict[str, dict[str, Any]] = {}
+        for model in settings.models.values():
+            spec = provider_for_model(model)
+            if spec is not None and spec.name not in resolved:
+                resolved[spec.name] = options_for(spec.name)
+        for name, options in (provider_options or {}).items():
+            resolved[name] = dict(options)
+        return cls(models=settings.models, provider_options=resolved)
 
     @classmethod
     def for_testing(
@@ -161,13 +198,51 @@ class ModelRegistry:
     def model_for(self, role: str) -> Model | str:
         """Return something an ``Agent`` accepts for one role.
 
+        Most roles return the model string, and pydantic-ai resolves it. A role whose
+        provider needs a constructor argument returns a built model instead. See
+        :func:`sodbreak.llm.providers.build_model`.
+
         :param role: The role name.
         :raises UnknownRoleError: The table holds no such role.
         :returns: A model instance on the test path, or a model string otherwise.
         """
         if role in self._test_models:
             return self._test_models[role]
-        return self.resolve(role)
+        model = self.resolve(role)
+        return build_model(model, options=self._options_for_model(model))
+
+    def preflight(self) -> dict[str, tuple[str, ...]]:
+        """Report every role that cannot reach its backend.
+
+        This makes no network call and reads no credential value. It checks that each role's
+        provider has the arguments it cannot run without. A sweep that finds an unset gateway
+        URL on case 19 of 25 has already spent the money on the first 18.
+
+        A role on the test path never appears, because ``TestModel`` needs nothing.
+
+        :returns: A role name mapped to its missing arguments. Empty means every role is
+            reachable.
+        """
+        broken: dict[str, tuple[str, ...]] = {}
+        for role in self.roles():
+            if role in self._test_models:
+                continue
+            model = self.resolve(role)
+            missing = missing_for_model(model, options=self._options_for_model(model))
+            if missing:
+                broken[role] = missing
+        return broken
+
+    def _options_for_model(self, model: str) -> dict[str, Any]:
+        """Return the held constructor arguments for a model string's provider.
+
+        :param model: A model string.
+        :returns: The arguments, or an empty mapping when the registry holds none.
+        """
+        spec = provider_for_model(model)
+        if spec is None:
+            return {}
+        return dict(self._provider_options.get(spec.name, {}))
 
     def describe(self) -> dict[str, str]:
         """Return the role table for display.

@@ -75,6 +75,25 @@ one. See [targets](targets.md) for the file format and the maturity ladder.
 :prog: sodbreak targets
 ```
 
+## sodbreak llm
+
+`check` reports whether a run can start. It makes no network call, and it prints no
+credential value. Run it before a sweep, because a sweep that finds an unset key on case 19
+of 25 has already spent the money on the first 18.
+
+`list` prints every backend and the variable behind each credential. `roles` prints the
+configured role table and the provider each role reaches.
+
+One backend needs this more than the others. `LiteLLMProvider` reads no environment variable,
+and its base URL defaults to the OpenAI API. So a `litellm:` role with no gateway URL does
+not fail. It sends the evidence pack to OpenAI instead. `check` refuses that run.
+
+```{argparse}
+:module: sodbreak.cli.llm_cmd
+:func: get_argparse
+:prog: sodbreak llm
+```
+
 ## sodbreak council
 
 `run` scores one target. `sweep` compares a grid of shapes against the labeled golden set.

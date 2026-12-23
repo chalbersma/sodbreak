@@ -35,7 +35,9 @@ from sodbreak.cli.common import (
     EXIT_OK,
     EXIT_POLICY,
     EXIT_USAGE,
+    UnreachableRolesError,
     add_global_arguments,
+    refuse_unreachable_roles,
     settings_from_args,
 )
 from sodbreak.forges import ForgeError, GitError, WorkspaceManager, forge_for
@@ -308,21 +310,22 @@ def _run_one(args: argparse.Namespace, settings: Settings) -> int:
     test_models = args.models == TEST_MODELS
     records, blobs = _stores(args, settings)
     try:
+        registry = _registry(args, settings)
         engine = CycleEngine(
             settings=settings,
-            registry=_registry(args, settings),
+            registry=registry,
             targets=targets,
             root=args.root if args.root is not None else Path.cwd(),
             records=records,
             blobs=blobs,
-            executor=_executor(args, settings, test_models=test_models),
+            executor=_executor(args, settings, registry, test_models=test_models),
             git=None if args.no_git else WorkspaceManager.from_settings(settings),
             forge=None if args.dry_run else forge_for(settings),
             feedback=_feedback(args, settings, records),
             use_cache=not args.no_cache,
             test_models=test_models,
         )
-    except (ForgeError, GitError, JiraError) as exc:
+    except (ForgeError, GitError, JiraError, UnreachableRolesError) as exc:
         print(f"cycle setup error: {exc}", file=sys.stderr)
         return EXIT_USAGE
 
@@ -371,7 +374,9 @@ def _registry(args: argparse.Namespace, settings: Settings) -> ModelRegistry:
     :returns: The registry.
     """
     if args.models != TEST_MODELS:
-        return ModelRegistry.from_settings(settings)
+        registry = ModelRegistry.from_settings(settings)
+        refuse_unreachable_roles(registry)
+        return registry
     roles = {ACTOR_ROLE}
     for name in settings.council:
         roles.update(settings.council_shape(name).roles())
@@ -381,13 +386,18 @@ def _registry(args: argparse.Namespace, settings: Settings) -> ModelRegistry:
 def _executor(
     args: argparse.Namespace,
     settings: Settings,
+    registry: ModelRegistry,
     *,
     test_models: bool,
 ) -> ActExecutor | None:
     """Pick what the Act stage runs.
 
+    The caller passes the registry the engine already holds. One run then builds one role
+    table, so :func:`~sodbreak.cli.common.refuse_unreachable_roles` runs once.
+
     :param args: The parsed arguments.
     :param settings: The resolved settings.
+    :param registry: The role to model mapping.
     :param test_models: Every role answers with a test model.
     :returns: The executor, or None to skip the Act stage.
     """
@@ -398,7 +408,7 @@ def _executor(
         return None
     return executor_for(
         settings,
-        _registry(args, settings),
+        registry,
         dry_run=choice == "dry-run",
         deny_unanswered=False,
     )

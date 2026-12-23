@@ -643,27 +643,44 @@ class TestTheRegistryChoice:
 class TestTheExecutorChoice:
     """``--executor auto`` must never reach a paid model on a dry run."""
 
-    def test_auto_with_a_dry_run_calls_no_model(self, no_config_file: Path) -> None:
+    def test_auto_with_a_dry_run_calls_no_model(
+        self,
+        no_config_file: Path,
+        reachable_providers: None,
+    ) -> None:
+        """A dry run still runs the councils, so it needs the credentials the gate wants.
+
+        :param no_config_file: The fixture that points the loader at no file.
+        :param reachable_providers: The fixture that satisfies the credential gate.
+        """
         args, settings = resolved("--dry-run")
-        assert isinstance(cycle_cmd._executor(args, settings, test_models=False), DryRunExecutor)
+        registry = cycle_cmd._registry(args, settings)
+        executor = cycle_cmd._executor(args, settings, registry, test_models=False)
+        assert isinstance(executor, DryRunExecutor)
 
     def test_auto_with_test_models_calls_no_model(self, no_config_file: Path) -> None:
         args, settings = resolved("--models", "test")
-        assert isinstance(cycle_cmd._executor(args, settings, test_models=True), DryRunExecutor)
+        registry = cycle_cmd._registry(args, settings)
+        executor = cycle_cmd._executor(args, settings, registry, test_models=True)
+        assert isinstance(executor, DryRunExecutor)
 
     def test_none_skips_the_stage(self, no_config_file: Path) -> None:
-        args, settings = resolved("--executor", "none")
-        assert cycle_cmd._executor(args, settings, test_models=True) is None
+        args, settings = resolved("--executor", "none", "--models", "test")
+        registry = cycle_cmd._registry(args, settings)
+        assert cycle_cmd._executor(args, settings, registry, test_models=True) is None
 
     def test_harness_is_chosen_on_request(self, no_config_file: Path) -> None:
         """An explicit choice beats the two flags, which is what a real run needs."""
         args, settings = resolved("--executor", "harness", "--models", "test", "--dry-run")
-        assert isinstance(cycle_cmd._executor(args, settings, test_models=True), HarnessExecutor)
+        registry = cycle_cmd._registry(args, settings)
+        executor = cycle_cmd._executor(args, settings, registry, test_models=True)
+        assert isinstance(executor, HarnessExecutor)
 
     def test_the_interactive_path_defers_an_approval_request(self, no_config_file: Path) -> None:
         """A person drives this command, so a question can wait. The worker refuses one."""
         args, settings = resolved("--executor", "harness", "--models", "test")
-        executor = cycle_cmd._executor(args, settings, test_models=True)
+        registry = cycle_cmd._registry(args, settings)
+        executor = cycle_cmd._executor(args, settings, registry, test_models=True)
         assert isinstance(executor, HarnessExecutor)
         assert executor.deny_unanswered is False
 

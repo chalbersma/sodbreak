@@ -475,7 +475,16 @@ class TestTheRegistryChoice:
 class TestTheExecutorChoice:
     """The worker refuses an approval request. Nobody is watching it."""
 
-    def test_auto_with_a_dry_run_calls_no_model(self, no_config_file: Path) -> None:
+    def test_auto_with_a_dry_run_calls_no_model(
+        self,
+        no_config_file: Path,
+        reachable_providers: None,
+    ) -> None:
+        """A dry run still runs the councils, so it needs the credentials the gate wants.
+
+        :param no_config_file: The fixture that points the loader at no file.
+        :param reachable_providers: The fixture that satisfies the credential gate.
+        """
         args, settings = resolved("--dry-run")
         registry = worker_cmd._registry(args, settings)
         executor = worker_cmd._executor(args, settings, registry, test_models=False)

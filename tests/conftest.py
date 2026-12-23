@@ -29,6 +29,10 @@ from moto import mock_aws
 AWS_REGION = "us-east-1"
 
 #: Environment prefixes that a test run must not inherit from the shell.
+#:
+#: Every variable in :data:`sodbreak.llm.providers.PROVIDERS` has to match one of these.
+#: ``test_llm_providers.py`` asserts that, so a new provider cannot leak a developer's key
+#: into a test run without failing the suite first.
 _LEAKY_PREFIXES = (
     "SODBREAK_",
     "AWS_",
@@ -36,6 +40,7 @@ _LEAKY_PREFIXES = (
     "FIREWORKS_",
     "OPENAI_",
     "LITELLM_",
+    "OLLAMA_",
 )
 
 #: Individual variables that a test run must not inherit.
@@ -72,6 +77,29 @@ def aws_credentials(monkeypatch: pytest.MonkeyPatch, isolate_environment: None) 
     for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
         monkeypatch.setenv(name, "not-a-real-testing-credential")
     monkeypatch.setenv("AWS_DEFAULT_REGION", AWS_REGION)
+
+
+@pytest.fixture
+def reachable_providers(monkeypatch: pytest.MonkeyPatch, isolate_environment: None) -> None:
+    """Set a throwaway value for every credential a run cannot start without.
+
+    :func:`sodbreak.cli.common.refuse_unreachable_roles` stops a run when a configured role
+    has no credential. A test that checks something else, such as which executor a flag
+    picks, then fails on the gate rather than on its own subject. This fixture satisfies the
+    gate and nothing more.
+
+    The values come from :data:`sodbreak.llm.providers.PROVIDERS`, so a new required
+    credential needs no edit here. No value is real, and no test here opens a socket.
+
+    :param monkeypatch: The pytest environment patcher.
+    :param isolate_environment: The autouse isolation fixture, named for ordering.
+    """
+    from sodbreak.llm.providers import PROVIDERS
+
+    for spec in PROVIDERS.values():
+        for arg in spec.args:
+            if arg.required:
+                monkeypatch.setenv(arg.env_var, "not-a-real-testing-credential")
 
 
 @pytest.fixture

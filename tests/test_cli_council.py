@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from sodbreak.cli import council_cmd, main
-from sodbreak.cli.common import EXIT_OK, EXIT_POLICY, EXIT_USAGE
+from sodbreak.cli.common import EXIT_OK, EXIT_POLICY, EXIT_USAGE, UnreachableRolesError
 from sodbreak.config import Aggregator, CouncilShape, ElectionStrategy, load_settings
 from sodbreak.councils.assessment import AssessmentResult, council_id_for
 from sodbreak.councils.election import ElectionResult
@@ -1151,38 +1151,67 @@ class TestNoPaidCall:
         registry = council_cmd._registry(args, settings, council_cmd._specs(args, settings))
         assert registry.roles() == ["invented.role"]
 
-    def test_without_the_flag_no_role_resolves_to_a_test_model(self, no_config_file: Path) -> None:
-        """A real run reads the ``[models]`` table, which names a paid provider."""
+    def test_without_the_flag_no_role_resolves_to_a_test_model(
+        self,
+        no_config_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A real run reads the ``[models]`` table, which names a paid provider.
+
+        The keys are set here so the preflight passes. The point of this test is that a run
+        with no flag reaches a real provider, not that the credentials resolve.
+
+        :param no_config_file: The fixture that points the loader at no file.
+        :param monkeypatch: The pytest environment patcher.
+        """
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-real-testing-credential")
+        monkeypatch.setenv("FIREWORKS_API_KEY", "not-a-real-testing-credential")
         settings = load_settings(None)
         args = council_cmd.get_argparse().parse_args(["run"])
         registry = council_cmd._registry(args, settings, council_cmd._specs(args, settings))
         assert registry.roles()
         assert not any(registry.is_test_role(role) for role in registry.roles())
 
-    def test_a_run_with_no_api_key_fails_before_it_opens_a_socket(
+    def test_the_preflight_refuses_a_run_with_no_api_key(self, no_config_file: Path) -> None:
+        """``isolate_environment`` removes every provider key, so no role can reach a model.
+
+        :func:`sodbreak.cli.common.refuse_unreachable_roles` raises before the first model
+        call. So this is the second guard behind ``--models test``. A developer who forgets
+        the flag gets an error, not a bill.
+
+        :param no_config_file: The fixture that points the loader at no file.
+        """
+        settings = load_settings(None)
+        args = council_cmd.get_argparse().parse_args(["run"])
+        with pytest.raises(UnreachableRolesError, match="ANTHROPIC_API_KEY"):
+            council_cmd._registry(args, settings, council_cmd._specs(args, settings))
+
+    def test_a_run_with_no_api_key_exits_before_it_opens_a_socket(
         self, capsys: pytest.CaptureFixture[str], library: Path, tree: Path
     ) -> None:
-        """``isolate_environment`` removes every provider key, so the client cannot build.
+        """The command reports the problem rather than raising a traceback.
 
-        pydantic-ai raises while it builds the provider, which is before any request. So
-        this is the second guard behind ``--models test``. A developer who forgets the flag
-        gets an error, not a bill.
+        A traceback told a developer the run failed. This names the variable to set, which
+        is the thing they needed. Nothing is spent either way.
         """
-        with pytest.raises(RuntimeError, match="API_KEY"):
-            run(
-                capsys,
-                "run",
-                "--target",
-                TARGET_ID,
-                "--members",
-                "1",
-                "--rounds",
-                "1",
-                "--library",
-                str(library),
-                "--root",
-                str(tree),
-            )
+        code, out, err = run(
+            capsys,
+            "run",
+            "--target",
+            TARGET_ID,
+            "--members",
+            "1",
+            "--rounds",
+            "1",
+            "--library",
+            str(library),
+            "--root",
+            str(tree),
+        )
+        assert code == EXIT_USAGE
+        assert "ANTHROPIC_API_KEY" in err
+        assert "--models test" in err
+        assert out == ""
 
 
 class TestTheUsageLimits:

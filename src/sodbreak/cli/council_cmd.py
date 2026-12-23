@@ -33,7 +33,9 @@ from sodbreak.cli.common import (
     EXIT_OK,
     EXIT_POLICY,
     EXIT_USAGE,
+    UnreachableRolesError,
     add_global_arguments,
+    refuse_unreachable_roles,
     settings_from_args,
 )
 from sodbreak.config import Aggregator, ElectionStrategy
@@ -316,9 +318,14 @@ def run(args: argparse.Namespace) -> int:
         print(f"council error: {_message(exc)}", file=sys.stderr)
         return EXIT_USAGE
 
-    if args.action == "sweep":
-        return _sweep(args, settings, targets, specs)
-    return _run_one(args, settings, targets, specs[0])
+    try:
+        if args.action == "sweep":
+            return _sweep(args, settings, targets, specs)
+        return _run_one(args, settings, targets, specs[0])
+    except UnreachableRolesError as exc:
+        # The gate fires before the first model call, so nothing has been spent here.
+        print(f"council error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
 
 
 def _run_one(
@@ -558,15 +565,21 @@ def _registry(
     The roles come from the grid rather than from the configuration, so a mix named on the
     command line resolves without a matching ``[models]`` entry.
 
+    A real run passes the preflight first. A sweep runs one council per case per shape, so
+    an unset credential found on case 19 of 25 has already spent the money on the first 18.
+
     :param args: The parsed arguments.
     :param settings: The resolved settings.
     :param specs: The grid about to run.
+    :raises UnreachableRolesError: A configured role cannot reach its backend.
     :returns: The registry.
     """
     if args.models == TEST_MODELS:
         roles = sorted({role for spec in specs for role in spec.shape.roles()})
         return ModelRegistry.for_testing(roles)
-    return ModelRegistry.from_settings(settings)
+    registry = ModelRegistry.from_settings(settings)
+    refuse_unreachable_roles(registry)
+    return registry
 
 
 def _limits(settings: Settings, args: argparse.Namespace) -> UsageLimits:

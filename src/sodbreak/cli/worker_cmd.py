@@ -26,7 +26,9 @@ from sodbreak.cli.common import (
     EXIT_OK,
     EXIT_POLICY,
     EXIT_USAGE,
+    UnreachableRolesError,
     add_global_arguments,
+    refuse_unreachable_roles,
     settings_from_args,
 )
 from sodbreak.forges import ForgeError, GitError, WorkspaceManager, forge_for
@@ -229,7 +231,7 @@ def run(args: argparse.Namespace) -> int:
     records = record_store(settings)
     try:
         worker = _worker(args, settings, records, targets, test_models=test_models)
-    except (ForgeError, GitError, JiraError) as exc:
+    except (ForgeError, GitError, JiraError, UnreachableRolesError) as exc:
         print(f"worker setup error: {exc}", file=sys.stderr)
         return EXIT_USAGE
     if args.poll_seconds is not None:
@@ -298,7 +300,9 @@ def _registry(args: argparse.Namespace, settings: Settings) -> ModelRegistry:
     :returns: The registry.
     """
     if args.models != TEST_MODELS:
-        return ModelRegistry.from_settings(settings)
+        registry = ModelRegistry.from_settings(settings)
+        refuse_unreachable_roles(registry)
+        return registry
     roles = {ACTOR_ROLE}
     for name in settings.council:
         roles.update(settings.council_shape(name).roles())
