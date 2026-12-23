@@ -2,8 +2,8 @@
 
 The cache is the component that decides whether a cycle costs thirty councils or three. So
 every cache test proves the absence of a model call rather than reading a flag. Each one
-empties the registry before the second pass. A council that ran would then raise, because
-an unconfigured role fails inside :func:`sodbreak.llm.agents.build_agent`.
+swaps in :class:`BlockingRegistry` before the second pass. A council that ran would then
+raise, because every member fails inside :func:`sodbreak.llm.agents.build_agent`.
 """
 
 from __future__ import annotations
@@ -17,8 +17,9 @@ from pydantic_ai.models.test import TestModel
 
 from sodbreak.config import CouncilShape, ElectionStrategy
 from sodbreak.councils.assessment import Assessor, council_id_for
+from sodbreak.councils.cache import verdict_cache_key
 from sodbreak.councils.evidence import LocalGatherer
-from sodbreak.llm.registry import ModelRegistry
+from sodbreak.llm.registry import ModelRegistry, UnknownRoleError
 from sodbreak.models.council import Verdict
 from sodbreak.models.score import ComplianceStatus, Exemption
 from sodbreak.models.target import EvidenceSpec, Target
@@ -66,6 +67,50 @@ def working() -> ModelRegistry:
     :returns: The registry.
     """
     return ModelRegistry(test_models={FAST: TestModel()})
+
+
+class BlockingRegistry(ModelRegistry):
+    """A registry that resolves every role and still refuses to build a model.
+
+    An empty registry used to prove the absence of a model call. The verdict cache key now
+    covers the model behind each seat, so an empty registry would miss the cache for the
+    wrong reason and the test would prove nothing.
+
+    This registry resolves exactly what :func:`working` resolves, so the cache key matches.
+    It raises the moment a council asks for a model, so a council that ran fails loudly.
+    """
+
+    def model_for(self, role: str) -> object:
+        """Refuse to build a model for any role.
+
+        :param role: The role the council asked for.
+        :raises UnknownRoleError: Always. A cache hit never reaches this method.
+        :returns: Never returns.
+        """
+        raise UnknownRoleError(f"role {role!r} must not reach a model in this test")
+
+
+def blocking() -> BlockingRegistry:
+    """Build the registry the cache tests use for their second pass.
+
+    :returns: The registry.
+    """
+    return BlockingRegistry(test_models={FAST: TestModel()})
+
+
+def key_for(target: Target, tree: Path, *, shape: CouncilShape = SHAPE) -> str:
+    """Return the cache key one council shape would write for one tree.
+
+    A test that plants a previous verdict has to plant a matching key. The key covers more
+    than the pack digest, so it cannot be written by hand.
+
+    :param target: The target under judgment.
+    :param tree: The tree to gather evidence from.
+    :param shape: The council shape that would run.
+    :returns: The key.
+    """
+    pack = LocalGatherer().gather(target, tree)
+    return verdict_cache_key(pack, shape=shape, registry=working())
 
 
 @pytest.fixture
@@ -282,11 +327,11 @@ class TestTheVerdictCache:
     """The component that decides whether a cycle costs thirty councils or three."""
 
     async def test_an_unchanged_tree_makes_no_model_call(self, tree: Path) -> None:
-        """An empty registry proves it. A council that ran would raise."""
+        """A blocking registry proves it. A council that ran would raise."""
         records, blobs = MemoryRecordStore(), MemoryBlobStore()
         target = make_target()
         first = await assessor(records=records, blobs=blobs).assess(target, tree)
-        second = await assessor(records=records, blobs=blobs, registry=ModelRegistry()).assess(
+        second = await assessor(records=records, blobs=blobs, registry=blocking()).assess(
             target, tree
         )
         assert second.cached is True
@@ -300,7 +345,7 @@ class TestTheVerdictCache:
         records, blobs = MemoryRecordStore(), MemoryBlobStore()
         target = make_target()
         first = await assessor(records=records, blobs=blobs).assess(target, tree)
-        second = await assessor(records=records, blobs=blobs, registry=ModelRegistry()).assess(
+        second = await assessor(records=records, blobs=blobs, registry=blocking()).assess(
             target, tree
         )
         assert second.transcript_key == first.transcript_key
@@ -334,16 +379,61 @@ class TestTheVerdictCache:
         second = await assessor(records=records, blobs=blobs, shape=shape).assess(target, tree)
         assert second.cached is False
 
-    async def test_a_previous_verdict_with_no_hash_misses(self, tree: Path) -> None:
-        """An early verdict may predate the hash field, and it must not match everything."""
+    async def test_a_previous_verdict_with_no_key_misses(self, tree: Path) -> None:
+        """A verdict written before the key shipped must not match everything."""
         previous = Verdict(target_id="demo-target", council_id="c0", level=2)
         result = await assessor().assess(make_target(), tree, previous=previous)
+        assert result.cached is False
+
+    async def test_a_reworded_prompt_runs_the_council_again(self, tree: Path) -> None:
+        """A reworded persona is a different member, so a copied verdict would be stale."""
+        target = make_target()
+        previous = Verdict(
+            target_id="demo-target",
+            council_id="c0",
+            level=2,
+            cache_key=verdict_cache_key(
+                LocalGatherer().gather(target, tree),
+                shape=SHAPE,
+                registry=working(),
+                prompts_digest="a-reworded-library",
+            ),
+        )
+        result = await assessor().assess(target, tree, previous=previous)
+        assert result.cached is False
+
+    async def test_a_changed_model_mix_runs_the_council_again(self, tree: Path) -> None:
+        """A council of different models is a different council, whatever it read."""
+        target = make_target()
+        previous = Verdict(
+            target_id="demo-target",
+            council_id="c0",
+            level=2,
+            cache_key=key_for(
+                target,
+                tree,
+                shape=SHAPE.model_copy(update={"model_mix": ["councilor.deep"]}),
+            ),
+        )
+        result = await assessor().assess(target, tree, previous=previous)
+        assert result.cached is False
+
+    async def test_a_changed_shape_runs_the_council_again(self, tree: Path) -> None:
+        """Two rounds of discussion may settle somewhere one round did not."""
+        target = make_target()
+        previous = Verdict(
+            target_id="demo-target",
+            council_id="c0",
+            level=2,
+            cache_key=key_for(target, tree, shape=SHAPE.model_copy(update={"rounds": 2})),
+        )
+        result = await assessor().assess(target, tree, previous=previous)
         assert result.cached is False
 
     async def test_the_cached_status_follows_the_calendar(self, tree: Path) -> None:
         """An exemption lapses with the date, not with the evidence."""
         target = make_target()
-        digest = LocalGatherer().gather(target, tree).digest()
+        key = key_for(target, tree)
         lapsed = Exemption(
             reason="the vendor cannot support it yet",
             approved_by="a-human",
@@ -354,7 +444,7 @@ class TestTheVerdictCache:
             council_id="c0",
             level=1,
             status=ComplianceStatus.EXEMPT,
-            evidence_hash=digest,
+            cache_key=key,
             exemption=lapsed,
         )
         result = await assessor().assess(make_target(), tree, previous=previous)
@@ -364,13 +454,13 @@ class TestTheVerdictCache:
     async def test_an_active_exemption_survives_the_copy(self, tree: Path) -> None:
         """That is what the exempt state is for."""
         target = make_target()
-        digest = LocalGatherer().gather(target, tree).digest()
+        key = key_for(target, tree)
         active = Exemption(reason="a reason", approved_by="a-human", until=None)
         previous = Verdict(
             target_id="demo-target",
             council_id="c0",
             level=1,
-            evidence_hash=digest,
+            cache_key=key,
             exemption=active,
         )
         result = await assessor().assess(make_target(), tree, previous=previous)
@@ -380,8 +470,8 @@ class TestTheVerdictCache:
         """The scorecard reads one cycle, so a copy has to carry the new cycle id."""
         records = MemoryRecordStore()
         target = make_target()
-        digest = LocalGatherer().gather(target, tree).digest()
-        previous = Verdict(target_id="demo-target", council_id="c0", level=3, evidence_hash=digest)
+        key = key_for(target, tree)
+        previous = Verdict(target_id="demo-target", council_id="c0", level=3, cache_key=key)
         result = await assessor(records=records, cycle_id="cycle-9").assess(
             target, tree, previous=previous
         )
@@ -451,4 +541,4 @@ class TestAssessingSeveralTargets:
 
     async def test_no_target_runs_no_council(self, tree: Path) -> None:
         """A project at maturity 1 with every target retired is a real state."""
-        assert await assessor(registry=ModelRegistry()).assess_many([], tree) == []
+        assert await assessor(registry=blocking()).assess_many([], tree) == []

@@ -38,6 +38,7 @@ from pydantic_ai.usage import UsageLimits
 
 from sodbreak.config import CouncilShape
 from sodbreak.councils.aggregate import build_verdict, final_round, median_level
+from sodbreak.councils.cache import verdict_cache_key
 from sodbreak.councils.election import ElectionResult, elect, needs_nominations
 from sodbreak.councils.evidence import EvidencePack
 from sodbreak.councils.member import (
@@ -161,6 +162,16 @@ class CouncilSession:
         self.usage: Usage = Usage()
         self._gate = asyncio.Semaphore(max(1, concurrency))
 
+    def cache_key(self) -> str:
+        """Return the key a later cycle compares against this run.
+
+        The key covers the evidence, the prompt text, the model behind each seat, and the
+        shape. :mod:`sodbreak.councils.cache` says why each one belongs there.
+
+        :returns: A hex sha256 digest.
+        """
+        return verdict_cache_key(self.pack, shape=self.shape, registry=self.registry)
+
     async def run(self) -> CouncilOutcome:
         """Run the whole protocol and return what it produced.
 
@@ -212,6 +223,7 @@ class CouncilSession:
             direction=_direction(draft, self.ballots),
             cycle_id=self.cycle_id,
             evidence_hash=self.pack.digest(),
+            cache_key=self.cache_key(),
             exemption=self.exemption,
         )
         verdict.usage = self.usage
@@ -491,6 +503,7 @@ class CouncilSession:
             "target_title": self.target.title,
             "maturity": self.target.maturity,
             "evidence_hash": self.pack.digest(),
+            "cache_key": self.cache_key(),
             "files": len(self.pack.files),
             "hits": len(self.pack.hits),
             "empty_pack": self.pack.is_empty(),

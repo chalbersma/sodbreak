@@ -14,8 +14,15 @@ Read the modules in this order. Each one does one job.
 : Gathers what the council reads, and hashes it. No council shape can beat its input, so
   read this module first when a verdict looks wrong.
 
+`councils.prompts`
+: Loads the prompt library. Every council instruction is a markdown file, not a Python
+  string.
+
 `councils.member`
 : Holds one seat, its persona, and every prompt the seat sends.
+
+`councils.cache`
+: Builds the key the verdict cache compares.
 
 `councils.session`
 : Runs the six step protocol and records it.
@@ -60,7 +67,7 @@ One pack per council
 The pack is content addressed
 : `EvidencePack.digest()` hashes the target id, the file contents, and the command output.
   Every list inside a pack is sorted, so two runs over one unchanged tree produce one hash.
-  The verdict cache keys on that hash.
+  The verdict cache folds that hash into its key.
 
 :::{admonition} A declared command stays off by default
 :class: warning
@@ -88,10 +95,57 @@ of the role name after the last dot. So `councilor.deep` and `planner.deep` shar
 persona text. An unknown suffix falls back to the shared text, which lets a project add a
 role name without editing the module.
 
+The persona text comes from the prompt library. A directory named `persona.deep` holds the
+`deep` persona, and a directory named `persona` holds the shared text every persona reads
+through a `{common}` placeholder. Adding a persona therefore means adding a directory. See
+the next section.
+
 The control member is the last seat. It votes in round one and never sees the discussion. Its
 final ballot then shows what the discussion was worth, and it costs no extra call. A five
 member council over two rounds therefore writes five round one ballots and four round two
 ballots, not ten.
+
+## The prompt library
+
+Every instruction a member reads is a markdown file under
+`src/sodbreak/councils/prompt_library/`. One directory is one prompt type, and the directory
+name **is** the prompt type.
+
+```
+prompt_library/
+└── <prompt_type>/
+    └── prompt.md      # the instruction text, with {placeholders}
+```
+
+`councils.prompts` reads the directory. `load_prompt(name)` returns the text.
+`render(name, **values)` fills the placeholders. Both cache, so an edit needs a process
+restart.
+
+Three reasons the text sits in a file rather than in a string literal.
+
+1. A person rewords a persona without touching Python. The council wording is the thing the
+   experiment varies most, and a diff of one markdown file reads better than a diff of a
+   string literal.
+2. The text gets a content hash. `library_digest()` covers every file, and the verdict cache
+   key folds it in. So a persona edit invalidates a cached verdict.
+3. The prompt and the output model stay apart. pydantic-ai validates every reply against a
+   pydantic model in code, so no schema file sits beside the prompt and nothing drifts.
+
+Adding a type needs no registration. `prompt_names()` discovers a type by its directory, so
+a new directory is the whole change. `prompt_library/README.md` lists every shipped type and
+names what reads it.
+
+One thing stays in code. A one line item renderer sits beside the model that supplies its
+fields, because the line is coupled to the field names. The library holds the instruction
+prose a person would reword.
+
+:::{admonition} A persona edit changes the measurement
+:class: warning
+
+An edit changes what the council is. It invalidates the cached verdicts, and it makes an
+older sweep result a different experiment. Rerun the sweep before you compare its numbers to
+an older table.
+:::
 
 ## The protocol
 
@@ -177,16 +231,39 @@ At maturity 10 roughly thirty targets are active. Thirty targets times five memb
 two rounds is three hundred calls for one Improve stage, and Observe repeats it. Most of
 those calls re-decide something that did not change.
 
-So the assessor compares the evidence digest to the digest on the last recorded verdict. On a
-match it copies the verdict forward and marks it `cached`. A cycle that touches three files
-then runs three or four councils instead of thirty.
+So the assessor compares a cache key to the key on the last recorded verdict. On a match it
+copies the verdict forward and marks it `cached`. A cycle that touches three files then runs
+three or four councils instead of thirty.
 
-Two rules keep this honest.
+### What the key covers
+
+The question a skip answers is "would this council reach the same judgment again?". The
+evidence digest alone cannot answer it, so `councils.cache` keys on four things.
+
+1. **The evidence.** `EvidencePack.digest()` supplies it.
+2. **The prompt text.** `prompts.library_digest()` supplies it. A reworded persona is a
+   different member, so a prompt edit runs the council again.
+3. **The model behind each seat.** A mix of three fast models is a different council from a
+   mix of three deep ones. Seat order counts, because the control member holds the last seat.
+4. **The council shape.** The member count, the round count, the election strategy, the
+   aggregator, and the control member all change what comes out.
+
+Two shape fields stay out of the key on purpose. `cache_verdicts` says whether to read the
+cache at all, so folding it in would make every verdict written with the cache off
+unreachable. `pass_level` turns a level into a pass, and the copy path recomputes the status
+on every hit.
+
+`Verdict.evidence_hash` stays as it was, because `sodbreak cycle report --format sarif`
+publishes it as a fingerprint and a tool outside this project reads it.
+
+### Three rules keep this honest
 
 1. A cached verdict never counts toward a promotion streak.
    `Verdict.counts_toward_promotion()` enforces it, so a promotion always rests on a fresh
    judgment.
 2. `--no-cache` forces a full run. The sweep always passes it.
+3. A verdict carrying no cache key misses. A verdict recorded before the key shipped carries
+   one, and one extra council run beats a stale judgment.
 
 A recorded verdict the current model rejects also returns `None`, which makes the council run
 again. That is the safe direction, because a stale schema must not become a stale score.

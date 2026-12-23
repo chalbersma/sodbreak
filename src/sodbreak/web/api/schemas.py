@@ -306,6 +306,10 @@ class VerdictSchema(_Base):
     spread_final = ma.fields.Float(load_default=0.0)
     control_delta = ma.fields.Float(allow_none=True, load_default=None)
     evidence_hash = ma.fields.String(load_default="")
+    cache_key = ma.fields.String(
+        load_default="",
+        metadata={"description": "What the verdict cache compares. An empty value misses."},
+    )
     cached = ma.fields.Boolean(load_default=False)
     transcript_key = ma.fields.String(load_default="")
     usage = ma.fields.Nested(UsageSchema, load_default=dict)

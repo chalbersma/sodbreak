@@ -26,7 +26,12 @@ council
 
 member
 : One model with one persona prompt. The model comes from a role name, never from a literal
-  model string in code.
+  model string in code. The persona text comes from the prompt library, never from a literal
+  string in code.
+
+prompt library
+: The markdown files that hold every council instruction. One directory holds one prompt
+  type. A person rewords a prompt without reading Python.
 
 ballot
 : One member's rubric level, direction, and rationale for one target.
@@ -62,7 +67,12 @@ evidence pack
   a whole council, and it is content addressed.
 
 evidence hash
-: The content address of one evidence pack. A matching hash lets the engine reuse the last
+: The content address of one evidence pack. SARIF publishes it as a fingerprint, so a tool
+  outside this project reads it.
+
+cache key
+: What the verdict cache compares. It covers the evidence, the prompt library, the model
+  behind each seat, and the council shape. A matching key lets the engine reuse the last
   verdict instead of re-deciding nothing.
 
 workspace

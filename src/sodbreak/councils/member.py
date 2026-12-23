@@ -3,6 +3,10 @@
 A member is one role plus one persona prompt. The role names a model through the
 ``[models]`` table, and nothing here names a model.
 
+The prompt text lives in :mod:`sodbreak.councils.prompt_library`, and this module fills the
+placeholders. So a person can reword a persona without touching code, and the verdict cache
+hashes the wording. See :mod:`sodbreak.councils.prompts`.
+
 The structured output models live here too. A member returns a :class:`BallotDraft` rather
 than text, so a malformed score fails at the boundary instead of reaching the aggregator.
 The draft holds what a model can judge. :class:`sodbreak.models.council.Ballot` adds the
@@ -17,25 +21,29 @@ Three prompt rules shape this module, and each one protects a measurement.
 3. A discussion prompt sorts the other ballots by level. So the label ``Ballot 1`` carries
    no hint about which member wrote it.
 
-:var PERSONAS: The persona text per role suffix.
+:var PERSONA_PREFIX: The prompt type that holds the shared persona text.
 :var ANONYMOUS_LABEL: How a discussion prompt names another member's ballot.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cache
+from types import MappingProxyType
 
 from pydantic import BaseModel, Field
 
 from sodbreak.config import CouncilShape
 from sodbreak.councils.evidence import EvidencePack
+from sodbreak.councils.prompts import load_prompt, prompt_names, render
 from sodbreak.models.council import Ballot, Citation, Verdict
 from sodbreak.models.score import MAX_LEVEL, MIN_LEVEL, Direction
 from sodbreak.models.target import Target
 
 __all__ = [
     "ANONYMOUS_LABEL",
-    "PERSONAS",
+    "PERSONA_PREFIX",
     "BallotDraft",
     "CitationDraft",
     "Member",
@@ -47,6 +55,7 @@ __all__ = [
     "discussion_prompt",
     "nomination_prompt",
     "persona_for",
+    "personas",
     "to_ballot",
     "verdict_prompt",
 ]
@@ -54,38 +63,35 @@ __all__ = [
 #: How a discussion prompt names another member's ballot.
 ANONYMOUS_LABEL = "Ballot"
 
-#: The shared part of every persona. It states the one rule that makes a ballot usable.
-_COMMON_PERSONA = (
-    "You score one project against one policy target. Pick the rubric level the evidence "
-    "supports and quote the file and the line that justifies it. Never pick a level the "
-    "evidence does not show. An absent control is level 1, not a low 3. State your "
-    "confidence honestly, because a confident wrong ballot is the expensive kind."
-)
+#: The prompt type that holds the shared persona text. A prompt type of ``persona.deep``
+#: holds the ``deep`` persona, and it reads the shared text through a ``{common}``
+#: placeholder.
+PERSONA_PREFIX = "persona"
 
-#: Persona text per role suffix. A role of ``councilor.deep`` reads the ``deep`` entry. An
-#: unknown suffix gets the ``default`` entry, so a project may add its own role names.
-PERSONAS: dict[str, str] = {
-    "default": _COMMON_PERSONA,
-    "fast": (
-        f"{_COMMON_PERSONA} Work quickly. Read the matches before the files, and stop once "
-        "you can name the level and cite one line."
-    ),
-    "deep": (
-        f"{_COMMON_PERSONA} Read the code rather than the names. A file that holds the "
-        "right words and does the wrong thing is the case that matters. Trace one call "
-        "path end to end before you settle on a level."
-    ),
-    "contrarian": (
-        f"{_COMMON_PERSONA} Look for the reason the obvious level is wrong. A project that "
-        "looks compliant often routes around its own control through a helper. Argue the "
-        "case the other members will miss, and say so when you cannot find one."
-    ),
-    "planner": (
-        "You write the plan that advances the project against its targets. Order the steps "
-        "so an early step unblocks a later one. Every step states how a reviewer confirms "
-        "it. A step nobody can check is a step nobody did."
-    ),
-}
+
+@cache
+def personas() -> Mapping[str, str]:
+    """Return the persona text per role suffix.
+
+    The library supplies every entry. ``persona`` becomes the ``default`` entry, and
+    ``persona.deep`` becomes the ``deep`` entry. A ``{common}`` placeholder in one of those
+    files reads the shared ``persona`` text, so the shared rule is written once.
+
+    A new persona is a new directory in the library. No edit here and no registration
+    anywhere makes it reachable.
+
+    The result is read only, because the cache hands every caller one object.
+
+    :returns: The persona text, keyed by role suffix.
+    """
+    common = load_prompt(PERSONA_PREFIX)
+    built = {"default": common}
+    for name in prompt_names():
+        suffix = name.removeprefix(f"{PERSONA_PREFIX}.")
+        if suffix == name:
+            continue
+        built[suffix] = render(name, common=common)
+    return MappingProxyType(built)
 
 
 class CitationDraft(BaseModel):
@@ -171,8 +177,9 @@ def persona_for(role: str) -> str:
     :param role: The role name from the ``[models]`` table.
     :returns: The persona text.
     """
+    table = personas()
     suffix = role.rsplit(".", maxsplit=1)[-1]
-    return PERSONAS.get(suffix, PERSONAS["default"])
+    return table.get(suffix, table["default"])
 
 
 def build_members(shape: CouncilShape) -> list[Member]:
@@ -254,27 +261,21 @@ def brief_prompt(
         judgment needs it.
     :returns: The prompt.
     """
-    parts = [
-        f"# Target: {target.title}",
-        f"\nId: `{target.id}`. Maturity: {target.maturity}.",
-        f"\n{target.description}",
-        "\n## Rubric\n",
-        target.rubric_text(),
-        "\n## Guidance\n",
-        target.body or "The target file carries no guidance body.",
-        "\n",
-        pack.to_prompt(),
-        "\n## Your task\n",
-        "Pick one rubric level. Quote the file and the line that justifies it.",
-    ]
-    if previous is not None:
-        parts.append(
-            f"\nThe last verdict put this target at level {previous.level}. Report "
-            "`better`, `same`, or `worse` against that, and say why in your rationale."
-        )
+    if previous is None:
+        direction = load_prompt("brief.no-previous")
     else:
-        parts.append("\nThere is no previous verdict, so report the direction as `same`.")
-    return "\n".join(parts)
+        direction = render("brief.previous", level=previous.level)
+    return render(
+        "brief",
+        title=target.title,
+        target_id=target.id,
+        maturity=target.maturity,
+        description=target.description,
+        rubric=target.rubric_text(),
+        guidance=target.body or "The target file carries no guidance body.",
+        evidence=pack.to_prompt(),
+        direction=direction,
+    )
 
 
 def discussion_prompt(
@@ -297,29 +298,24 @@ def discussion_prompt(
     :returns: The prompt.
     """
     ordered = sorted(others, key=lambda ballot: (ballot.level, ballot.confidence, ballot.member_id))
-    lines = [
-        f"# Round {round_number} discussion: {target.title}",
-        "\n## Rubric\n",
-        target.rubric_text(),
-        f"\n## Your round {own.round} ballot\n",
-        f"Level {own.level}, confidence {own.confidence:.2f}. {own.rationale}",
-        "\n## The other ballots\n",
-    ]
-    if not ordered:
-        lines.append("No other member voted, so there is nothing to weigh against.")
+    lines = []
     for index, ballot in enumerate(ordered, start=1):
         citations = ", ".join(item.locator() for item in ballot.citations) or "no citation"
         lines.append(
             f"- **{ANONYMOUS_LABEL} {index}** picked level {ballot.level} at confidence "
             f"{ballot.confidence:.2f}, citing {citations}. {ballot.rationale}"
         )
-    lines.append(
-        "\n## Your task\n"
-        "Weigh the other ballots against the evidence you already read. Return your level "
-        "again. Keep it when the arguments do not move you, and say why. Change it only "
-        "when another ballot names evidence you missed, and name that evidence."
+    return render(
+        "discussion",
+        round_number=round_number,
+        title=target.title,
+        rubric=target.rubric_text(),
+        own_round=own.round,
+        own_level=own.level,
+        own_confidence=f"{own.confidence:.2f}",
+        own_rationale=own.rationale,
+        ballots="\n".join(lines) or load_prompt("discussion.no-others"),
     )
-    return "\n".join(lines)
 
 
 def nomination_prompt(target: Target, *, ballots: list[Ballot], own_id: str) -> str:
@@ -334,22 +330,19 @@ def nomination_prompt(target: Target, *, ballots: list[Ballot], own_id: str) -> 
     :param own_id: The nominating member's id, so it can see its own seat.
     :returns: The prompt.
     """
-    lines = [
-        f"# Elect a president: {target.title}",
-        "\nThe president writes the council's reasoning and its recommendations. The "
-        "recorded level is the median of the ballots, so this vote does not change the "
-        "score. Nominate the member whose rationale best explains the evidence.",
-        f"\nYou are `{own_id}`. You may nominate yourself.",
-        "\n## The ballots\n",
-    ]
+    lines = []
     for ballot in ballots:
         citations = ", ".join(item.locator() for item in ballot.citations) or "no citation"
         lines.append(
             f"- `{ballot.member_id}` picked level {ballot.level} at confidence "
             f"{ballot.confidence:.2f}, citing {citations}. {ballot.rationale}"
         )
-    lines.append("\nReturn the member id you nominate and one sentence of reasoning.")
-    return "\n".join(lines)
+    return render(
+        "nomination",
+        title=target.title,
+        own_id=own_id,
+        ballots="\n".join(lines),
+    )
 
 
 def verdict_prompt(
@@ -373,14 +366,7 @@ def verdict_prompt(
     :param previous: The last verdict, when one exists.
     :returns: The prompt.
     """
-    lines = [
-        f"# Write the verdict: {target.title}",
-        f"\nThe council's median level is {median_level}. Report that level. Your job is "
-        "the reasoning and the recommendations, not the number.",
-        "\n## Rubric\n",
-        target.rubric_text(),
-        "\n## The ballots\n",
-    ]
+    lines = []
     for ballot in ballots:
         citations = ", ".join(item.locator() for item in ballot.citations) or "no citation"
         marker = " (control, skipped the discussion)" if ballot.is_control else ""
@@ -388,20 +374,16 @@ def verdict_prompt(
             f"- `{ballot.member_id}`{marker} picked level {ballot.level}, citing "
             f"{citations}. {ballot.rationale}"
         )
-    if previous is not None:
-        lines.append(
-            f"\nThe last verdict put this target at level {previous.level}. Report the "
-            "direction against it."
-        )
-    lines.append("\n")
-    lines.append(pack.to_prompt())
-    lines.append(
-        "\n## Your task\n"
-        "Write one paragraph of reasoning that a reviewer can check against the citations. "
-        "List the changes the project should make next, most valuable first. Carry forward "
-        "the citations that justify the level, and drop the ones that do not."
+    direction = "" if previous is None else render("verdict.previous", level=previous.level)
+    return render(
+        "verdict",
+        title=target.title,
+        median_level=median_level,
+        rubric=target.rubric_text(),
+        ballots="\n".join(lines),
+        direction=direction,
+        evidence=pack.to_prompt(),
     )
-    return "\n".join(lines)
 
 
 def anonymous_labels(count: int) -> list[str]:

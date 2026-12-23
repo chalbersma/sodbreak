@@ -36,6 +36,7 @@ from pydantic_ai.usage import UsageLimits
 from sodbreak.config import CouncilShape
 from sodbreak.councils.election import ElectionResult, elect, needs_nominations
 from sodbreak.councils.member import Member, NominationDraft, build_members
+from sodbreak.councils.prompts import load_prompt, render
 from sodbreak.llm.agents import AgentBuildError, build_agent, run_agent
 from sodbreak.llm.registry import ModelRegistry
 from sodbreak.models.council import (
@@ -407,22 +408,33 @@ def _scorecard_text(inputs: PlanningInput) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _known_text(inputs: PlanningInput) -> str:
+    """Render the target ids a plan step may name.
+
+    A model that names a target the library does not hold breaks the commit trailer, so both
+    plan prompts carry this list.
+
+    :param inputs: What the council reads.
+    :returns: The comma separated ids, or ``none``.
+    """
+    known = ", ".join(f"`{target_id}`" for target_id in sorted(inputs.known_targets()))
+    return known or "none"
+
+
 def draft_prompt(inputs: PlanningInput) -> str:
     """Build the round one prompt every member reads.
 
     :param inputs: What the council reads.
     :returns: The prompt.
     """
-    known = ", ".join(f"`{target_id}`" for target_id in sorted(inputs.known_targets()))
     return (
-        f"{_scorecard_text(inputs)}\n"
-        f"{_work_item_text(inputs.work_item)}\n"
-        "## Your task\n\n"
-        "Write the plan for this cycle. Work alone. Order the steps so an early step "
-        "unblocks a later one. Keep the plan short enough that one cycle can finish it.\n\n"
-        "Every step states the targets it advances and how a reviewer confirms it. Name "
-        f"targets from this list only: {known or 'none'}. A step nobody can check is a "
-        "step nobody did. State your confidence honestly.\n"
+        render(
+            "plan.draft",
+            scorecard=_scorecard_text(inputs),
+            work_item=_work_item_text(inputs.work_item),
+            known=_known_text(inputs),
+        )
+        + "\n"
     )
 
 
@@ -450,31 +462,25 @@ def revision_prompt(
         others,
         key=lambda draft: (ambition_level(draft, failing), len(draft.steps), draft.confidence),
     )
-    lines = [
-        f"## Round {round_number} discussion",
-        "",
-        "### Your plan",
-        "",
-        _draft_text(own),
-        "",
-    ]
     if not ordered:
-        lines.append("Every other member produced no plan, so you have nothing to weigh")
-        lines.append("against. Improve your own plan or keep it as it stands.")
+        others_text = load_prompt("plan.revision.no-others")
     else:
-        lines.append("### The other plans")
-        lines.append("")
+        lines = ["### The other plans", ""]
         for label, draft in zip(draft_labels(len(ordered)), ordered, strict=True):
             lines.append(f"**{label}**")
             lines.append("")
             lines.append(_draft_text(draft))
             lines.append("")
-    lines.append(
-        "Write your plan again. Take a step from another plan when it is better than "
-        "yours, and say so in the rationale. Keep your own step when it is better. A plan "
-        "that only agrees with the others adds nothing."
+        others_text = "\n".join(lines).rstrip("\n")
+    return (
+        render(
+            "plan.revision",
+            round_number=round_number,
+            own=_draft_text(own),
+            others=others_text,
+        )
+        + "\n"
     )
-    return "\n".join(lines) + "\n"
 
 
 def _draft_text(draft: PlanDraft) -> str:
@@ -501,21 +507,13 @@ def plan_nomination_prompt(drafts: list[MemberDraft], own_id: str) -> str:
     :param own_id: The voting member's id. It may vote for itself.
     :returns: The prompt.
     """
-    lines = [
-        "## Elect a president",
-        "",
-        f"You are `{own_id}`. Nominate the member that should merge these plans into one.",
-        "The president writes the rationale and settles the step order. It does not get to",
-        "write a plan the others never saw.",
-        "",
-    ]
+    lines = []
     for item in drafts:
         lines.append(f"**`{item.member_id}`**")
         lines.append("")
         lines.append(_draft_text(item.draft))
         lines.append("")
-    lines.append("Nominate one member id, and say in one sentence why.")
-    return "\n".join(lines) + "\n"
+    return render("plan.nomination", own_id=own_id, drafts="\n".join(lines).rstrip("\n")) + "\n"
 
 
 def merge_prompt(inputs: PlanningInput, drafts: list[MemberDraft]) -> str:
@@ -528,34 +526,22 @@ def merge_prompt(inputs: PlanningInput, drafts: list[MemberDraft]) -> str:
     :param drafts: The final round drafts, one per member.
     :returns: The prompt.
     """
-    lines = [
-        _scorecard_text(inputs),
-        "",
-        _work_item_text(inputs.work_item),
-        "",
-        "## Merge the plans",
-        "",
-        "The council elected you president. Merge these plans into one ordered plan.",
-        "",
-    ]
+    lines = []
     for item in drafts:
         lines.append(f"**`{item.member_id}`** (ambition {item.ambition})")
         lines.append("")
         lines.append(_draft_text(item.draft))
         lines.append("")
-    known = ", ".join(f"`{target_id}`" for target_id in sorted(inputs.known_targets()))
-    lines.append(
-        "Keep the steps that advance a failing target. Drop a step that duplicates "
-        "another. Order the steps so an early step unblocks a later one, and name that "
-        "order through the dependencies. Name targets from this list only: "
-        f"{known or 'none'}."
+    return (
+        render(
+            "plan.merge",
+            scorecard=_scorecard_text(inputs),
+            work_item=_work_item_text(inputs.work_item),
+            drafts="\n".join(lines).rstrip("\n"),
+            known=_known_text(inputs),
+        )
+        + "\n"
     )
-    lines.append("")
-    lines.append(
-        "Write the rationale yourself. Say which plan you took each step from, and say "
-        "what you dropped."
-    )
-    return "\n".join(lines) + "\n"
 
 
 class MetaCouncil:

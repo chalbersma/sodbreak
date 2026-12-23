@@ -42,6 +42,21 @@ PLANNER = "planner.deep"
 OTHER = "planner.contrarian"
 
 
+def flat(text: str) -> str:
+    """Collapse every run of whitespace into one space.
+
+    The prompt prose lives in wrapped markdown files under
+    :mod:`sodbreak.councils.prompt_library`. A person who rewords one of those files rewraps
+    it, which moves a line break into the middle of a sentence. An assertion on a phrase
+    would then fail for a reason that has nothing to do with the prompt. So an assertion on
+    library prose reads the flattened text.
+
+    :param text: The rendered prompt.
+    :returns: The text on one line.
+    """
+    return " ".join(text.split())
+
+
 def target(target_id: str, title: str = "A demo target") -> Target:
     """Build one target for the library.
 
@@ -365,7 +380,7 @@ class TestTheDraftPrompt:
     def test_the_prompt_names_the_targets_a_step_may_use(self) -> None:
         """A hallucinated target id in a commit trailer breaks the audit trail."""
         text = draft_prompt(inputs())
-        assert "Name targets from this list only: `target-a`, `target-b`" in text
+        assert "Name targets from this list only: `target-a`, `target-b`" in flat(text)
 
     def test_the_reason_and_the_recommendations_reach_the_prompt(self) -> None:
         """The council already named the fix, so the planner should not guess it again."""
@@ -461,13 +476,13 @@ class TestTheRevisionPrompt:
     def test_a_lone_member_is_told_there_is_nothing_to_weigh(self) -> None:
         """Every other member may have failed, and the prompt must still make sense."""
         text = revision_prompt(inputs(), own=PlanDraft(), others=[], round_number=2)
-        assert "nothing to weigh" in text
+        assert "nothing to weigh" in flat(text)
 
     def test_the_prompt_asks_for_more_than_agreement(self) -> None:
         """Discussion that only manufactures agreement adds nothing."""
         text = revision_prompt(inputs(), own=PlanDraft(), others=[], round_number=3)
         assert "Round 3 discussion" in text
-        assert "only agrees with the others adds nothing" in text
+        assert "only agrees with the others adds nothing" in flat(text)
 
 
 class TestTheElectionPrompts:
@@ -482,7 +497,7 @@ class TestTheElectionPrompts:
         text = plan_nomination_prompt(drafts, "m1")
         assert "You are `m1`" in text
         assert "**`m2`**" in text
-        assert "does not get to" in text
+        assert "does not get to" in flat(text)
 
     def test_the_merge_prompt_names_the_authors(self) -> None:
         """The merge is a named decision, and a reviewer has to ask who made it."""
@@ -490,7 +505,7 @@ class TestTheElectionPrompts:
         text = merge_prompt(inputs(), drafts)
         assert "**`m1`** (ambition 3)" in text
         assert "Merge the plans" in text
-        assert "Write the rationale yourself" in text
+        assert "Write the rationale yourself" in flat(text)
         assert "`target-a`" in text
 
 

@@ -13,7 +13,6 @@ import pytest
 from sodbreak.config import CouncilShape
 from sodbreak.councils.evidence import EvidenceFile, EvidencePack
 from sodbreak.councils.member import (
-    PERSONAS,
     BallotDraft,
     CitationDraft,
     Member,
@@ -23,6 +22,7 @@ from sodbreak.councils.member import (
     discussion_prompt,
     nomination_prompt,
     persona_for,
+    personas,
     to_ballot,
     verdict_prompt,
 )
@@ -85,19 +85,19 @@ class TestThePersonas:
     @pytest.mark.parametrize("suffix", ["fast", "deep", "contrarian", "planner"])
     def test_a_known_suffix_gets_its_own_text(self, suffix: str) -> None:
         """Each persona says something the shared text does not."""
-        assert persona_for(f"councilor.{suffix}") == PERSONAS[suffix]
+        assert persona_for(f"councilor.{suffix}") == personas()[suffix]
 
     def test_an_unknown_suffix_falls_back(self) -> None:
         """A project may add a role name without editing the module."""
-        assert persona_for("councilor.exotic") == PERSONAS["default"]
+        assert persona_for("councilor.exotic") == personas()["default"]
 
     def test_a_role_with_no_dot_still_resolves(self) -> None:
         """The `actor` role carries no suffix."""
-        assert persona_for("actor") == PERSONAS["default"]
+        assert persona_for("actor") == personas()["default"]
 
     def test_every_persona_states_the_citation_rule(self) -> None:
         """A ballot with no citation cannot be checked, so every persona asks for one."""
-        for name, text in PERSONAS.items():
+        for name, text in personas().items():
             if name == "planner":
                 continue
             assert "quote the file" in text.lower()
@@ -137,8 +137,8 @@ class TestBuildingTheMembers:
             control_member=False,
         )
         members = build_members(shape)
-        assert members[0].persona == PERSONAS["fast"]
-        assert members[1].persona == PERSONAS["contrarian"]
+        assert members[0].persona == personas()["fast"]
+        assert members[1].persona == personas()["contrarian"]
 
 
 class TestTheBallotConversion:

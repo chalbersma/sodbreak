@@ -122,6 +122,16 @@ Four limits come out of the phase 4 work. The first two bound what a sweep can m
 - Evaluate `TrajectoryJudge` and `RequireVerification` as an automatic gate before a pull
   request reaches a human.
 - Add a council cost ceiling that halts a sweep when spend passes a limit.
+- Move the last instruction prose out of the code side renderers. `_scorecard_text`,
+  `_work_item_text`, and `_draft_text` in `councils.meta` each carry a sentence of
+  instruction, such as "These targets already pass. Do not break them." Those sentences
+  belong in the prompt library, where a content hash covers them. The one line item renderers
+  stay in code on purpose, because they are coupled to the model field names.
+- Cover the code side prompt text in the cache key, or accept that it is not covered. The key
+  folds in `prompts.library_digest()`, so a markdown edit invalidates a cached verdict. An
+  edit to a renderer in `councils.member` or `councils.meta` does not. The gap closes either
+  by moving the prose to the library, which the entry above asks for, or by hashing the
+  renderer source. The first is the better fix.
 
 ## The Act stage and the harness
 
@@ -312,6 +322,11 @@ Work worth doing, then notes from the phase 6 build.
 - Consider upstream fixes to `cfn-ci-helper`. Its `--parameters` flag feeds a dictionary that
   only the single template path reads, and its error dictionary holds one slot so it loses a
   repeated problem. sodbreak routes parameters through the config file to avoid the first one.
+- Make a missing API page fail the docs build. `docs/api/*.rst` is committed, and `make docs`
+  runs `sphinx-build` alone. So a new module ships with no API page and nothing complains.
+  Commit `ed84047` shipped two modules that way, and `make apidoc` repaired it one commit
+  later. Two fixes are open. Add `make apidoc` to the per phase checklist, which relies on a
+  person. Or add a CI step that runs `make apidoc` and fails on a dirty tree, which does not.
 - Audit the test fixtures for a date that the real clock passes. One already failed.
   `tests/test_web_views.py` renders the seeded store, the seeded question expires one day
   after `SEEDED_NOW`, and the answer form disappeared the day the real date passed that. The

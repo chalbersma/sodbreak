@@ -7,15 +7,21 @@ runs the council, and it writes the records and the blobs.
 **The verdict cache is the reason this module exists.** At maturity 10 about thirty targets
 are active. Thirty targets times five members times two rounds is three hundred model calls
 for one Improve stage, and the Observe stage repeats it. Most of those calls re-decide
-something that did not change. So the assessor hashes the evidence pack, compares the hash
-to the last verdict, and copies the verdict forward on a match.
+something that did not change. So the assessor builds a cache key, compares it to the last
+verdict, and copies the verdict forward on a match.
 
-Two rules keep the cache honest.
+:func:`sodbreak.councils.cache.verdict_cache_key` builds that key. It covers the evidence,
+the prompt text, the model behind each seat, and the council shape. A change to any one of
+them is a different council or a different question, so it misses and the council runs.
+
+Three rules keep the cache honest.
 
 1. A cached verdict never counts toward a promotion streak. :meth:`Verdict.counts_toward_promotion`
    enforces that, and it rests on the ``cached`` flag this module sets.
 2. The status gets recomputed on every copy. An exemption lapses with the calendar, not
    with the evidence, so a cached verdict can change status with no new judgment.
+3. A verdict carrying no cache key misses. That spends one council run and reaches a fresh
+   judgment, which is the safe direction to fail in.
 
 The assessor holds the stores as optional. With no store it runs a full council and returns
 the outcome in memory, which is what a sweep and most tests need.
@@ -33,6 +39,7 @@ from pydantic_ai.usage import UsageLimits
 
 from sodbreak.config import CouncilShape
 from sodbreak.councils.aggregate import status_for
+from sodbreak.councils.cache import matches, verdict_cache_key
 from sodbreak.councils.evidence import EvidencePack, Gatherer, LocalGatherer
 from sodbreak.councils.session import DEFAULT_CONCURRENCY, CouncilOutcome, CouncilSession
 from sodbreak.llm.registry import ModelRegistry
@@ -301,7 +308,11 @@ class Assessor:
         return list(await asyncio.gather(*(one(target) for target in targets)))
 
     def _cache_hit(self, pack: EvidencePack, previous: Verdict | None) -> Verdict | None:
-        """Copy the previous verdict forward when the evidence did not change.
+        """Copy the previous verdict forward when the same council would say the same thing.
+
+        The key covers more than the evidence. A reworded persona, a swapped model, or a
+        changed shape all miss, because each one is a different council rather than the same
+        council reading the same files. :mod:`sodbreak.councils.cache` holds the reasoning.
 
         The status gets recomputed rather than copied, because an exemption lapses with
         the calendar. The usage resets to zero, because this cycle spent nothing.
@@ -312,9 +323,10 @@ class Assessor:
         """
         if not (self.use_cache and self.shape.cache_verdicts):
             return None
-        if previous is None or not previous.evidence_hash:
+        if previous is None:
             return None
-        if previous.evidence_hash != pack.digest():
+        current = verdict_cache_key(pack, shape=self.shape, registry=self.registry)
+        if not matches(previous.cache_key, current):
             return None
         status = status_for(previous.level, self.pass_level, previous.exemption)
         return previous.model_copy(

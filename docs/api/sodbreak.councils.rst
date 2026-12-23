@@ -6,6 +6,14 @@ sodbreak.councils package
    :show-inheritance:
    :undoc-members:
 
+Subpackages
+-----------
+
+.. toctree::
+   :maxdepth: 4
+
+   sodbreak.councils.prompt_library
+
 Submodules
 ----------
 
@@ -14,9 +22,11 @@ Submodules
 
    sodbreak.councils.aggregate
    sodbreak.councils.assessment
+   sodbreak.councils.cache
    sodbreak.councils.election
    sodbreak.councils.evidence
    sodbreak.councils.member
    sodbreak.councils.meta
+   sodbreak.councils.prompts
    sodbreak.councils.session
    sodbreak.councils.sweep

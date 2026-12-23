@@ -13,5 +13,6 @@ Submodules
    :maxdepth: 4
 
    sodbreak.llm.agents
+   sodbreak.llm.providers
    sodbreak.llm.registry
    sodbreak.llm.usage

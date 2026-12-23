@@ -199,7 +199,12 @@ class Verdict(BaseModel):
 
     evidence_hash: str = Field(
         default="",
-        description="Content hash of the evidence pack. The verdict cache keys on it.",
+        description="Content hash of the evidence pack. SARIF publishes it as a fingerprint.",
+    )
+    cache_key: str = Field(
+        default="",
+        description="What the verdict cache compares. It covers the evidence, the prompts, "
+        "the models, and the shape. See sodbreak.councils.cache.",
     )
     cached: bool = Field(
         default=False,

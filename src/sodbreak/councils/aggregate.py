@@ -191,6 +191,7 @@ def build_verdict(
     direction: Direction = Direction.SAME,
     cycle_id: str = "",
     evidence_hash: str = "",
+    cache_key: str = "",
     transcript_key: str = "",
     exemption: Exemption | None = None,
 ) -> Verdict:
@@ -213,7 +214,8 @@ def build_verdict(
     :param citations: The evidence the verdict rests on.
     :param direction: How the target moved since the last verdict.
     :param cycle_id: The cycle this ran inside. Empty for a standalone run.
-    :param evidence_hash: The pack digest the verdict cache keys on.
+    :param evidence_hash: The pack digest. SARIF publishes it as a fingerprint.
+    :param cache_key: What the verdict cache compares. See :mod:`sodbreak.councils.cache`.
     :param transcript_key: The blob key holding the transcript.
     :param exemption: A recorded decision to let this target fail.
     :raises EmptyCouncilError: The council produced no ballot.
@@ -247,6 +249,7 @@ def build_verdict(
         spread_final=spread(final),
         control_delta=control_delta(ballots, level),
         evidence_hash=evidence_hash,
+        cache_key=cache_key,
         transcript_key=transcript_key,
         created_at=dt.datetime.now(tz=dt.UTC),
     )
