@@ -1,0 +1,210 @@
+# The local sodbreak stack.
+#
+#   docker compose up -d --build     start everything
+#   docker compose logs -f web       follow one service
+#   docker compose down              stop, and keep the data
+#   docker compose down -v           stop, and discard the data
+#
+# Four services run. DynamoDB Local holds the records, MinIO holds the transcripts, a one
+# shot job creates the table and the bucket, and then the web process and the worker start.
+#
+# ## No secret appears in this file
+#
+# Every credential arrives as `${NAME:-}`, which reads your shell environment. direnv exports
+# those values from `.envrc`, and git ignores that file. So a value never lands in a tracked
+# file, and the gitleaks hook has nothing to find. An unset variable becomes an empty string
+# rather than a build error, because the stores need no model credential at all.
+#
+# ## The AWS credentials below are not secrets
+#
+# DynamoDB Local and MinIO accept any key. The values are literal and deliberate. boto3
+# refuses to sign a request with no credential, so an empty value would fail before it
+# reached either service.
+
+name: sodbreak
+
+services:
+  # -------------------------------------------------------------------------------------
+  # The record store.
+  #
+  # Three arguments matter and none is optional.
+  #
+  # `-sharedDb` makes every client share one database file. Without it the file name
+  # includes the access key and the region, so a changed key silently opens an empty
+  # database and every record appears to vanish.
+  #
+  # `-dbPath ./data` resolves against the working directory, which is why the volume mounts
+  # at /home/dynamodblocal/data rather than somewhere tidier.
+  #
+  # `-disableTelemetry` keeps a local run from reporting to AWS.
+  # -------------------------------------------------------------------------------------
+  dynamodb:
+    image: amazon/dynamodb-local:3.3.2
+    working_dir: /home/dynamodblocal
+    command: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-dbPath", "./data", "-disableTelemetry"]
+    ports:
+      # 8001 on the host, because the web process already answers on 8000.
+      - "127.0.0.1:8001:8000"
+    volumes:
+      - dynamodb-data:/home/dynamodblocal/data
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------------------
+  # The blob store. It holds one JSON Lines transcript per council, and one patch per plan
+  # step.
+  #
+  # The tag is the last community release, from October 2025. If that image no longer pulls,
+  # `possible_todo.md` records the fallback.
+  # -------------------------------------------------------------------------------------
+  minio:
+    image: minio/minio:RELEASE.2025-10-15T17-29-55Z
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: sodbreaklocal
+      MINIO_ROOT_PASSWORD: sodbreaklocal
+    ports:
+      - "127.0.0.1:9000:9000"
+      # The browser console, for reading a stored transcript by hand.
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio-data:/data
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------------------
+  # Create the table, the status index, and the bucket. It runs once and exits.
+  #
+  # The retry loop replaces a health check on the two services above. Neither image carries
+  # a predictable probe binary, so the loop asks the real question instead: can sodbreak
+  # reach both stores? `storage init` creates nothing that already exists, so a repeat run
+  # is safe.
+  #
+  # It requests no point in time recovery and no tagging, and DynamoDB Local supports
+  # neither. That is why the same command works locally and against real AWS.
+  # -------------------------------------------------------------------------------------
+  storage-init:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: web
+    image: sodbreak:local
+    depends_on:
+      - dynamodb
+      - minio
+    environment: &store_env
+      SODBREAK_STORAGE__BACKEND: dynamo
+      # These two variables are the whole local switch. The application never passes
+      # endpoint_url to boto3, so the identical code reaches real AWS with these unset.
+      AWS_ENDPOINT_URL_DYNAMODB: http://dynamodb:8000
+      AWS_ENDPOINT_URL_S3: http://minio:9000
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: sodbreaklocal
+      AWS_SECRET_ACCESS_KEY: sodbreaklocal
+    command:
+      - sh
+      - -c
+      - |
+        for attempt in $$(seq 1 40); do
+          if sodbreak storage init --text-logs; then
+            echo "storage ready after attempt $$attempt"
+            exit 0
+          fi
+          echo "waiting for the stores, attempt $$attempt"
+          sleep 2
+        done
+        echo "the stores never answered" >&2
+        exit 1
+    restart: "no"
+
+  # -------------------------------------------------------------------------------------
+  # The dashboard and the read-only JSON API, on http://127.0.0.1:8000
+  #
+  # `sodbreak serve` binds 127.0.0.1 by default, which refuses a connection from outside the
+  # container. gunicorn binds 0.0.0.0 in the image CMD instead, and the published port stays
+  # bound to the host loopback, so nothing on your network reaches it.
+  # -------------------------------------------------------------------------------------
+  web:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: web
+    image: sodbreak:local
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *store_env
+      SODBREAK_WEB__HOST: 0.0.0.0
+      SODBREAK_LOGS__JSON_OUTPUT: "false"
+      # Flask signs the session cookie and the CSRF token with this. Unset, the process
+      # generates one per start, and a form opened before a restart reports itself stale.
+      SODBREAK_WEB_SECRET_KEY: ${SODBREAK_WEB_SECRET_KEY:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------------------
+  # The queue poller. It claims a Jira issue and runs one cycle against it.
+  #
+  # ## This service mounts the Docker socket, and that grants control of your host
+  #
+  # The Act stage starts a sandbox container per run, and `DockerContainer` does that by
+  # running the `docker` executable. So the worker needs the socket. A process that reaches
+  # the socket can start a privileged container, so it holds root on the host in practice.
+  #
+  # The sandbox exists because the harness documentation says its own allowlists are best
+  # effort and not a security boundary. Mounting the socket here works against that reason,
+  # and this comment records the choice rather than hiding it.
+  #
+  # To avoid it, delete this service and run `sodbreak worker` on your host instead. Act then
+  # reaches your daemon directly, which is the shape the plan describes.
+  #
+  # ## Why the paths below repeat ${PWD}
+  #
+  # The sandbox mount is `--volume <root>:/work`, and the host daemon resolves `<root>`. The
+  # worker runs in a container, so a path such as /app/var means nothing to the daemon and it
+  # would mount an empty directory. Binding the host path at the identical path inside the
+  # container makes the two agree. Compose reads ${PWD} from your shell.
+  # -------------------------------------------------------------------------------------
+  worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: worker
+    image: sodbreak-worker:local
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    working_dir: ${PWD}
+    environment:
+      <<: *store_env
+      SODBREAK_LOGS__JSON_OUTPUT: "false"
+      SODBREAK_ACT__SANDBOX: docker
+      # The mirror and the worktree need one path that both the worker and the host daemon
+      # read the same way. See the note above.
+      SODBREAK_FORGE__MIRROR_ROOT: ${PWD}/var/mirrors
+      SODBREAK_FORGE__WORKTREE_ROOT: ${PWD}/var/worktrees
+      # Every credential below comes from your shell, which direnv fills from .envrc.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      FIREWORKS_API_KEY: ${FIREWORKS_API_KEY:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
+      OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}
+      LITELLM_API_BASE: ${LITELLM_API_BASE:-}
+      LITELLM_API_KEY: ${LITELLM_API_KEY:-}
+      SODBREAK_JIRA__URL: ${SODBREAK_JIRA__URL:-}
+      SODBREAK_JIRA_USER: ${SODBREAK_JIRA_USER:-}
+      SODBREAK_JIRA_TOKEN: ${SODBREAK_JIRA_TOKEN:-}
+      SODBREAK_FORGE__KIND: ${SODBREAK_FORGE__KIND:-github}
+      SODBREAK_FORGE__ORG: ${SODBREAK_FORGE__ORG:-}
+      SODBREAK_FORGE__REPO: ${SODBREAK_FORGE__REPO:-}
+      SODBREAK_FORGE__REPO_URL: ${SODBREAK_FORGE__REPO_URL:-}
+      SODBREAK_GITHUB_TOKEN: ${SODBREAK_GITHUB_TOKEN:-}
+      SODBREAK_BITBUCKET_TOKEN: ${SODBREAK_BITBUCKET_TOKEN:-}
+    volumes:
+      - ${PWD}/var:${PWD}/var
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+
+volumes:
+  dynamodb-data:
+  minio-data:

@@ -7,25 +7,45 @@ Nothing here is a commitment. Delete an entry that stops making sense.
 
 ## Where the build stopped
 
-The first scaffold covers phases 1 through 6 of the implementation plan. Phase 7 is absent on
-purpose, so these four pieces do not exist yet.
+The first scaffold covers phases 1 through 6 of the implementation plan. Phase 7 then changed
+shape. The plan said a Helm chart was the only stack definition and that no compose file would
+exist. The reason was drift: a service added to the chart could drift from a service added to
+compose. With no chart written, there is nothing to drift from, so the objection does not
+apply.
 
-- `docker/Dockerfile`. Two stages. Builder on `ghcr.io/astral-sh/uv:0.13-python3.14-trixie-slim`,
-  runtime on `python:3.14-slim-trixie`. Install in two steps, with a cache mount, so a source
-  change does not rebuild the whole dependency tree. A third `docs` stage loads
-  `mise.docs.toml` alone and adds graphviz through apt.
+So `docker/Dockerfile` and `compose.yaml` ship instead, and they cover the local path. See
+`docs/running-locally.md`. The cloud path waits until a cloud deployment earns its place.
+
+**What the cloud path would still need.** The application code needs no change for any of it.
+`boto3` reads `AWS_ENDPOINT_URL_DYNAMODB` and `AWS_ENDPOINT_URL_S3` from the environment, so
+unsetting those two variables is the whole switch to real AWS.
+
 - `deploy/helm/sodbreak/`. One chart, with `aws.mode: local|cloud` as the only switch. The
-  local path deploys DynamoDB Local and MinIO and sets `AWS_ENDPOINT_URL_DYNAMODB` and
-  `AWS_ENDPOINT_URL_S3`. The cloud path sets neither and annotates the ServiceAccount for EKS
-  Pod Identity. There is no compose file on purpose: the chart is the only stack definition.
+  cloud path sets neither endpoint variable and annotates the ServiceAccount for EKS Pod
+  Identity. The compose file now covers what the local path of that chart would have done, so
+  the chart would need the cloud path alone.
 - `deploy/cloudformation/`. A bootstrap stack a human owns, and a deployment stack the CI
   pipeline owns. The deployment stack takes `HostedZoneId` and `Fqdn` as required parameters.
 - `scripts/deploy.py`. Calls `deploy_cf -s <name>` once per stack, in sequence, because
   `cfn-ci-helper` does not order stacks.
+- A `docs` stage in the Dockerfile. It would load `mise.docs.toml` alone and add graphviz
+  through apt. The docs build runs on the host today, so nothing needs it yet.
+- Two pre-commit hooks wait on those directories: `cfn-lint` on the templates and `helm lint`
+  on the chart.
+- `KubernetesSandbox` for the Act stage, which needs the `cluster` extra. The compose worker
+  uses `DockerContainer` through the mounted socket instead.
 
-Two Makefile targets wait on the chart: `make cluster-up` and `make deploy-local`, wrapping
-k3d. Two pre-commit hooks wait on those directories too: `cfn-lint` on the templates and
-`helm lint` on the chart.
+**Two notes on the compose stack itself.**
+
+- Pin MinIO again, or replace it. `compose.yaml` pins `RELEASE.2025-10-15T17-29-55Z`, the last
+  community release. Docker Hub refuses an unauthenticated query for that repository, so the
+  pin could not be verified from here. If the image no longer pulls, `localstack/localstack`
+  serves S3 and DynamoDB together in its free tier, and version 4.9.2 verified clean. That
+  swap would replace two services with one.
+- Give the worker a way to run without the host Docker socket. The socket grants control of
+  the host daemon, which works against the reason the Act sandbox exists. Running
+  `sodbreak worker` on the host avoids it today. A rootless daemon, or `BoxLiteSandbox`, may
+  do better.
 
 ## Storage
 

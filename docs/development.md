@@ -33,10 +33,10 @@ The web UI needs no cluster
   renders. `make dev` does that against the memory backend, so the store starts empty and it
   empties again on exit. See [the web UI and the API](web.md).
 
-The real topology needs the chart
-: The worker, the sandbox pods, the ingress, and the service wiring only prove out in
-  Kubernetes. There is no compose file, because the chart is the only stack definition and a
-  compose file cannot model an Ingress, a ServiceAccount annotation, or a sandbox pod.
+The real stores need containers
+: A cycle that survives a restart needs DynamoDB and S3 rather than the memory backend.
+  `compose.yaml` runs DynamoDB Local, MinIO, the web process, and the worker. `make stack-up`
+  starts it. See [running locally](running-locally.md).
 
 ## Everyday commands
 
@@ -45,7 +45,9 @@ $ make help        # list every target
 $ make lint        # ruff check and ruff format --check
 $ make format      # fix what ruff can fix
 $ make test        # pytest with coverage, failing under 85 percent
-$ make dev         # serve the dashboard and the API on port 8000
+$ make dev         # serve the dashboard and the API on port 8000, memory backend
+$ make stack-up    # run the real stores and the worker in containers
+$ make stack-down  # stop them, and keep the stored records
 $ make secrets     # gitleaks across the whole history
 $ make docs        # sphinx-build -W, so a warning fails the build
 $ make check       # everything CI runs

@@ -1,0 +1,46 @@
+# What the build context must not carry.
+#
+# Two entries here are security rules rather than size rules. `.envrc` holds real
+# credentials, and a file in the build context reaches the image even when no COPY names it,
+# because a later stage can read it. `var/` holds cloned repositories and git mirrors.
+
+# Secrets. Never ship these.
+.envrc
+.env
+*.pem
+*.key
+
+# Runtime state. The compose file mounts these instead.
+var/
+data/
+
+# Version control and tooling state.
+.git/
+.github/
+.pre-commit-config.yaml
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.venv/
+**/__pycache__/
+**/*.pyc
+
+# Build and test output.
+dist/
+build/
+*.egg-info/
+.coverage
+coverage.xml
+htmlcov/
+docs/_build/
+docs/diags/*.svg
+docs/diags/*.png
+
+# Editor and operating system noise.
+.idea/
+.vscode/
+.DS_Store
+
+# Documentation sources the runtime image does not need. The docs build runs on the host.
+docs/
+tests/

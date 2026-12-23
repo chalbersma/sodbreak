@@ -107,6 +107,50 @@ dev-check: ## Build the web application, print every route as JSON, and exit
 	SODBREAK_STORAGE__BACKEND=memory $(UV) run sodbreak serve --check
 
 # ---------------------------------------------------------------------------------------
+# The local stack
+#
+# `make dev` above needs no container and holds nothing between runs. These targets run the
+# real stores instead, so a cycle survives a restart. See docs/running-locally.md.
+#
+# compose.yaml reads PWD from the environment, which make passes through. The worker needs
+# it to mount one path that both the worker and the host daemon read the same way.
+# ---------------------------------------------------------------------------------------
+
+COMPOSE ?= docker compose
+
+.PHONY: stack-up
+stack-up: ## Build the images and start the local stack on port 8000
+	$(COMPOSE) up -d --build
+	@echo
+	@echo "  dashboard      http://127.0.0.1:8000"
+	@echo "  api            http://127.0.0.1:8000/api/v1/openapi.json"
+	@echo "  minio console  http://127.0.0.1:9001  (sodbreaklocal / sodbreaklocal)"
+	@echo
+	@echo "  follow the logs with: make stack-logs"
+
+.PHONY: stack-down
+stack-down: ## Stop the local stack and keep the stored records
+	$(COMPOSE) down
+
+.PHONY: stack-reset
+stack-reset: ## Stop the local stack and discard every stored record
+	$(COMPOSE) down --volumes
+
+.PHONY: stack-logs
+stack-logs: ## Follow the logs from every service
+	$(COMPOSE) logs --follow
+
+.PHONY: stack-ps
+stack-ps: ## Show what the local stack is running
+	$(COMPOSE) ps
+
+.PHONY: stack-config
+stack-config: ## Resolve compose.yaml and print it. It prints your real tokens.
+	# Every ${VAR} resolves here, so a token direnv exported appears in this output. Read it
+	# at your terminal. Never paste it into an issue, a chat, or a log.
+	$(COMPOSE) config
+
+# ---------------------------------------------------------------------------------------
 # Documentation
 # ---------------------------------------------------------------------------------------
 

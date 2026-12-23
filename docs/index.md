@@ -67,6 +67,7 @@ loop
 act
 web
 cli
+running-locally
 development
 ```
 
