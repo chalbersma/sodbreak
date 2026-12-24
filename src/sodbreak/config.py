@@ -13,6 +13,11 @@ Secrets never enter the TOML file. :class:`SecretDeniedTomlSource` drops a secre
 file supplies one, so a committed configuration file cannot carry a credential. Read
 secrets from the environment, which `direnv` populates from an uncommitted ``.envrc``.
 
+A private value is not a credential, and it still must stay out of a public repository.
+``config/sodbreak.local.toml`` is the home for one. git ignores that file, it reads last,
+and it wins over every other file. The Jira site, the JQL query, and the forge coordinates
+belong there. A ``SODBREAK_`` variable beats it in turn, so a deployment needs no file.
+
 :var DEFAULT_CONFIG_PATHS: The files :func:`load_settings` reads when the caller names none.
 """
 
@@ -68,10 +73,15 @@ __all__ = [
     "single_underscore_aliases",
 ]
 
-#: Files that supply defaults, in increasing order of precedence.
+#: Files that supply defaults, in increasing order of precedence. The two ``local`` files are
+#: git ignored, so each one holds a private value such as the Jira site or the forge
+#: organization. Both tracked and both ignored names mirror each other, so a file in the
+#: repository root behaves the same as one under ``config/``.
 DEFAULT_CONFIG_PATHS: tuple[Path, ...] = (
     Path("config/sodbreak.toml"),
     Path("sodbreak.toml"),
+    Path("config/sodbreak.local.toml"),
+    Path("sodbreak.local.toml"),
 )
 
 #: Field names that a TOML file must never supply. See :class:`SecretDeniedTomlSource`.
@@ -558,7 +568,24 @@ class SecretDeniedTomlSource(TomlConfigSettingsSource):
     A configuration file belongs in git. A credential does not. So this source drops any
     key in :data:`SECRET_FIELD_NAMES` rather than trusting a reviewer to notice one.
     Read secrets from the environment instead.
+
+    This source merges the files in :data:`DEFAULT_CONFIG_PATHS` key by key. The base class
+    defaults to ``deep_merge=False``, which replaces a whole table. That default turns a
+    partial override into a silent revert. A file that set ``jira.url`` alone would drop
+    every other ``[jira]`` key back to its model default, and the run would read a value no
+    file on disk holds. So this subclass flips the default rather than leaving the trap.
     """
+
+    def __init__(self, *args: Any, deep_merge: bool = True, **kwargs: Any) -> None:
+        """Build the source with a key by key merge.
+
+        :param args: Positional arguments for the base class, starting with the settings
+            class.
+        :param deep_merge: Merge each table key by key. See the class docstring for why
+            this reverses the base class default.
+        :param kwargs: Keyword arguments for the base class.
+        """
+        super().__init__(*args, deep_merge=deep_merge, **kwargs)
 
     def __call__(self) -> dict[str, Any]:
         """Read the TOML file and remove every denied key.
@@ -829,6 +856,10 @@ def default_config_paths() -> tuple[Path, ...]:
 
     ``SODBREAK_CONFIG_FILE`` replaces the list when it holds a value. This gives the
     Helm chart one variable to point at a mounted ConfigMap.
+
+    The two ``local`` paths are git ignored. Each one wins over the tracked file, so a
+    private value such as the Jira site stays out of a public repository. An absent file is
+    not an error, and no entry in the list is required.
 
     :returns: The candidate paths, in increasing order of precedence.
     """

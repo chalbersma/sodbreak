@@ -85,10 +85,14 @@ def api() -> FakeApi:
 def client(api: FakeApi) -> JiraClient:
     """Build a Jira client over the fake API.
 
+    The query carries a value, because :meth:`JiraClient.search` refuses an empty one. The
+    tracked configuration file leaves the query blank, so a real client needs either
+    ``config/sodbreak.local.toml`` or ``SODBREAK_JIRA_JQL``.
+
     :param api: The fake API.
     :returns: The client.
     """
-    return JiraClient(url="https://jira.example.invalid", api=api)
+    return JiraClient(url="https://jira.example.invalid", api=api, _jql="project = SOD")
 
 
 @pytest.fixture

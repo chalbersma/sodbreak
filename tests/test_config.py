@@ -1,20 +1,25 @@
 """Tests for :mod:`sodbreak.config`.
 
-Five behaviours matter more than the rest, so each one gets its own test class.
+Six behaviours matter more than the rest, so each one gets its own test class.
 
 1. Precedence. A keyword argument beats the environment, and the environment beats the
    TOML file.
 2. Secret handling. A TOML file cannot supply a secret, and a loaded secret never prints.
-3. Council shape. The member count, the mix cycling, and the control member rule drive
+3. Private handling. This repository is public, so the tracked configuration file must hold
+   no Jira site, no JQL query, and no forge coordinate. An ignored overlay file holds those.
+4. Council shape. The member count, the mix cycling, and the control member rule drive
    the central experiment, so a silent change to any of them would corrupt a sweep.
-4. Lookup errors. A missing role or a missing shape must name what does exist.
-5. Variable names. A nested field accepts one underscore or two. ``extra="ignore"`` drops
+5. Lookup errors. A missing role or a missing shape must name what does exist.
+6. Variable names. A nested field accepts one underscore or two. ``extra="ignore"`` drops
    an unknown name in silence, so a resolver that got one name wrong would look exactly
    like a person who typed it wrong.
 """
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -39,6 +44,24 @@ from sodbreak.config import (
     load_settings,
     single_underscore_aliases,
 )
+
+#: The checkout this test file sits in. Three tests read a tracked file and ask git about an
+#: ignore rule, so they need the real repository rather than a temporary directory.
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+#: Keys that must stay empty in the tracked configuration file. This repository is public, so
+#: a value here would publish the Jira site, the work queue, or the repository coordinates.
+PRIVATE_KEYS: tuple[tuple[str, str], ...] = (
+    ("jira", "url"),
+    ("jira", "project_key"),
+    ("jira", "jql"),
+    ("forge", "base_url"),
+    ("forge", "org"),
+    ("forge", "repo"),
+    ("forge", "repo_url"),
+)
+
+requires_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 
 
 class TestDefaults:
@@ -189,6 +212,116 @@ class TestSecrets:
             monkeypatch.setenv(f"SODBREAK_{name.upper()}", f"not-a-real-{name}")
         rendered = json.dumps(load_settings().redacted())
         assert "not-a-real" not in rendered
+
+
+class TestPrivateValues:
+    """A private value is not a credential, and it still must stay out of a public repository.
+
+    The Jira site, the project key, the JQL query, and the forge coordinates name an employer
+    and a work queue. ``SECRET_FIELD_NAMES`` cannot cover them, because each one is an
+    ordinary string that the application prints and renders. So the rule is a file rule
+    instead. The tracked file holds an empty placeholder, and ``config/sodbreak.local.toml``
+    holds the real value. git ignores that name.
+    """
+
+    def test_the_overlay_beats_the_tracked_file(self, no_config_file: Path) -> None:
+        """A later path in the list wins, so the ignored file overrides the tracked one."""
+        tracked = no_config_file / "config"
+        tracked.mkdir()
+        (tracked / "sodbreak.toml").write_text('[jira]\nurl = ""\n', encoding="utf-8")
+        (tracked / "sodbreak.local.toml").write_text(
+            '[jira]\nurl = "https://private.example.com"\n', encoding="utf-8"
+        )
+        assert load_settings().jira.url == "https://private.example.com"
+
+    def test_a_partial_overlay_keeps_the_other_keys(self, no_config_file: Path) -> None:
+        """This is the guard that matters most in this class.
+
+        ``TomlConfigSettingsSource`` replaces a whole table across files by default. An
+        overlay naming one key would then drop every sibling key back to the model default,
+        and the process would run on a value no file on disk holds.
+        :class:`sodbreak.config.SecretDeniedTomlSource` merges key by key instead.
+        """
+        tracked = no_config_file / "config"
+        tracked.mkdir()
+        (tracked / "sodbreak.toml").write_text(
+            '[jira]\nurl = ""\njql = "project = TRACKED"\nlease_seconds = 1800\n',
+            encoding="utf-8",
+        )
+        (tracked / "sodbreak.local.toml").write_text(
+            '[jira]\nurl = "https://private.example.com"\n', encoding="utf-8"
+        )
+        settings = load_settings()
+        assert settings.jira.url == "https://private.example.com"
+        assert settings.jira.jql == "project = TRACKED"
+        assert settings.jira.lease_seconds == 1800
+
+    def test_the_environment_beats_the_overlay(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A deployment sets a variable and ships no file at all."""
+        tracked = no_config_file / "config"
+        tracked.mkdir()
+        (tracked / "sodbreak.local.toml").write_text(
+            '[jira]\nurl = "https://from-the-file.example.com"\n', encoding="utf-8"
+        )
+        monkeypatch.setenv("SODBREAK_JIRA_URL", "https://from-the-env.example.com")
+        assert load_settings().jira.url == "https://from-the-env.example.com"
+
+    def test_the_overlay_still_cannot_supply_a_secret(self, no_config_file: Path) -> None:
+        """An ignored file is not a secret store. The denylist covers it too."""
+        tracked = no_config_file / "config"
+        tracked.mkdir()
+        (tracked / "sodbreak.local.toml").write_text(
+            'jira_token = "not-a-real-token"\n[jira]\nurl = "https://private.example.com"\n',
+            encoding="utf-8",
+        )
+        settings = load_settings()
+        assert settings.jira.url == "https://private.example.com"
+        assert settings.jira_token is None
+
+    def test_the_two_ignored_paths_read_last(self) -> None:
+        """Order is the whole mechanism, so a reordered tuple must fail a test."""
+        assert list(DEFAULT_CONFIG_PATHS) == [
+            Path("config/sodbreak.toml"),
+            Path("sodbreak.toml"),
+            Path("config/sodbreak.local.toml"),
+            Path("sodbreak.local.toml"),
+        ]
+
+    def test_the_tracked_file_holds_no_private_value(self) -> None:
+        """The guard this whole class exists for. CI fails if a private value lands here."""
+        payload = tomllib.loads(
+            (REPO_ROOT / "config" / "sodbreak.toml").read_text(encoding="utf-8")
+        )
+        for table, key in PRIVATE_KEYS:
+            assert payload[table][key] == "", f"{table}.{key} holds a private value"
+
+    @requires_git
+    def test_every_local_path_is_git_ignored(self) -> None:
+        """The ignore file and the path list must agree.
+
+        An ignored name the loader never reads is a silent no-op. A read name that git tracks
+        commits a private value. Either mismatch defeats the mechanism.
+        """
+        for path in DEFAULT_CONFIG_PATHS:
+            if ".local." not in path.name:
+                continue
+            probe = subprocess.run(
+                ["git", "check-ignore", "--quiet", str(path)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                check=False,
+            )
+            assert probe.returncode == 0, f"git does not ignore {path}"
+
+    def test_the_example_file_names_every_private_key(self) -> None:
+        """A person copies the example, so a missing key means a missing value."""
+        payload = tomllib.loads(
+            (REPO_ROOT / "config" / "sodbreak.local.toml.example").read_text(encoding="utf-8")
+        )
+        for table, key in PRIVATE_KEYS:
+            assert key in payload[table], f"the example file omits {table}.{key}"
 
 
 class TestCouncilShape:

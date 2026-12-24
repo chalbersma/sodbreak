@@ -19,6 +19,19 @@ $ sodbreak config paths
 The order lets the Helm chart set everything through a ConfigMap and a Secret. It also lets a
 test override one field without a file.
 
+The third source is four files rather than one. Each one reads in turn, and a later file wins.
+
+| File | git | Holds |
+| --- | --- | --- |
+| `config/sodbreak.toml` | tracked | The shipped defaults. No private value. |
+| `sodbreak.toml` | tracked | A project override, at the repository root. |
+| `config/sodbreak.local.toml` | ignored | Your private values. |
+| `sodbreak.local.toml` | ignored | The same, at the repository root. |
+
+The files merge key by key. A `[jira]` table in the last file replaces only the keys it names,
+so the other keys keep the value an earlier file set. `sodbreak config paths` prints the list
+and marks which files exist.
+
 ## Environment variable names
 
 Every variable carries the `SODBREAK_` prefix. A nested key joins its parts with one
@@ -95,6 +108,46 @@ Model provider keys carry no prefix, because pydantic-ai reads them itself. Set
 
 `sodbreak config show` masks every secret. A set secret renders as `**********` and an unset
 one renders as `null`, so an operator can tell them apart without seeing either.
+
+## Private values
+
+A private value is not a credential, and it still must stay out of a public repository. The
+Jira site names an employer. The JQL query names a board and a workflow. The forge
+coordinates name a repository. None of these is a secret, and all of them leak.
+
+So seven keys stay empty in the tracked file.
+
+| Key | Variable |
+| --- | --- |
+| `jira.url` | `SODBREAK_JIRA_URL` |
+| `jira.project_key` | `SODBREAK_JIRA_PROJECT_KEY` |
+| `jira.jql` | `SODBREAK_JIRA_JQL` |
+| `forge.base_url` | `SODBREAK_FORGE_BASE_URL` |
+| `forge.org` | `SODBREAK_FORGE_ORG` |
+| `forge.repo` | `SODBREAK_FORGE_REPO` |
+| `forge.repo_url` | `SODBREAK_FORGE_REPO_URL` |
+
+Set them in a file git ignores.
+
+```console
+$ cp config/sodbreak.local.toml.example config/sodbreak.local.toml
+$ $EDITOR config/sodbreak.local.toml
+```
+
+A variable beats that file, so a deployment needs no file at all. Prefer the file for the JQL
+query, because a long query with quotes and spaces reads better there than in a shell export.
+
+:::{note}
+The settings denylist cannot cover these keys. `jira.url` is an ordinary string that the
+application prints, renders, and sends to Jira. A secret field reads from the environment
+only, and these fields have to read from a file too. So the guard is a test instead.
+`tests/test_config.py` asserts that the tracked file holds no value for any key above, and
+that git ignores every `local` path the loader reads.
+:::
+
+An empty `jira.url` stops the queue before any request. An empty `jira.jql` does the same, and
+that refusal matters: an empty query matches every issue in the instance. Both messages name
+the file and the variable that fix them.
 
 ## Models
 

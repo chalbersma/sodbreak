@@ -1,0 +1,43 @@
+# A private configuration value belongs here. Copy this file to config/sodbreak.local.toml
+# and fill it in. git ignores that name, so nothing below reaches a public repository.
+#
+#     cp config/sodbreak.local.toml.example config/sodbreak.local.toml
+#
+# Four files supply defaults, in increasing order of precedence.
+#
+#     config/sodbreak.toml          tracked, public, holds no private value
+#     sodbreak.toml                 tracked
+#     config/sodbreak.local.toml    git ignored, this file
+#     sodbreak.local.toml           git ignored
+#
+# A SODBREAK_ variable beats every file, so a deployment needs no file at all. The files
+# merge key by key, so a section below replaces only the keys it names.
+#
+# A credential must not appear here. sodbreak drops a secret key from any TOML file, so one
+# written below has no effect. Put a credential in .envrc, which direnv reads. See
+# .envrc.example for the list.
+#
+# Private is not the same as secret. The two values differ in who must not read them, not in
+# how sodbreak loads them. A JQL query is a long string with quotes and spaces, so a file
+# holds it better than a shell export does.
+
+[jira]
+# The site. Jira Cloud always sits under atlassian.net, and sodbreak reads the product from
+# the URL. Set jira.cloud to override that.
+url = "https://your-site.atlassian.net"
+# The project key the loop writes work against.
+project_key = "SOD"
+# The work queue. It is a filter over a board you already have, so write the query that
+# marks an issue ready for an agent.
+jql = "project = SOD AND status = 'Ready for Agent' ORDER BY priority DESC"
+
+[forge]
+# github | bitbucket
+kind = "github"
+# Empty reaches github.com or bitbucket.org. Set it for a Data Center or Server install.
+base_url = ""
+org = "your-org"
+repo = "your-repo"
+# What git clones. Empty derives an HTTPS URL from the kind, the org, and the repo. A test
+# points this at a scratch repository on disk.
+repo_url = ""

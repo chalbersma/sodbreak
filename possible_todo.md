@@ -91,6 +91,30 @@ The hook blocks a commit, and `tests/test_gitleaks_config.py` proves it. Three l
   `--no-verify` skips it. The CI job catches it on the next push, which is after the fact. A
   forge side push rule is the only control that cannot be skipped, and it waits on phase 7.
 
+## Private configuration values
+
+The Jira site, the project key, the JQL query, and the forge coordinates stay out of the
+tracked configuration file. `config/sodbreak.local.toml` holds them, git ignores that name, and
+`tests/test_config.py` fails if a value lands in the tracked file. Four limits remain.
+
+- The guard test reads `config/sodbreak.toml` alone. A private value in another tracked file
+  leaks the same way. A docs page, a target example, or a test fixture would all pass. gitleaks
+  does not look for a Jira hostname either, because a hostname is not a credential. A custom
+  rule for `atlassian.net`, with this repository's own `your-site` example allowlisted, would
+  close that gap. Measure the false positive rate first.
+- `sodbreak config show` prints every private value in full. That is correct, because the
+  command exists to answer what the process resolved, and these are not secrets. It does mean
+  the output is not safe to paste into an issue. The command masks a secret and says so. It
+  does not mark a private value, and a `--redact-private` flag would.
+- The Settings page renders the resolved configuration, so it shows the Jira site and the forge
+  coordinates. The page carries no authentication, and `sodbreak serve` binds the loopback
+  address by default. A deployment that publishes the dashboard publishes those values. The
+  `api-authn-authz` target scores the authentication work, and that work covers this page too.
+- The two `local` paths read after the two tracked paths, and nothing stops a person from
+  putting a private value in `sodbreak.toml` at the repository root. That file is tracked and it
+  is not in the guard test, because the repository does not ship one. Add it to the test on the
+  day someone creates it.
+
 ## Targets and the golden set
 
 Two honest limits in the phase 3 work. Both are worth fixing, and neither blocks a council.

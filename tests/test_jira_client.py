@@ -206,11 +206,15 @@ class RecordingAdapter(BaseAdapter):
 def a_client(api: FakeApi, *, cloud: bool = False, **changes: Any) -> JiraClient:
     """Build a client wired to a fake API.
 
+    The query carries a value, because :meth:`JiraClient.search` refuses an empty one. An
+    empty query matches every issue in the instance, so the refusal is the point.
+
     :param api: The fake API.
     :param cloud: Which product to act like.
     :param changes: Other constructor values.
     :returns: The client.
     """
+    changes.setdefault("_jql", "project = SOD")
     return JiraClient(
         url=CLOUD_URL if cloud else DC_URL,
         token=SecretStr("not-a-real-token"),
@@ -367,6 +371,29 @@ class TestPagingADataCenterSearch:
         with pytest.raises(JiraError, match="no object"):
             a_client(api).work_items()
 
+    def test_an_empty_query_is_refused(self) -> None:
+        """An empty JQL matches every issue in the instance, so it never reaches Jira.
+
+        The tracked configuration file leaves the query blank on purpose, because the query
+        names a board and a workflow. So this refusal is the normal state of a fresh
+        checkout rather than a rare mistake.
+        """
+        api = FakeApi([{"issues": [], "total": 0}])
+        with pytest.raises(JiraError, match=r"config/sodbreak\.local\.toml"):
+            a_client(api, _jql="").work_items()
+        assert api.calls == []
+
+    def test_the_empty_query_error_names_the_variable(self) -> None:
+        api = FakeApi([{"issues": [], "total": 0}])
+        with pytest.raises(JiraError, match="SODBREAK_JIRA_JQL"):
+            a_client(api, _jql="").work_items()
+
+    def test_an_explicit_query_beats_an_empty_default(self) -> None:
+        """``sodbreak worker --jql`` must still run with no configured query."""
+        api = FakeApi([{"issues": [an_issue("SOD-1")], "total": 1}])
+        client = a_client(api, _jql="")
+        assert [item.key for item in client.work_items("project = SOD")] == ["SOD-1"]
+
     def test_the_configured_query_is_the_default(self, no_config_file: Path) -> None:
         api = FakeApi([{"issues": [], "total": 0}])
         settings = load_settings(
@@ -488,6 +515,17 @@ class TestBuildingTheApiObject:
     def test_no_url_is_an_error(self) -> None:
         with pytest.raises(JiraError, match=r"jira\.url"):
             JiraClient(token=SecretStr("x")).ensure_api()
+
+    def test_the_empty_url_error_names_both_fixes(self) -> None:
+        """The tracked file leaves the site blank, so a fresh checkout hits this message.
+
+        It must name the ignored file and the variable. Otherwise a reader edits the tracked
+        file, which is the one place the value must never go.
+        """
+        with pytest.raises(JiraError) as caught:
+            JiraClient(token=SecretStr("x")).ensure_api()
+        assert "config/sodbreak.local.toml" in str(caught.value)
+        assert "SODBREAK_JIRA_URL" in str(caught.value)
 
     def test_no_token_names_the_fix(self) -> None:
         with pytest.raises(JiraAuthError, match="SODBREAK_JIRA_TOKEN"):

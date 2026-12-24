@@ -244,7 +244,11 @@ class JiraClient:
         if self.api is not None:
             return self.api
         if not self.url:
-            raise JiraError("jira.url is empty. Set it in config/sodbreak.toml.")
+            raise JiraError(
+                "jira.url is empty. The site is private, so the tracked configuration file "
+                "leaves it blank. Set it in config/sodbreak.local.toml, or export "
+                "SODBREAK_JIRA_URL."
+            )
         token = self.token.get_secret_value() if self.token is not None else ""
         if not token:
             raise JiraAuthError(
@@ -314,10 +318,16 @@ class JiraClient:
 
         :param jql: The query. ``None`` uses ``jira.jql``.
         :param max_issues: Stop after this many issues.
-        :raises JiraError: Jira answered with no object.
+        :raises JiraError: Jira answered with no object, or no query is configured.
         :yields: One raw issue object per matched issue.
         """
         query = jql if jql is not None else self._jql
+        if not query:
+            raise JiraError(
+                "jira.jql is empty. The query is private, so the tracked configuration file "
+                "leaves it blank. Set it in config/sodbreak.local.toml, or export "
+                "SODBREAK_JIRA_JQL."
+            )
         seen = 0
         start = 0
         token: str | None = None

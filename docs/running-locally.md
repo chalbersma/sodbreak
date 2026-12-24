@@ -106,13 +106,44 @@ moved.
 
 ## Secrets
 
-No credential appears in `compose.yaml`. Every one arrives as `${NAME:-}`, which reads your
-shell environment, and direnv exports those values from `.envrc`. git ignores that file, and
-a gitleaks hook scans every staged change.
+No credential appears in `compose.yaml`. Every one reads your shell environment, and direnv
+exports those values from `.envrc`. git ignores that file, and a gitleaks hook scans every
+staged change.
 
-An unset variable becomes an empty string rather than an error. The stores need no model
-credential at all, so the stack starts with nothing set. The worker needs the credentials for
-whatever `[models]` names, and `sodbreak llm check` reports which ones are missing.
+Two forms read the shell, and the difference matters.
+
+| Form | An unset variable sends |
+| --- | --- |
+| `NAME: ${NAME:-}` | an empty string |
+| `NAME:` | nothing at all |
+
+The `web` service uses the first form for its session key, because `web/app.py` treats a blank
+key as absent. The `worker` service uses the second form for every name. An empty string beats
+a mounted configuration file, so the first form there would hide the Jira site that
+`config/sodbreak.local.toml` holds.
+
+The stores need no model credential at all, so the stack starts with nothing set. The worker
+needs the credentials for whatever `[models]` names, and `sodbreak llm check` reports which
+ones are missing.
+
+## Private values
+
+The Jira site, the project key, the JQL query, and the forge coordinates are private rather
+than secret. This repository is public, so the tracked configuration file leaves each one
+blank. Put yours in a file git ignores.
+
+```console
+$ cp config/sodbreak.local.toml.example config/sodbreak.local.toml
+$ $EDITOR config/sodbreak.local.toml
+$ make stack-up
+```
+
+Both the `web` service and the `worker` service mount `config/` read only, so a container
+reads that file at run time. `.dockerignore` drops every `*.local.toml` from the build
+context, so no image carries a private value. An image can be pushed, and a mount cannot.
+
+A `SODBREAK_` variable beats the file. See [the configuration page](configuration.md) for the
+full key list.
 
 :::{admonition} `make stack-config` prints your real tokens
 :class: warning
@@ -138,7 +169,9 @@ it.
 identical path inside the container. The Act sandbox mount is `--volume <root>:/work`, and
 the **host** daemon resolves `<root>`. A path such as `/app/var` means nothing to the host
 daemon, so it would mount an empty directory and the agent would read no code. Binding the
-host path at the same path inside the container makes the two agree.
+host path at the same path inside the container makes the two agree. The `config` mount
+repeats the path for a different reason. The worker runs with `working_dir: ${PWD}`, so it
+resolves a relative path such as `config/sodbreak.toml` against that directory.
 
 ## What is not here
 

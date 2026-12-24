@@ -58,8 +58,15 @@ export AWS_BEARER_TOKEN_BEDROCK=
 # ---------------------------------------------------------------------------------------
 # Jira. The work queue reads a JQL query, so the account needs browse and comment rights
 # on the project only.
+#
+# The first three are private rather than secret. This repository is public, so the tracked
+# configuration file leaves them blank. Set them here, or in config/sodbreak.local.toml,
+# which git also ignores. A variable here beats that file. A long JQL query reads better in
+# the file, so prefer the file for the query and this file for a one-off override.
 # ---------------------------------------------------------------------------------------
 export SODBREAK_JIRA_URL=
+export SODBREAK_JIRA_PROJECT_KEY=
+export SODBREAK_JIRA_JQL=
 export SODBREAK_JIRA_USER=
 export SODBREAK_JIRA_TOKEN=
 
@@ -67,6 +74,9 @@ export SODBREAK_JIRA_TOKEN=
 # The git forge. Set the token for the forge you use. The token needs permission to push a
 # branch and to open a pull request. It must not need merge rights: a human reviews and
 # merges every pull request sodbreak opens.
+#
+# The organization and the repository are private rather than secret, so they follow the
+# same rule as the Jira values above. Set them here or in config/sodbreak.local.toml.
 # ---------------------------------------------------------------------------------------
 export SODBREAK_FORGE_KIND=
 export SODBREAK_FORGE_ORG=
