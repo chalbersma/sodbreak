@@ -46,6 +46,20 @@ CREDENTIALS = (
     "SODBREAK_WEB_SECRET_KEY",
 )
 
+#: Every private value the stack forwards from the shell. Each one is an ordinary string that
+#: the application prints, so no secret field covers it. Both the web process and the worker
+#: read every name, because the Settings page reports what the stack resolved.
+PRIVATE_NAMES = (
+    "SODBREAK_JIRA_URL",
+    "SODBREAK_JIRA_PROJECT_KEY",
+    "SODBREAK_JIRA_JQL",
+    "SODBREAK_FORGE_KIND",
+    "SODBREAK_FORGE_ORG",
+    "SODBREAK_FORGE_REPO",
+    "SODBREAK_FORGE_BASE_URL",
+    "SODBREAK_FORGE_REPO_URL",
+)
+
 
 @pytest.fixture(scope="module")
 def compose() -> dict[str, Any]:
@@ -358,30 +372,41 @@ class TestThePrivateValues:
         ignored = (ROOT / ".dockerignore").read_text(encoding="utf-8").split()
         assert "*.local.toml" in ignored
 
-    @pytest.mark.parametrize(
-        "name",
-        (
-            "SODBREAK_JIRA_URL",
-            "SODBREAK_JIRA_PROJECT_KEY",
-            "SODBREAK_JIRA_JQL",
-            "SODBREAK_FORGE_ORG",
-            "SODBREAK_FORGE_REPO",
-        ),
-    )
-    def test_the_worker_passes_the_name_through_unset(
-        self, compose: dict[str, Any], name: str
+    @pytest.mark.parametrize("service", ("web", "worker"))
+    @pytest.mark.parametrize("name", PRIVATE_NAMES)
+    def test_the_service_passes_the_name_through_unset(
+        self, compose: dict[str, Any], service: str, name: str
     ) -> None:
         """This is the rule a one line edit undoes with no visible failure.
 
-        ``${NAME:-}`` sends an empty string rather than nothing. An empty string beats the
-        mounted configuration file, because the environment reads before every file. A Jira
-        site in `config/sodbreak.local.toml` would then lose to a variable nobody set, and the
-        worker would refuse to start for a reason no file explains.
+        A service that names no variable receives none, whatever the developer's shell holds.
+        That is the defect the Settings page reported: it read the mounted file and printed an
+        empty Jira site, because the `web` service forwarded nothing.
+
+        The form matters too. ``${NAME:-}`` sends an empty string rather than nothing, and an
+        empty string beats the mounted configuration file. A Jira site in
+        `config/sodbreak.local.toml` would then lose to a variable nobody set, and the worker
+        would refuse to start for a reason no file explains.
 
         :param compose: The parsed compose file.
+        :param service: The service name.
         :param name: The environment name.
         """
-        assert compose["services"]["worker"]["environment"][name] is None
+        environment = compose["services"][service]["environment"]
+        assert name in environment, f"{service} does not forward {name}"
+        assert environment[name] is None, f"{service} sends an empty string for {name}"
+
+    def test_the_dashboard_holds_no_jira_credential(self, compose: dict[str, Any]) -> None:
+        """A process gets the credentials it uses, and the dashboard uses none.
+
+        ``create_app`` builds its :class:`~sodbreak.jira.feedback.FeedbackChannel` with no
+        client, so the web process never calls Jira. A human answer lands in the record store
+        and the worker posts it on the next poll. So the Settings page reports ``jira_token``
+        as null in that container, and that reading is correct rather than a defect.
+        """
+        environment = compose["services"]["web"]["environment"]
+        assert "SODBREAK_JIRA_TOKEN" not in environment
+        assert "SODBREAK_JIRA_USER" not in environment
 
 
 class TestTheVariableNames:

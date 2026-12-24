@@ -25,11 +25,27 @@
 # The site. Jira Cloud always sits under atlassian.net, and sodbreak reads the product from
 # the URL. Set jira.cloud to override that.
 url = "https://your-site.atlassian.net"
-# The project key the loop writes work against.
+
+# Your Jira project key, which is the prefix on the issue keys. SOD for SOD-412.
+#
+# Nothing reads this value today. It reaches JiraClient.project_key and stops there. The
+# query below selects the work. So this key changes no behavior, and it is here for the day
+# it gets a reader.
 project_key = "SOD"
-# The work queue. It is a filter over a board you already have, so write the query that
-# marks an issue ready for an agent.
-jql = "project = SOD AND status = 'Ready for Agent' ORDER BY priority DESC"
+
+# The work queue. This is the whole gate on what the agent touches. WorkQueue.refresh writes
+# every matched issue into the store, and next_item claims the first one with no live lease.
+# Nothing filters a second time, so a broad query hands the agent your whole board.
+#
+# Three rules keep it safe.
+#
+#   1. Name one project. That bounds the blast radius to one board.
+#   2. Name a state a person sets on purpose. A status, a label, or an assignee all work.
+#      A query over `status = Open` claims everything.
+#   3. Order it. The queue takes the first free match, so ORDER BY is the priority rule.
+#
+# Start narrower than you think you want. One label on one issue proves the loop.
+jql = "project = SOD AND status = 'Ready for Agent' ORDER BY priority DESC, created ASC"
 
 [forge]
 # github | bitbucket

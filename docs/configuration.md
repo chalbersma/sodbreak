@@ -149,6 +149,39 @@ An empty `jira.url` stops the queue before any request. An empty `jira.jql` does
 that refusal matters: an empty query matches every issue in the instance. Both messages name
 the file and the variable that fix them.
 
+### What to put in `jira.jql`
+
+The query is the whole gate on what the agent touches. `WorkQueue.refresh` writes every issue
+the query matches into the store, and `next_item` claims the first one with no live lease.
+Nothing filters a second time. So a broad query hands the agent your whole board.
+
+Write it against a state a person sets on purpose.
+
+```toml
+[jira]
+jql = "project = ABC AND status = 'Ready for Agent' ORDER BY priority DESC, created ASC"
+```
+
+Three rules keep it safe.
+
+1. Name one project. `project = ABC` bounds the blast radius to one board.
+2. Name a deliberate state. A status, a label such as `agent-ready`, or an assignee all work.
+   Use one a human has to set. A query over `status = Open` claims everything.
+3. Order it. The queue takes the first free match, so `ORDER BY` is the priority rule.
+
+Start the query narrower than you think you want. One label on one issue proves the loop
+before the board does.
+
+### What to put in `jira.project_key`
+
+Your Jira project key, which is the prefix on the issue keys. `ABC` for `ABC-412`.
+
+:::{warning}
+Nothing reads this value today. It reaches `JiraClient.project_key` and stops there. The JQL
+query selects the work, so the query is the setting that matters. Set the key for the day it
+gets a reader, or leave it blank. It changes no behavior either way.
+:::
+
 ## Models
 
 One table holds every model name. Council code names a role and never a model, so one edit

@@ -145,6 +145,23 @@ context, so no image carries a private value. An image can be pushed, and a moun
 A `SODBREAK_` variable beats the file. See [the configuration page](configuration.md) for the
 full key list.
 
+:::{admonition} A variable reaches a container only if its service names it
+:class: warning
+
+Compose forwards nothing by default. A variable your shell holds reaches a container only
+when the service block lists the name. Both services list every private name, so
+`SODBREAK_JIRA_URL` from `.envrc` reaches both.
+
+Two rules follow. Run `make stack-up` from the shell direnv loaded, because compose reads the
+shell that starts it. And restart after you export a new value, because a running container
+keeps the environment it started with.
+
+The web service lists no Jira credential on purpose. `create_app` builds its feedback channel
+with no client, so the dashboard never calls Jira. A human answer lands in the record store,
+and the worker posts it on the next poll. So the Settings page reports `jira_token` as null in
+that container even when your shell holds one.
+:::
+
 :::{admonition} `make stack-config` prints your real tokens
 :class: warning
 

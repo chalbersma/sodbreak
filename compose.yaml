@@ -167,6 +167,23 @@ services:
       # Set it in `.envrc` to keep a session across a restart. Note that `:-` sends an empty
       # string rather than nothing, so `web/app.py` treats a blank value as absent.
       SODBREAK_WEB_SECRET_KEY: ${SODBREAK_WEB_SECRET_KEY:-}
+      # The private values, so the Settings page reports what the stack resolved. Each name
+      # carries no value, which passes the variable through when your shell sets it. See the
+      # note on the worker for why `${NAME:-}` would be wrong here.
+      #
+      # No Jira credential appears below, and that is deliberate. `create_app` builds its
+      # `FeedbackChannel` with no client, so the web process never calls Jira. A human answer
+      # lands in the record store, and the worker posts it on its next poll. So the dashboard
+      # needs the site to display it and needs no token to use it. The Settings page therefore
+      # reports `jira_token` as null here even when your shell holds one.
+      SODBREAK_JIRA_URL:
+      SODBREAK_JIRA_PROJECT_KEY:
+      SODBREAK_JIRA_JQL:
+      SODBREAK_FORGE_KIND:
+      SODBREAK_FORGE_ORG:
+      SODBREAK_FORGE_REPO:
+      SODBREAK_FORGE_BASE_URL:
+      SODBREAK_FORGE_REPO_URL:
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -246,6 +263,8 @@ services:
       SODBREAK_FORGE_KIND:
       SODBREAK_FORGE_ORG:
       SODBREAK_FORGE_REPO:
+      # Bitbucket Data Center needs its base URL. Cloud and GitHub derive one from the kind.
+      SODBREAK_FORGE_BASE_URL:
       SODBREAK_FORGE_REPO_URL:
       SODBREAK_GITHUB_TOKEN:
       SODBREAK_BITBUCKET_TOKEN:
