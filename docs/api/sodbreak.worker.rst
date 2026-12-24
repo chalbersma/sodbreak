@@ -1,0 +1,15 @@
+sodbreak.worker package
+=======================
+
+.. automodule:: sodbreak.worker
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
+Submodules
+----------
+
+.. toctree::
+   :maxdepth: 4
+
+   sodbreak.worker.runner

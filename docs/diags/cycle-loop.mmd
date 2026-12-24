@@ -1,0 +1,30 @@
+stateDiagram-v2
+    [*] --> Claimed: a worker leases a Jira issue
+
+    Claimed --> Improve
+    Improve --> Plan: scorecard written
+    Plan --> Act: plan written
+    Act --> Observe: pull request opened
+    Observe --> Decide: second scorecard written
+
+    Decide --> Promoted: quorum met for promote_cycles
+    Decide --> Held: quorum not met
+    Decide --> Demoted: below quorum for demote_cycles
+
+    Promoted --> [*]
+    Held --> [*]
+    Demoted --> [*]
+
+    Act --> Blocked: a question needs a human
+    Blocked --> Act: an answer arrives
+
+    note right of Promoted
+        A promotion is a proposal.
+        A human confirms it.
+    end note
+
+    note right of Improve
+        A target is active when its
+        maturity is at or below the
+        project maturity.
+    end note

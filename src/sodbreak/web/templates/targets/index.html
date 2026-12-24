@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Targets{% endblock %}
+{% block heading %}Targets{% endblock %}
+
+{% block content %}
+  <p class="lead">
+    A target is a markdown policy file. It becomes active when its maturity value is at or
+    below the project maturity, which is {{ state.maturity }} right now.
+  </p>
+
+  <nav class="filters">
+    <a href="{{ url_for('targets.index') }}" class="{{ 'on' if not tag and maturity is none }}">every target</a>
+    <a href="{{ url_for('targets.index', maturity=state.maturity) }}"
+       class="{{ 'on' if maturity == state.maturity }}">active now</a>
+    {% for name, count in tags.items() | sort %}
+      <a href="{{ url_for('targets.index', tag=name) }}"
+         class="{{ 'on' if tag == name }}">{{ name }} ({{ count }})</a>
+    {% endfor %}
+  </nav>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Target</th>
+        <th>Title</th>
+        <th>Maturity</th>
+        <th>Status</th>
+        <th>Level</th>
+        <th>Compliance</th>
+        <th>Direction</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for target in targets %}
+        {% set verdict = verdicts.get(target.id) %}
+        <tr class="{{ 'active' if target.is_active(state.maturity) else 'inactive' }}">
+          <td><a href="{{ url_for('targets.detail', target_id=target.id) }}">{{ target.id }}</a></td>
+          <td>{{ target.title }}</td>
+          <td>{{ target.maturity }}</td>
+          <td>{{ target.status }}</td>
+          <td>{{ verdict.level if verdict else '' }}</td>
+          <td class="status-{{ verdict.status if verdict else 'none' }}">
+            {{ verdict.status if verdict else 'not scored' }}
+          </td>
+          <td>{{ verdict.direction if verdict else '' }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="7">No target matches that filter.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="note">A target that passes at level {{ pass_level }} or above counts toward the quorum.</p>
+{% endblock %}

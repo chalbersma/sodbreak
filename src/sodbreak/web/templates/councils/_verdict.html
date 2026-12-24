@@ -1,0 +1,66 @@
+{# One verdict, in full. The target page and the council page both include this. #}
+<div class="card verdict status-{{ verdict.status }}">
+  <dl class="pairs">
+    <dt>Level</dt><dd>{{ verdict.level }} of 5</dd>
+    <dt>Council score</dt><dd>{{ verdict.council_score }}</dd>
+    <dt>President score</dt>
+    <dd>
+      {{ verdict.president_score if verdict.president_score is not none else 'not recorded' }}
+    </dd>
+    <dt>Aggregator</dt><dd>{{ verdict.aggregator }}</dd>
+    <dt>Compliance</dt><dd>{{ verdict.status }}</dd>
+    <dt>Direction</dt><dd>{{ verdict.direction }}</dd>
+    <dt>Spread round 1</dt><dd>{{ '%.2f'|format(verdict.spread_r1) }}</dd>
+    <dt>Spread final</dt><dd>{{ '%.2f'|format(verdict.spread_final) }}</dd>
+    <dt>Control delta</dt>
+    <dd>
+      {{ '%.2f'|format(verdict.control_delta) if verdict.control_delta is not none else 'no control member' }}
+    </dd>
+    <dt>Cached</dt><dd>{{ 'yes' if verdict.cached else 'no' }}</dd>
+    <dt>Council</dt>
+    <dd><a href="{{ url_for('councils.detail', council_id=verdict.council_id) }}">{{ verdict.council_id }}</a></dd>
+  </dl>
+
+  {% if verdict.discussion_moved_people() %}
+    <p class="warn">
+      The discussion moved the members a long way. Agreement is not accuracy, so read the
+      transcript before you trust this level.
+    </p>
+  {% endif %}
+
+  <p class="reason">{{ verdict.reason }}</p>
+
+  {% if verdict.citations %}
+    <h3>Citations</h3>
+    <ul>
+      {% for citation in verdict.citations %}
+        <li><code>{{ citation.locator() }}</code> {{ citation.quote }}</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+
+  {% if verdict.recommendations %}
+    <h3>Recommendations</h3>
+    <ul>
+      {% for line in verdict.recommendations %}<li>{{ line }}</li>{% endfor %}
+    </ul>
+  {% endif %}
+
+  {% if verdict.dissents %}
+    <h3>Dissents</h3>
+    <ul>
+      {% for dissent in verdict.dissents %}
+        <li>{{ dissent.member_id }} picked level {{ dissent.level }}. {{ dissent.reason }}</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+
+  {% if verdict.exemption %}
+    <h3>Exemption</h3>
+    <p>
+      {{ verdict.exemption.approved_by }} approved it.
+      {{ verdict.exemption.reason }}
+      It lapses {{ verdict.exemption.until or 'never' }}.
+    </p>
+  {% endif %}
+</div>

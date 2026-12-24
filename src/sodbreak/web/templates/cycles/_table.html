@@ -1,0 +1,33 @@
+{# One line per cycle. The dashboard and the cycle list both include this. #}
+<table>
+  <thead>
+    <tr>
+      <th>Cycle</th>
+      <th>Status</th>
+      <th>Maturity</th>
+      <th>Issue</th>
+      <th>Stages</th>
+      <th>Started</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for cycle in cycles %}
+      <tr class="status-{{ cycle.status }}">
+        <td><a href="{{ url_for('cycles.detail', cycle_id=cycle.id) }}">{{ cycle.id }}</a></td>
+        <td>{{ cycle.status }}{% if cycle.dry_run %} <span class="tag">dry run</span>{% endif %}</td>
+        <td>{{ cycle.maturity }}</td>
+        <td>
+          {% if cycle.work_item_key %}
+            <a href="{{ url_for('work.detail', issue_key=cycle.work_item_key) }}">{{ cycle.work_item_key }}</a>
+          {% else %}
+            scheduled
+          {% endif %}
+        </td>
+        <td>{{ cycle.stages | length }}</td>
+        <td>{{ cycle.created_at or 'not started' }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="6">No cycle has run yet.</td></tr>
+    {% endfor %}
+  </tbody>
+</table>

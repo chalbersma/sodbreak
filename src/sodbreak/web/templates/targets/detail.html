@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}{{ target.id }}{% endblock %}
+{% block heading %}{{ target.title }}{% endblock %}
+
+{% block content %}
+  <p class="lead">{{ target.description }}</p>
+
+  <dl class="pairs">
+    <dt>Id</dt><dd><code>{{ target.id }}</code></dd>
+    <dt>Maturity</dt><dd>{{ target.maturity }}</dd>
+    <dt>Status</dt><dd>{{ target.status }}</dd>
+    <dt>Active now</dt><dd>{{ 'yes' if target.is_active(state.maturity) else 'no' }}</dd>
+    <dt>Edition</dt><dd>{{ target.edition or 'none' }}</dd>
+    <dt>Tags</dt><dd>{{ target.tags | join(', ') or 'none' }}</dd>
+  </dl>
+
+  <section>
+    <h2>Rubric</h2>
+    <p class="note">
+      A member picks a level and quotes the evidence that justifies it. It never picks a
+      number from 0 to 100, because a model calibrates an absolute scale badly.
+    </p>
+    <table>
+      <thead><tr><th>Level</th><th>Anchor</th></tr></thead>
+      <tbody>
+        {% for level, anchor in target.rubric.items() | sort %}
+          <tr class="{{ 'at-level' if verdict and verdict.level == level }}">
+            <td>{{ level }}</td>
+            <td>{{ anchor }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Evidence the pack builder gathers</h2>
+    <dl class="pairs">
+      <dt>Globs</dt><dd>{{ target.evidence.globs | join(', ') or 'none' }}</dd>
+      <dt>Greps</dt><dd>{{ target.evidence.greps | join(', ') or 'none' }}</dd>
+      <dt>Commands</dt><dd>{{ target.evidence.commands | join(', ') or 'none' }}</dd>
+    </dl>
+  </section>
+
+  <section>
+    <h2>Latest verdict</h2>
+    {% if verdict %}
+      {% include "councils/_verdict.html" %}
+    {% else %}
+      <p>No council has scored this target yet.</p>
+    {% endif %}
+  </section>
+
+  <section>
+    <h2>Guidance</h2>
+    <p class="note">
+      The body renders as plain text. A later phase may load a target from a repository
+      under development, and that content is not trusted.
+    </p>
+    <pre class="body">{{ target.body }}</pre>
+  </section>
+
+  {% if target.references %}
+    <section>
+      <h2>References</h2>
+      <ul>
+        {% for link in target.references %}
+          <li><a href="{{ link }}" rel="noopener noreferrer">{{ link }}</a></li>
+        {% endfor %}
+      </ul>
+    </section>
+  {% endif %}
+{% endblock %}

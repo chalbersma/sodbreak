@@ -1,0 +1,267 @@
+"""Guard the gitleaks configuration against a silent failure.
+
+The secret scanner is the only control that stops a credential from reaching the history. It
+fails quietly in three ways, and all three happened during the build.
+
+1. An unknown allowlist key gets dropped with no warning. ``matchCondition`` is the plausible
+   misspelling of ``condition``, and it turns a two part allowlist into a path only allowlist.
+   Every finding under ``tests/`` then disappears and the scan reports success.
+2. ``condition = "AND"`` holds in ``gitleaks git`` and in ``gitleaks protect``, and version
+   8.30.1 ignores it in ``gitleaks dir``. A path restricted allowlist is then strict in the
+   pre-commit hook and loose in ``make secrets``. So the configuration mixes no path rule with
+   a regex rule, and the tests below run both scan modes and require one verdict.
+3. A badly shaped fake key passes the scan, which reads as a broken hook. The default
+   ``aws-access-token`` rule needs the base32 alphabet and an entropy above 3.
+
+The first group of tests reads the configuration file. The second group runs the binary, so it
+skips when gitleaks is absent.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tomllib
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = REPO_ROOT / ".gitleaks.toml"
+
+#: The key is split so that no key shaped string sits in this file. gitleaks scans this file
+#: too, and a tracked literal would either trip the hook or need an allowlist entry.
+FAKE_KEY_ID = "AKIA" + "454ML6LG4TJFCZ4K"
+
+#: The allowlist key that joins a path rule to a regex rule.
+CONDITION_KEY = "condition"
+
+#: The misspelling that costs you the whole allowlist.
+BAD_CONDITION_KEY = "matchCondition"
+
+
+@pytest.fixture(scope="module")
+def config() -> dict:
+    """Parse the shipped gitleaks configuration.
+
+    :returns: The parsed TOML document.
+    """
+    return tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+@pytest.fixture(scope="module")
+def allowlists(config: dict) -> list[dict]:
+    """Return every top level allowlist block.
+
+    :param config: The parsed configuration.
+    :returns: The allowlist blocks, in file order.
+    """
+    return config["allowlists"]
+
+
+class TestTheConfiguration:
+    """Read the configuration file and check the shape of each block."""
+
+    def test_the_default_rules_stay_on(self, config: dict) -> None:
+        """Dropping the defaults would remove every provider rule at once."""
+        assert config["extend"]["useDefault"] is True
+
+    def test_the_custom_rules_are_present(self, config: dict) -> None:
+        """Three rules cover patterns the defaults miss."""
+        ids = {rule["id"] for rule in config["rules"]}
+        assert ids == {
+            "sodbreak-env-assignment",
+            "sodbreak-provider-key",
+            "sodbreak-atlassian-token",
+        }
+
+    def test_every_allowlist_states_a_reason(self, allowlists: list[dict]) -> None:
+        """An allowlist with no reason is how a real secret gets in."""
+        for entry in allowlists:
+            assert entry.get("description", "").strip()
+
+    def test_no_allowlist_uses_the_misspelled_condition_key(self, allowlists: list[dict]) -> None:
+        """An ignored key leaves the scan reporting success for the wrong reason."""
+        for entry in allowlists:
+            assert BAD_CONDITION_KEY not in entry
+
+    def test_no_allowlist_mixes_a_path_rule_with_a_regex_rule(self, allowlists: list[dict]) -> None:
+        """Two conditions in one block behave differently per scan mode.
+
+        The join needs ``condition = "AND"``, and ``gitleaks dir`` ignores that key in 8.30.1.
+        So a mixed block is strict in the hook and loose in ``make secrets``. Split the block
+        in two instead, or drop one of the two rules.
+        """
+        for entry in allowlists:
+            assert not ("paths" in entry and "regexes" in entry)
+
+    def test_a_two_part_allowlist_would_require_both_parts(self, allowlists: list[dict]) -> None:
+        """A guard for the day someone adds a mixed block anyway.
+
+        The previous test rejects a mixed block outright. If a later change needs one, the
+        join key has to be present and spelled correctly. This test keeps that requirement
+        attached to the file rather than to a commit message.
+        """
+        for entry in allowlists:
+            if "paths" in entry and "regexes" in entry:
+                assert entry.get(CONDITION_KEY) == "AND"
+
+    def test_no_allowlist_matches_a_whole_line(self, allowlists: list[dict]) -> None:
+        """The default target is the secret. A line target exempts far more than intended."""
+        for entry in allowlists:
+            assert entry.get("regexTarget", "secret") == "secret"
+
+    def test_the_word_allowlist_stands_alone(self, allowlists: list[dict]) -> None:
+        """The word list earns its narrowness from the match target, not from a path."""
+        word_lists = [
+            entry
+            for entry in allowlists
+            if any("changeme" in pattern for pattern in entry.get("regexes", []))
+        ]
+        assert len(word_lists) == 1
+        assert "paths" not in word_lists[0]
+
+
+def find_gitleaks() -> str | None:
+    """Find the gitleaks binary, past the mise shim.
+
+    ``shutil.which`` returns the mise shim, and that shim resolves no version when the working
+    directory sits outside the project. These tests run a scan from inside a scratch
+    directory, because an allowlist path rule anchors at the start and never matches an
+    absolute path. So they need the real binary rather than the shim.
+
+    :returns: An absolute path to the binary, or ``None`` when gitleaks is absent.
+    """
+    probe = subprocess.run(
+        ["mise", "which", "gitleaks"], cwd=REPO_ROOT, capture_output=True, text=True
+    )
+    if probe.returncode == 0 and probe.stdout.strip():
+        return probe.stdout.strip()
+    return shutil.which("gitleaks")
+
+
+GITLEAKS = find_gitleaks()
+
+requires_gitleaks = pytest.mark.skipif(
+    GITLEAKS is None, reason="gitleaks is not installed. mise install supplies it"
+)
+
+
+def run_gitleaks(arguments: list[str], cwd: Path) -> int:
+    """Run one gitleaks command and return its verdict.
+
+    A toolchain error also exits 1, which reads as a finding and so turns a broken run into a
+    passing negative test. This function rejects that outcome, by checking the output text as
+    well as the exit code.
+
+    :param arguments: The gitleaks arguments, with no binary name and no shared flags.
+    :param cwd: The working directory. An allowlist path rule resolves against it.
+    :returns: The exit code. 0 means clean and 1 means a finding.
+    """
+    command = [GITLEAKS, *arguments, "--config", str(CONFIG_PATH), "--redact", "--no-banner"]
+    result = subprocess.run(command, cwd=cwd, capture_output=True, text=True)
+    output = result.stdout + result.stderr
+    verdicts = ("leaks found", "no leaks found")
+    assert any(word in output for word in verdicts), f"gitleaks did not run:\n{output}"
+    assert result.returncode in (0, 1), f"gitleaks exited {result.returncode}:\n{output}"
+    return result.returncode
+
+
+def scan(directory: Path, path: str, text: str) -> int:
+    """Write one file in a throwaway repository and scan it in both modes.
+
+    Both modes have to agree. ``gitleaks protect`` backs the pre-commit hook. ``gitleaks dir``
+    backs the second pass in ``make secrets``, and it reads an allowlist differently. A mode
+    that reports clean while the other reports a finding is the failure this guards.
+
+    Both calls pass a relative path and run from the scratch repository. An allowlist path
+    rule anchors at the start, so an absolute path would match no rule and the check would
+    pass for the wrong reason.
+
+    :param directory: A directory that holds a git repository.
+    :param path: The path of the file, relative to the scratch repository root.
+    :param text: The content to write.
+    :returns: The shared verdict. 0 means clean and 1 means a finding.
+    """
+    target = directory / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    subprocess.run(["git", "add", path], cwd=directory, check=True, capture_output=True)
+    staged = run_gitleaks(["protect", "--staged"], cwd=directory)
+    on_disk = run_gitleaks(["dir", path], cwd=directory)
+    subprocess.run(["git", "rm", "--cached", "-q", path], cwd=directory, check=True)
+    target.unlink()
+    assert staged == on_disk, (
+        f"the two scan modes disagree on {path}: protect={staged} dir={on_disk}. "
+        "An allowlist that mixes a path rule with a regex rule causes this."
+    )
+    return staged
+
+
+@pytest.fixture
+def scratch_repo(tmp_path: Path) -> Path:
+    """Build an empty git repository under the temporary directory.
+
+    :param tmp_path: The pytest temporary directory.
+    :returns: The repository root.
+    """
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    return tmp_path
+
+
+@requires_gitleaks
+@pytest.mark.slow
+class TestTheScanner:
+    """Run the binary against a staged change and check the verdict."""
+
+    def test_a_key_in_a_source_file_is_a_finding(self, scratch_repo: Path) -> None:
+        """The baseline case. No allowlist touches a source path."""
+        assert scan(scratch_repo, "app/client.py", f"key_id = {FAKE_KEY_ID}\n") == 1
+
+    @pytest.mark.parametrize("path", ["tests/test_thing.py", "docs/guide.md"])
+    def test_a_key_in_a_fixture_path_is_still_a_finding(
+        self, scratch_repo: Path, path: str
+    ) -> None:
+        """This is the case the misspelled condition key let through."""
+        assert scan(scratch_repo, path, f"key_id = {FAKE_KEY_ID}\n") == 1
+
+    def test_the_standard_moto_key_is_allowed(self, scratch_repo: Path) -> None:
+        """A moto client needs a valid key shape, and this published one is the standard."""
+        published = "AKIA" + "IOSFODNN7EXAMPLE"
+        assert scan(scratch_repo, "tests/test_aws.py", f'KEY = "{published}"\n') == 0
+
+    def test_a_named_secret_variable_is_a_finding(self, scratch_repo: Path) -> None:
+        """The sodbreak-env-assignment rule covers a name the defaults miss."""
+        line = "SODBREAK_JIRA_TOKEN=" + "s3cr3t-value-here"
+        assert scan(scratch_repo, "config/local.sh", f"{line}\n") == 1
+
+    def test_a_provider_key_is_a_finding(self, scratch_repo: Path) -> None:
+        """The sodbreak-provider-key rule covers the four model providers."""
+        line = "ANTHROPIC_API_KEY=" + "sk-ant-not-telling-you"
+        assert scan(scratch_repo, "config/local.sh", f"{line}\n") == 1
+
+    def test_a_low_entropy_key_passes_and_that_is_expected(self, scratch_repo: Path) -> None:
+        """Documents the trap rather than the control.
+
+        The default rule carries an entropy floor. A key of 16 repeated characters scores 0,
+        so it passes. A person writing the negative test by hand reaches for exactly that
+        string, reads the clean scan, and concludes the hook is broken. It is not. The test
+        key is.
+        """
+        toothless = "AKIA" + "Q" * 16
+        assert scan(scratch_repo, "app/client.py", f"key_id = {toothless}\n") == 0
+
+    def test_compiled_bytecode_is_allowed(self, scratch_repo: Path) -> None:
+        """This file holds fake keys, and Python compiles it into bytecode.
+
+        The word allowlist exempts a key that names itself fake. A ``.pyc`` holds the key
+        bytes without the surrounding words, so ``gitleaks dir`` found three leaks in
+        ``tests/__pycache__`` after every test run and ``make secrets`` failed on a clean
+        tree. ``.gitignore`` covers ``__pycache__/``, so no bytecode reaches a commit.
+        """
+        path = "tests/__pycache__/test_thing.cpython-314.pyc"
+        assert scan(scratch_repo, path, f"key_id = {FAKE_KEY_ID}\n") == 0
+
+    def test_the_same_key_in_the_source_file_is_still_a_finding(self, scratch_repo: Path) -> None:
+        """The bytecode entry is a path rule, so it must not reach the source tree."""
+        assert scan(scratch_repo, "tests/test_thing.py", f"key_id = {FAKE_KEY_ID}\n") == 1

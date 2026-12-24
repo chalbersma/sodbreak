@@ -1,0 +1,60 @@
+@startuml
+' A sequence diagram, not a class diagram. PlantUML renders a sequence diagram without
+' graphviz, and mise does not package graphviz. See docs/conf.py.
+title One council scores one target
+
+participant "Cycle engine" as Engine
+participant "Evidence pack" as Pack
+participant "Member 1..n" as Members
+participant "Control member" as Control
+participant "President" as President
+database "Object store" as Blobs
+
+Engine -> Pack: build(target, workspace)
+note right of Pack
+  A read-only agent gathers it.
+  No Shell. No Coder.
+  One pack per council, built once.
+end note
+Pack --> Engine: pack + evidence_hash
+
+Engine -> Engine: cached verdict for this hash?
+alt hash matches the last verdict
+  Engine --> Engine: copy it forward, mark it cached
+  note right of Engine
+    A cached verdict never counts
+    toward a promotion streak.
+  end note
+else hash is new
+  Engine -> Members: round one brief
+  Engine -> Control: round one brief
+
+  Members --> Engine: ballot: rubric level + direction
+  Control --> Engine: ballot: rubric level + direction
+
+  Engine -> Blobs: log every ballot
+  Engine -> Engine: record spread_r1
+  note right of Engine
+    Measured before the discussion.
+    Discussion manufactures agreement,
+    and agreement is not accuracy.
+  end note
+
+  loop rounds - 1
+    Engine -> Members: the other ballots, with names removed
+    Members --> Engine: revised ballot + a reason
+    Engine -> Blobs: log every discussion turn
+  end
+
+  Engine -> Members: nominate a president
+  Members --> Engine: nominations
+  Engine -> President: write the rationale
+  President --> Engine: rationale + recommendations
+
+  Engine -> Engine: council_score = median of final ballots
+  Engine -> Engine: president_score recorded beside it
+  Engine -> Blobs: log the verdict and every dissent
+end
+
+Engine --> Engine: verdict
+@enduml

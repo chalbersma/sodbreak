@@ -1,0 +1,172 @@
+"""The cycle endpoints.
+
+One cycle runs Improve, Plan, Act, and Observe. Two of those four score the project, and
+they record separately. So every scoring read takes a ``stage`` argument rather than
+guessing which one the caller meant.
+
+The project endpoint sits here too, because a dashboard asks for the project and the
+newest cycles in one page load.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from flask.views import MethodView
+from flask_smorest import Blueprint, abort
+
+from sodbreak.web.api.args import CycleListArgs, StageArgs
+from sodbreak.web.api.schemas import (
+    BandSchema,
+    CycleSchema,
+    CycleSummarySchema,
+    PlanSchema,
+    ProjectStateSchema,
+    ScorecardSchema,
+    VerdictSchema,
+)
+from sodbreak.web.context import context
+
+if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
+    from sodbreak.models.council import Verdict
+    from sodbreak.models.cycle import Cycle
+    from sodbreak.models.score import ProjectState
+    from sodbreak.web.reader import MaturityBand
+
+__all__ = ["blp"]
+
+blp = Blueprint(
+    "cycles",
+    __name__,
+    description="One cycle runs Improve, Plan, Act, and Observe, in that order.",
+)
+
+
+def _cycle(cycle_id: str) -> Cycle:
+    """Read one cycle, or stop with a 404.
+
+    :param cycle_id: The cycle id.
+    :returns: The cycle.
+    """
+    found = context().reader.cycle(cycle_id)
+    if found is None:
+        abort(404, message=f"no cycle {cycle_id!r} is recorded")
+    return found
+
+
+@blp.route("/project")
+class ProjectResource(MethodView):
+    """Where the project stands."""
+
+    @blp.response(200, ProjectStateSchema)
+    def get(self) -> ProjectState:
+        """Read the project state.
+
+        A fresh install answers with maturity 1 and nothing scored, which is the truth
+        rather than an error.
+
+        :returns: The project state.
+        """
+        return context().reader.project()
+
+
+@blp.route("/project/bands")
+class BandList(MethodView):
+    """The project score, one maturity band at a time."""
+
+    @blp.response(200, BandSchema(many=True))
+    def get(self) -> list[MaturityBand]:
+        """Summarize the project one maturity band at a time.
+
+        A band rather than one average, because raising maturity activates new targets and
+        a new target starts low. One average would collapse right after a success.
+
+        :returns: One band per maturity value the library uses, lowest first.
+        """
+        ctx = context()
+        return ctx.reader.bands(ctx.registry)
+
+
+@blp.route("/cycles")
+class CycleList(MethodView):
+    """List the recorded cycles."""
+
+    @blp.arguments(CycleListArgs, location="query")
+    @blp.response(200, CycleSummarySchema(many=True))
+    def get(self, args: dict[str, Any]) -> list[Cycle]:
+        """List cycles, newest first.
+
+        The response holds no stage record. Read one cycle to get those, because four
+        stage records per row would cost one query per row.
+
+        :param args: The query arguments.
+        :returns: The cycles, newest first.
+        """
+        return context().reader.cycles(status=args.get("status"), limit=args["limit"])
+
+
+@blp.route("/cycles/<cycle_id>")
+class CycleDetail(MethodView):
+    """One cycle, with its stage records."""
+
+    @blp.response(200, CycleSchema)
+    def get(self, cycle_id: str) -> Cycle:
+        """Read one cycle in full.
+
+        :param cycle_id: The cycle id.
+        :returns: The cycle.
+        """
+        return _cycle(cycle_id)
+
+
+@blp.route("/cycles/<cycle_id>/scorecard")
+class CycleScorecard(MethodView):
+    """The scorecard of one scoring stage."""
+
+    @blp.arguments(StageArgs, location="query")
+    @blp.response(200, ScorecardSchema)
+    def get(self, args: dict[str, Any], cycle_id: str) -> Any:
+        """Build the scorecard from the recorded verdicts.
+
+        :param args: The query arguments.
+        :param cycle_id: The cycle id.
+        :returns: The scorecard.
+        """
+        cycle = _cycle(cycle_id)
+        found = context().reader.scorecard(cycle, args["stage"])
+        if found is None:
+            abort(404, message=f"the {args['stage']} stage of {cycle_id!r} recorded no verdict")
+        return found
+
+
+@blp.route("/cycles/<cycle_id>/verdicts")
+class CycleVerdicts(MethodView):
+    """Every verdict one scoring stage wrote."""
+
+    @blp.arguments(StageArgs, location="query")
+    @blp.response(200, VerdictSchema(many=True))
+    def get(self, args: dict[str, Any], cycle_id: str) -> list[Verdict]:
+        """Read the verdicts of one scoring stage.
+
+        :param args: The query arguments.
+        :param cycle_id: The cycle id.
+        :returns: The verdicts, in target id order.
+        """
+        return context().reader.verdicts(cycle_id, args["stage"])
+
+
+@blp.route("/cycles/<cycle_id>/plan")
+class CyclePlan(MethodView):
+    """The plan the meta council wrote."""
+
+    @blp.response(200, PlanSchema)
+    def get(self, cycle_id: str) -> Any:
+        """Read the plan of one cycle.
+
+        :param cycle_id: The cycle id.
+        :returns: The plan.
+        """
+        found = context().reader.plan(cycle_id)
+        if found is None:
+            abort(404, message=f"the Plan stage of {cycle_id!r} recorded no plan")
+        return found

@@ -1,0 +1,242 @@
+# The local sodbreak stack.
+#
+#   docker compose up -d --build     start everything
+#   docker compose logs -f web       follow one service
+#   docker compose down              stop, and keep the data
+#   docker compose down -v           stop, and discard the data
+#
+# Five services run. DynamoDB Local holds the records, SeaweedFS holds the transcripts, a
+# one shot job creates the table and the bucket, and then the web process and the worker
+# start.
+#
+# ## No secret appears in this file
+#
+# Every credential arrives as `${NAME:-}`, which reads your shell environment. direnv exports
+# those values from `.envrc`, and git ignores that file. So a value never lands in a tracked
+# file, and the gitleaks hook has nothing to find. An unset variable becomes an empty string
+# rather than a build error, because the stores need no model credential at all.
+#
+# ## The AWS credentials below are not secrets
+#
+# DynamoDB Local and SeaweedFS accept any key. The values are literal and deliberate. boto3
+# refuses to sign a request with no credential, so an empty value would fail before it
+# reached either service.
+
+name: sodbreak
+
+services:
+  # -------------------------------------------------------------------------------------
+  # The record store.
+  #
+  # Three arguments matter and none is optional.
+  #
+  # `-sharedDb` makes every client share one database file. Without it the file name
+  # includes the access key and the region, so a changed key silently opens an empty
+  # database and every record appears to vanish.
+  #
+  # `-dbPath ./data` resolves against the working directory, which is why the volume mounts
+  # at /home/dynamodblocal/data rather than somewhere tidier.
+  #
+  # `-disableTelemetry` keeps a local run from reporting to AWS.
+  #
+  # ## Why this one service runs as root
+  #
+  # The image has no /home/dynamodblocal/data directory, so Docker creates the volume mount
+  # point itself and owns it as root. The image runs as uid 1000, which then cannot create
+  # its SQLite file. The error is `SQLiteException: [14] unable to open database file`,
+  # repeated every three seconds, and the port stays open the whole time. So a client sees a
+  # hang rather than a refusal.
+  #
+  # Root inside this container buys nothing. It holds no credential, it accepts any key, and
+  # its port binds to the host loopback. The alternative is a derived image that creates one
+  # directory, which is more moving parts for the same result.
+  # -------------------------------------------------------------------------------------
+  dynamodb:
+    image: amazon/dynamodb-local:3.3.2
+    user: root
+    working_dir: /home/dynamodblocal
+    command: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-dbPath", "./data", "-disableTelemetry"]
+    ports:
+      # 8001 on the host, because the web process already answers on 8000.
+      - "127.0.0.1:8001:8000"
+    volumes:
+      - dynamodb-data:/home/dynamodblocal/data
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------------------
+  # The blob store. It holds one JSON Lines transcript per council, and one patch per plan
+  # step.
+  #
+  # ## Why this is not MinIO
+  #
+  # MinIO now gates its container image behind a registry login, on Docker Hub and on
+  # quay.io. A stack that needs a login is not a stack you can start from a clean clone. So
+  # this service runs SeaweedFS, which is public and maintained.
+  #
+  # `server -s3` starts four components in one container: a master, a volume server, a
+  # filer, and the S3 gateway. Startup takes about 40 seconds, which is why `storage-init`
+  # below retries rather than probes.
+  # -------------------------------------------------------------------------------------
+  seaweedfs:
+    image: chrislusf/seaweedfs:3.97
+    command: ["server", "-s3", "-dir=/data"]
+    ports:
+      # The S3 API. boto3 talks to this one.
+      - "127.0.0.1:8333:8333"
+      # The filer browser, for reading a stored transcript by hand.
+      - "127.0.0.1:8888:8888"
+    volumes:
+      - seaweedfs-data:/data
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------------------
+  # Create the table, the status index, and the bucket. It runs once and exits.
+  #
+  # The retry loop replaces a health check on the two services above. Neither image carries
+  # a predictable probe binary, so the loop asks the real question instead: can sodbreak
+  # reach both stores? `storage init` creates nothing that already exists, so a repeat run
+  # is safe.
+  #
+  # It requests no point in time recovery and no tagging, and DynamoDB Local supports
+  # neither. That is why the same command works locally and against real AWS.
+  # -------------------------------------------------------------------------------------
+  storage-init:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: web
+    image: sodbreak:local
+    depends_on:
+      - dynamodb
+      - seaweedfs
+    environment: &store_env
+      SODBREAK_STORAGE_BACKEND: dynamo
+      # These two variables are the whole local switch. The application never passes
+      # endpoint_url to boto3, so the identical code reaches real AWS with these unset.
+      AWS_ENDPOINT_URL_DYNAMODB: http://dynamodb:8000
+      AWS_ENDPOINT_URL_S3: http://seaweedfs:8333
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: sodbreaklocal
+      AWS_SECRET_ACCESS_KEY: sodbreaklocal
+    # `timeout 20` bounds each attempt. Without it one attempt can hang for the whole boto3
+    # retry schedule, the loop never reaches its second pass, and the service sits in Up for
+    # as long as you leave it. A bounded attempt turns that into a visible retry count.
+    command:
+      - sh
+      - -c
+      - |
+        for attempt in $$(seq 1 40); do
+          if timeout 20 sodbreak storage init --text-logs; then
+            echo "storage ready after attempt $$attempt"
+            exit 0
+          fi
+          echo "waiting for the stores, attempt $$attempt"
+          sleep 2
+        done
+        echo "the stores never answered" >&2
+        exit 1
+    # This service builds the web target, which carries a health check against port 8000.
+    # It serves no port, so that check can only report unhealthy. Turn it off here.
+    healthcheck:
+      disable: true
+    restart: "no"
+
+  # -------------------------------------------------------------------------------------
+  # The dashboard and the read-only JSON API, on http://127.0.0.1:8000
+  #
+  # `sodbreak serve` binds 127.0.0.1 by default, which refuses a connection from outside the
+  # container. gunicorn binds 0.0.0.0 in the image CMD instead, and the published port stays
+  # bound to the host loopback, so nothing on your network reaches it.
+  # -------------------------------------------------------------------------------------
+  web:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: web
+    image: sodbreak:local
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *store_env
+      SODBREAK_WEB_HOST: 0.0.0.0
+      SODBREAK_LOGS_JSON_OUTPUT: "false"
+      # Flask signs the session cookie and the CSRF token with this. Blank, each gunicorn
+      # worker generates its own, and a form opened before a restart reports itself stale.
+      # Set it in `.envrc` to keep a session across a restart. Note that `:-` sends an empty
+      # string rather than nothing, so `web/app.py` treats a blank value as absent.
+      SODBREAK_WEB_SECRET_KEY: ${SODBREAK_WEB_SECRET_KEY:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------------------
+  # The queue poller. It claims a Jira issue and runs one cycle against it.
+  #
+  # ## This service mounts the Docker socket, and that grants control of your host
+  #
+  # The Act stage starts a sandbox container per run, and `DockerContainer` does that by
+  # running the `docker` executable. So the worker needs the socket. A process that reaches
+  # the socket can start a privileged container, so it holds root on the host in practice.
+  #
+  # The sandbox exists because the harness documentation says its own allowlists are best
+  # effort and not a security boundary. Mounting the socket here works against that reason,
+  # and this comment records the choice rather than hiding it.
+  #
+  # To avoid it, delete this service and run `sodbreak worker` on your host instead. Act then
+  # reaches your daemon directly, which is the shape the plan describes.
+  #
+  # ## Why the paths below repeat ${PWD}
+  #
+  # The sandbox mount is `--volume <root>:/work`, and the host daemon resolves `<root>`. The
+  # worker runs in a container, so a path such as /app/var means nothing to the daemon and it
+  # would mount an empty directory. Binding the host path at the identical path inside the
+  # container makes the two agree. Compose reads ${PWD} from your shell.
+  # -------------------------------------------------------------------------------------
+  worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: worker
+    image: sodbreak-worker:local
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    working_dir: ${PWD}
+    environment:
+      <<: *store_env
+      SODBREAK_LOGS_JSON_OUTPUT: "false"
+      SODBREAK_ACT_SANDBOX: docker
+      # The mirror and the worktree need one path that both the worker and the host daemon
+      # read the same way. See the note above.
+      SODBREAK_FORGE_MIRROR_ROOT: ${PWD}/var/mirrors
+      SODBREAK_FORGE_WORKTREE_ROOT: ${PWD}/var/worktrees
+      # Every credential below comes from your shell, which direnv fills from .envrc.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      FIREWORKS_API_KEY: ${FIREWORKS_API_KEY:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
+      OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}
+      LITELLM_API_BASE: ${LITELLM_API_BASE:-}
+      LITELLM_API_KEY: ${LITELLM_API_KEY:-}
+      SODBREAK_JIRA_URL: ${SODBREAK_JIRA_URL:-}
+      SODBREAK_JIRA_USER: ${SODBREAK_JIRA_USER:-}
+      SODBREAK_JIRA_TOKEN: ${SODBREAK_JIRA_TOKEN:-}
+      SODBREAK_FORGE_KIND: ${SODBREAK_FORGE_KIND:-github}
+      SODBREAK_FORGE_ORG: ${SODBREAK_FORGE_ORG:-}
+      SODBREAK_FORGE_REPO: ${SODBREAK_FORGE_REPO:-}
+      SODBREAK_FORGE_REPO_URL: ${SODBREAK_FORGE_REPO_URL:-}
+      SODBREAK_GITHUB_TOKEN: ${SODBREAK_GITHUB_TOKEN:-}
+      SODBREAK_BITBUCKET_TOKEN: ${SODBREAK_BITBUCKET_TOKEN:-}
+    volumes:
+      - ${PWD}/var:${PWD}/var
+      - /var/run/docker.sock:/var/run/docker.sock
+    # Three tries, then stop. `unless-stopped` here produces a log loop, because a worker
+    # with no Jira site refuses to start and exits 2. That refusal is correct, and the stack
+    # starts with no Jira site at all. So the policy stops rather than retries, and the one
+    # line explaining why stays readable in `make stack-logs`.
+    restart: on-failure:3
+
+volumes:
+  dynamodb-data:
+  seaweedfs-data:

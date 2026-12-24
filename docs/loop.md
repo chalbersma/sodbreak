@@ -1,0 +1,280 @@
+# The cycle loop
+
+One cycle runs four stages in order. Improve scores the project. Plan writes the work. Act
+does the work. Observe scores the project again.
+
+This page says how the loop runs one cycle. [Councils](councils.md) says how a stage reaches
+a score. [The Act stage](act.md) says how a model gets tools, and why the gate around them
+is built the way it is.
+
+```{mermaid} diags/cycle-loop.mmd
+```
+
+## The module map
+
+Read the modules in this order.
+
+`loop.engine`
+: Walks the stages and owns every record. One state machine, in one place.
+
+`loop.stages`
+: Holds what each stage does. A stage reads a context and returns an outcome.
+
+`loop.budget`
+: Holds the ceilings. A loop with no spend limit is not a loop a person can leave alone.
+
+`forges.workspace`
+: Owns every git operation. One bare mirror per repository, one worktree per issue.
+
+`forges.base`
+: The pull request contract, plus the branch guard that makes the human gate real.
+
+`jira.queue`
+: A JQL query in front, a lease behind.
+
+`jira.feedback`
+: Carries a question to a person, and reads the answer back.
+
+`worker.runner`
+: The polling loop. It claims one issue, runs one cycle, and reports the outcome.
+
+## The engine owns the order, and the stages own the work
+
+`CycleEngine` holds no stage logic. A stage holds no ordering and writes no cycle record.
+The seam between them is two small types.
+
+`StageContext`
+: What a stage reads. The cycle, the settings, the targets, the stores, the workspace, and
+  the shared `CycleState` that carries the scorecard and the plan between stages.
+
+`StageOutcome`
+: What a stage reports. A status, a summary, the usage, the blob keys, and an error.
+
+So a test runs one stage alone, and the engine holds one state machine rather than four.
+`runner_for` maps a stage name onto its runner, and a test replaces that one callable.
+
+## Five rules the engine follows
+
+Each rule answers a question a reader will have.
+
+1. **The engine stops at the first failure.** A plan written from a scorecard that never
+   arrived is worse than no plan.
+2. **A blocked stage parks the cycle rather than failing it.** The Act record stays
+   `running`, and `Cycle.next_stage` counts only `done` and `skipped` as finished. So a
+   resumed cycle returns to Act.
+3. **A stage record appends, and never replaces.** `CycleBudget.from_cycle` counts the Act
+   attempts by counting the Act records. A replaced record would reset that count, and the
+   cycle could retry Act forever.
+4. **The engine charges the budget, and the stages do not.** One place charges, so nothing
+   is counted twice. A stage that runs alone in a test spends nothing.
+5. **The workspace survives a failed cycle.** The working tree is the only evidence of what
+   the agent did. The engine removes a worktree only when `remove_workspace` is set and the
+   cycle finished.
+
+## Improve and Observe share one class
+
+Both stages score the project against the active targets. `ScoringStage` holds the work, and
+the two subclasses hold the difference. Improve writes the target state records. Observe
+compares the two scorecards and settles the maturity proposal.
+
+One detail matters for the records. A council id is built from the cycle id and the target
+id, so Improve and Observe would collide on both. Observe therefore scores under
+`<cycle id>-observe`, and the two runs keep separate records and separate blobs.
+
+```python
+scoring_cycle_id("cy-20261208", Stage.IMPROVE)  # "cy-20261208"
+scoring_cycle_id("cy-20261208", Stage.OBSERVE)  # "cy-20261208-observe"
+```
+
+The verdict cache turns off for one case. A cached verdict rests on no fresh judgment, so it
+cannot support a promotion. `needs_fresh_scoring` reads the project state, and the engine
+drops the cache for the Observe stage of a cycle that could complete a promotion streak.
+
+## Platform code commits, so the trailers are guaranteed
+
+The agent leaves its change uncommitted. `commit_subject` builds the subject from the plan,
+`commit_message` adds the three trailers, and `WorkspaceManager.commit` writes them.
+
+```
+feat(api): require authentication on the cycle endpoints
+
+Advances: api-authn-authz, owasp-a01-access-control
+Plan-Step: step-3, step-4
+Jira: SOD-412
+```
+
+A model that wrote its own message would get the format right most of the time. Most of the
+time is not an audit trail. A reviewer reading a diff finds the plan step that asked for it,
+the target it advances, and the issue that paid for it, on every commit.
+
+`WorkspaceManager.commit` also disables the target repository's git hooks for that one call.
+A cloned repository's own `pre-commit` hook would otherwise run inside the loop, and a
+failing hook would read as a sodbreak failure.
+
+## The budget, in two layers
+
+The two layers do not overlap.
+
+pydantic-ai owns one run
+: `UsageLimits` stops a single agent run on requests, tool calls, tokens, or dollars. The
+  provider enforces it, so nothing in sodbreak counts a token by hand.
+
+sodbreak owns the cycle
+: A cycle makes many runs, and no single `UsageLimits` sees the total. `CycleBudget` adds up
+  what the stages reported, and it refuses to start another run once a cycle ceiling is
+  reached.
+
+The second layer feeds the first. `CycleBudget.act_limits` passes the smaller of the per run
+ceiling and what the cycle has left. So the last Act run of an expensive cycle gets a tight
+limit rather than a full one.
+
+One harness default bites, so this module always sets it. `UsageLimits.request_limit` is 50
+even when a caller passes nothing. A council of five members over two rounds plus an
+election is already close to that number.
+
+## One bare mirror, one worktree per issue
+
+Every issue needs its own working tree, its own index, and its own branch. A full clone per
+issue gives that, and it re-downloads the whole history every time.
+
+`WorkspaceManager` keeps one bare mirror at `<mirror_root>/<kind>/<org>/<repo>.git` and runs
+`git worktree add` for each issue. The isolation is identical, the setup takes seconds, and
+the history is stored once.
+
+Four details carry that design.
+
+1. **The mirror is bare with a remote tracking refspec, not `--mirror`.** A `--mirror` clone
+   fetches `+refs/*:refs/*`, so a prune would delete every local branch the remote does not
+   have. That set is exactly the work branches. The refspec here is
+   `+refs/heads/*:refs/remotes/origin/*`, so a prune touches only the remote refs.
+2. **Garbage collection runs in one place.** Worktrees of one mirror share the object store.
+   `gc.auto` is 0 on the mirror, and `collect_garbage` is the only caller. Run it under the
+   lease the work queue already holds.
+3. **The token never reaches a command line or a config file.** A credential helper echoes
+   the value of one environment variable. A token in a URL would land in `.git/config` and
+   in `ps` output.
+4. **The agent never pushes.** `WorkspaceManager.push` is platform code, and it calls
+   `guard_branch` first. The default branch is refused by name.
+
+The harness writes scratch files to `.pydantic-ai-harness/` inside the working directory.
+`exclude_scratch` appends that path to `.git/info/exclude` right after the worktree appears.
+The cloned repository's own `.gitignore` stays untouched, because the loop must not commit a
+change it did not plan.
+
+## The forge contract covers the API only
+
+`Forge` is a `typing.Protocol` with three methods: open a pull request, read one, and
+comment on one. `forge_for` picks the implementation from `forge.kind`.
+
+The contract holds no `clone`, no `create_branch`, and no `push`. Those three are git rather
+than a forge API, and both forges speak the same git. Two copies of one `git clone` call
+would drift.
+
+`BitbucketForge` covers Cloud and Data Center in one class, because the difference is
+mechanical: the path prefix, the request body, and the response field names.
+
+## The work queue, and the lease
+
+Jira owns what the work is. The record store owns who is working on it. A Jira status is a
+board owner's label, and a lease is a concurrency primitive, so the two stay apart. sodbreak
+writes no Jira status.
+
+Two workers reading one JQL query see one issue, so something has to break the tie.
+`WorkQueue.claim` breaks it with a compare-and-set write through
+`RecordStore.put_if_unchanged`. The loser gets `False` back and moves to the next issue. No
+lock service is involved.
+
+A lease carries an expiry, so a crashed worker releases its issue. A long Act run outlives
+one lease period, so `WorkQueue.renew` extends the claim rather than reacquiring it.
+Reacquiring would open a window for a second worker.
+
+`WorkQueue.refresh` never overwrites the sodbreak status or the lease of an issue it already
+knows. A refresh updates the text, the labels, and the Jira status only. Otherwise every
+poll would drop a live lease.
+
+## The question queue, with two doors
+
+Two things raise a question. A stage may need an answer it cannot derive from the issue text.
+The Act stage may hit an approval gate, because the harness raises `ApprovalRequired` for a
+command on its ask list. Both land in one queue.
+
+An answer arrives through either of two doors. The web UI writes it onto the question record.
+A person who prefers Jira writes a comment instead, and `FeedbackChannel.poll` reads it.
+
+Matching a comment to a question needs a marker that survives a quote and a reply. So the
+posted comment carries `[sodbreak:<question id>]` and states the exact reply format. The
+poller matches on the question id rather than on the comment order.
+
+A question may carry an expiry. Past that moment `FeedbackChannel.expire` turns it into a
+denial, so a worker never blocks forever on a question nobody read.
+
+## The worker
+
+The worker holds three jobs. It claims one issue, it runs one cycle against that issue, and
+it reports the outcome back to the queue. Every collaborator arrives already built, so the
+loop holds no construction logic and no stage logic.
+
+Four behaviours are decisions rather than details.
+
+1. **A blocked issue keeps its lease.** A blocked cycle waits on a person. A released lease
+   would make the issue claimable at once, and the worker would re-claim it and block again
+   on the next poll. The lease expiry doubles as the retry delay.
+2. **A failed cycle releases the lease.** `WorkItem.is_claimable` refuses a `done` item and
+   a `failed` one, so the release returns the record to a clean state without feeding the
+   item back into the queue.
+3. **A long run renews the lease.** The worker renews in the background while a cycle runs.
+   `worker.heartbeat_fraction` sets the interval, as a share of `jira.lease_seconds`.
+4. **One bad cycle does not stop the worker.** The engine catches a failing stage. It does
+   not catch a failure before the first stage, such as git refusing to create the worktree.
+   The loop catches that, marks the item failed, and polls again.
+
+## Run one cycle
+
+A dry run walks the whole path and calls no model. The workspace is created, the plan is
+read, a file changes, a commit lands on the work branch, and the diff reaches the blob store.
+
+```console
+$ sodbreak cycle run --models test --dry-run --no-git --store
+```
+
+Three flags make a first run safe. `--models test` selects pydantic-ai `TestModel`, so no
+key is needed and no socket opens. `--dry-run` pushes nothing and opens no pull request.
+`--no-git` reads the tree in place and commits nothing, which suits a tree that is not a git
+repository. Drop `--no-git` to exercise the worktree, the commit, and the trailers.
+
+Read the result two ways.
+
+```console
+$ sodbreak cycle show --cycle cy-20261208-120000
+$ sodbreak cycle report --cycle cy-20261208-120000 --format sarif --out findings.sarif
+```
+
+`report` reads the stored verdicts rather than running a stage again. `--observe` reads the
+second scorecard. `--strict` turns a blocking failure into exit code 3, which suits a CI
+job. The SARIF document loads into GitHub code scanning and into Bitbucket, so the findings
+land in the pull request the cycle opened.
+
+## Run the worker
+
+```console
+$ sodbreak worker --once --max-cycles 1 --dry-run
+```
+
+The worker needs a Jira site, so it refuses rather than polling nothing when `jira.url` is
+empty. `--once` stops on the first empty poll. `--max-cycles` and `--max-polls` bound a
+first run. The worker refuses an approval request rather than deferring it, because nobody
+watches an unattended run.
+
+## Where the records land
+
+| PK | SK | Written by |
+| --- | --- | --- |
+| `PROJECT#<id>` | `META` | the engine, once per cycle |
+| `PROJECT#<id>` | `TARGET#<target id>` | the Improve stage |
+| `CYCLE#<cycle id>` | `META` | the engine, on every stage boundary |
+| `CYCLE#<cycle id>` | `STAGE#<n>#<stage>` | the engine, appended |
+| `CYCLE#<cycle id>` | `VERDICT#<target id>` | the scoring stages |
+| `WORK#<issue key>` | `META` | the queue |
+| `WORK#<issue key>` | `QUESTION#<id>` | the feedback channel |
+
+See [storage](storage.md) for the key design and the status index.

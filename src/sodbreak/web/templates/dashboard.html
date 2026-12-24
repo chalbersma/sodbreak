@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block title %}Dashboard{% endblock %}
+{% block heading %}Maturity {{ state.maturity }}{% endblock %}
+
+{% block content %}
+  <p class="lead">
+    The table plots one row per maturity band. It plots no project average on purpose.
+    Raising maturity activates new targets, and a new target starts low, so one average
+    would drop right after a success.
+  </p>
+
+  {% if proposal %}
+    <section class="card proposal">
+      <h2>A maturity change waits on you</h2>
+      <p>
+        The loop proposes <strong>{{ proposal.move }}</strong> from maturity
+        {{ proposal.from_maturity }} to {{ proposal.to_maturity }}.
+      </p>
+      <p class="reason">{{ proposal.reason }}</p>
+      <p class="note">
+        Cycle {{ proposal.cycle_id }} raised it. A promotion activates the targets of the
+        new band, and those start low. That drop is expected and it is not a regression.
+      </p>
+      <form method="post" action="{{ url_for('dashboard.decide') }}">
+        {{ form.hidden_tag() }}
+        {{ form.confirm(class="button primary") }}
+        {{ form.reject(class="button") }}
+      </form>
+    </section>
+  {% endif %}
+
+  <section>
+    <h2>Bands</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Maturity</th>
+          <th>Targets</th>
+          <th>Scored</th>
+          <th>Passing at level {{ pass_level }}</th>
+          <th>Mean score</th>
+          <th>Active</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for band in bands %}
+          <tr class="{{ 'active' if band.active else 'inactive' }}">
+            <td><a href="{{ url_for('targets.index', maturity=band.maturity) }}">{{ band.maturity }}</a></td>
+            <td>{{ band.targets }}</td>
+            <td>{{ band.scored }}</td>
+            <td>{{ band.passing }}</td>
+            <td>{{ '%.1f'|format(band.mean_score) }}</td>
+            <td>{{ 'yes' if band.active else 'no' }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="6">The target library loaded nothing.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Streaks</h2>
+    <dl class="pairs">
+      <dt>Passing streak</dt><dd>{{ state.passing_streak }}</dd>
+      <dt>Failing streak</dt><dd>{{ state.failing_streak }}</dd>
+      <dt>Last quorum</dt><dd>{{ '%.2f'|format(state.last_quorum) }}</dd>
+      <dt>Last cycle</dt>
+      <dd>
+        {% if state.last_cycle_id %}
+          <a href="{{ url_for('cycles.detail', cycle_id=state.last_cycle_id) }}">{{ state.last_cycle_id }}</a>
+        {% else %}
+          none yet
+        {% endif %}
+      </dd>
+    </dl>
+  </section>
+
+  <section>
+    <h2>Recent cycles</h2>
+    {% include "cycles/_table.html" %}
+  </section>
+
+  <section>
+    <h2>Open questions</h2>
+    {% include "questions/_table.html" %}
+  </section>
+{% endblock %}

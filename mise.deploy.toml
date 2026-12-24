@@ -1,0 +1,12 @@
+# The tools `make cluster-up` and `make deploy-local` need, on top of mise.toml. Load both with
+# MISE_ENV=deploy. These are absent from mise.toml on purpose: a developer who only runs tests
+# needs none of them, because moto mocks AWS in process and TestModel replaces every model call.
+[tools]
+# 4.3.3 carries security fixes that 4.3.1 lacks. The chart declares apiVersion v2, which Helm 4 reads.
+helm = "4.3.3"
+kubectl = "1.37"
+# Creates the local Kubernetes cluster. There is no compose file: the chart is the only stack
+# definition, so a service cannot exist in one place and not the other.
+k3d = "latest"
+awscli = "latest"
+yq = "latest"

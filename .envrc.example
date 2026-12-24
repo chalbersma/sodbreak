@@ -1,0 +1,110 @@
+# Every environment variable sodbreak reads. Copy this file to .envrc and fill in the values.
+#
+#   cp .envrc.example .envrc && direnv allow
+#
+# git ignores .envrc. Never commit it, and never copy a value out of it into a tracked file.
+# A gitleaks pre-commit hook scans staged changes, so a pasted credential fails the commit.
+#
+# This file holds names only. Every value below is empty on purpose.
+#
+# ## One underscore or two
+#
+# A nested setting accepts both. SODBREAK_JIRA_URL and SODBREAK_JIRA__URL both set the Jira
+# site. pydantic-settings wants the double underscore, and this file uses the single one
+# because it is easier to type and easier to read. sodbreak.config resolves the single form
+# against the real field names, so a name holding an underscore works too, such as
+# SODBREAK_FORGE_BASE_URL.
+#
+# One setting still needs the double underscore. SODBREAK_COUNCIL__DEFAULT__MEMBERS holds a
+# council name in the middle of the path, and a council name is data rather than a field.
+#
+# A misspelled name is still dropped in silence. Run `sodbreak config show` to read back
+# what the process actually resolved.
+
+# ---------------------------------------------------------------------------------------
+# Model providers. These carry no SODBREAK_ prefix, because pydantic-ai names them.
+# Set only the ones your [models] table uses. Run `sodbreak llm check` to confirm the set.
+# `sodbreak llm list` prints every backend and the variable behind each credential.
+# ---------------------------------------------------------------------------------------
+# pydantic-ai reads these two itself.
+export ANTHROPIC_API_KEY=
+export FIREWORKS_API_KEY=
+
+# A self hosted Ollama server, for the `ollama:` model prefix. The URL has no default, so
+# the provider raises without it. The key is optional, because a local server needs none.
+export OLLAMA_BASE_URL=
+export OLLAMA_API_KEY=
+
+# A self hosted LiteLLM gateway, for the `litellm:` model prefix. Set the URL whenever a
+# role uses that prefix. LiteLLMProvider reads no variable of its own and its base URL
+# defaults to the OpenAI API, so an unset gateway does not fail. It sends your evidence
+# pack to OpenAI instead. sodbreak.llm.providers reads these two and passes them to the
+# provider, which is why the variable names work at all.
+export LITELLM_API_BASE=
+export LITELLM_API_KEY=
+
+# AWS Bedrock, for the `bedrock:` model prefix. With no bearer token this signs through the
+# ordinary boto3 chain, so AWS_PROFILE and EKS Pod Identity both work with nothing set here.
+export AWS_BEARER_TOKEN_BEDROCK=
+
+# A backend the [providers] section of config/sodbreak.toml declares. The entry key sets
+# the variable names. An entry named vllm reads VLLM_BASE_URL, and the endpoint variable
+# beats the base_url the file supplies. The credential variable is whatever api_key_var
+# names, so pick a name and export it here. Nothing is exported below, because the shipped
+# configuration declares no such backend.
+# export VLLM_BASE_URL=
+# export VLLM_API_KEY=
+
+# ---------------------------------------------------------------------------------------
+# Jira. The work queue reads a JQL query, so the account needs browse and comment rights
+# on the project only.
+# ---------------------------------------------------------------------------------------
+export SODBREAK_JIRA_URL=
+export SODBREAK_JIRA_USER=
+export SODBREAK_JIRA_TOKEN=
+
+# ---------------------------------------------------------------------------------------
+# The git forge. Set the token for the forge you use. The token needs permission to push a
+# branch and to open a pull request. It must not need merge rights: a human reviews and
+# merges every pull request sodbreak opens.
+# ---------------------------------------------------------------------------------------
+export SODBREAK_FORGE_KIND=
+export SODBREAK_FORGE_ORG=
+export SODBREAK_FORGE_REPO=
+export SODBREAK_GITHUB_TOKEN=
+export SODBREAK_BITBUCKET_TOKEN=
+# Bitbucket Data Center needs its base URL. Bitbucket Cloud and GitHub do not.
+export SODBREAK_FORGE_BASE_URL=
+# What git clones. Leave it empty to derive an HTTPS URL from the kind, org, and repo.
+# Point it at a local path to run a cycle against a scratch repository.
+export SODBREAK_FORGE_REPO_URL=
+
+# ---------------------------------------------------------------------------------------
+# The web application. Flask signs its session cookie and its CSRF token with this key.
+# Generate one with: python -c 'import secrets; print(secrets.token_urlsafe(48))'
+# ---------------------------------------------------------------------------------------
+export SODBREAK_WEB_SECRET_KEY=
+
+# ---------------------------------------------------------------------------------------
+# AWS. Leave the endpoint variables unset in the cloud. boto3 then reaches real AWS.
+# Set them to point at DynamoDB Local and SeaweedFS instead. The application code never
+# passes endpoint_url, so these two variables are the whole local and cloud switch.
+# `make stack-up` sets both inside the containers, so a host shell needs them only for
+# `make dev`.
+# ---------------------------------------------------------------------------------------
+export AWS_REGION=
+export AWS_PROFILE=
+# export AWS_ENDPOINT_URL_DYNAMODB=http://localhost:8001
+# export AWS_ENDPOINT_URL_S3=http://localhost:8333
+
+# ---------------------------------------------------------------------------------------
+# sodbreak itself. Every key in config/sodbreak.toml has a variable. These are the ones
+# worth overriding per developer.
+# ---------------------------------------------------------------------------------------
+# export SODBREAK_CONFIG_FILE=config/sodbreak.toml
+# export SODBREAK_PROJECT_ID=sodbreak
+# export SODBREAK_PROJECT_MATURITY=1
+# export SODBREAK_COUNCIL__DEFAULT__MEMBERS=5
+# export SODBREAK_ACT_SANDBOX=docker
+# export SODBREAK_STORAGE_BACKEND=dynamo
+# export SODBREAK_LOGS_LEVEL=INFO

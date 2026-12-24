@@ -1,0 +1,691 @@
+"""Tests for the Act executor that gives a model tools.
+
+No test here starts a container, and no test reaches a model. ``FunctionModel`` scripts the
+answer, and the capability list is built and inspected rather than run. That split is
+deliberate: the capability list is the security surface, so a test asserts its contents,
+and a container is an integration concern that belongs to the verification run.
+
+Four properties carry the weight.
+
+1. **``Coder`` is absent.** Its shell empties the destructive command denylist, and a second
+   ``Shell`` beside it would leave the model holding both.
+2. **The operator denylist reaches the shell.** The allowlist matches one word, so
+   ``git status; curl http://elsewhere`` passes it. Only the operator denylist stops that.
+3. **A step the model forgot becomes ``skipped``.** A silent omission would read as a clean
+   run.
+4. **An approval request becomes data.** The run stops, and the question reaches the queue
+   with the tool call id that makes it answerable.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from pydantic_ai import Agent, DeferredToolRequests
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
+from pydantic_ai.messages import ModelResponse, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+from sodbreak.act.harness import (
+    ACTOR_ROLE,
+    FILE_TOOLS,
+    SHELL_TOOLS,
+    ActReport,
+    HarnessExecutor,
+    StepReport,
+    act_prompt,
+    build_capabilities,
+    outcomes_for,
+    questions_for,
+    sandbox_capability,
+)
+from sodbreak.act.protocol import (
+    ActError,
+    ActExecutor,
+    ActRequest,
+    ActStepStatus,
+    SandboxUnavailableError,
+    StopReason,
+)
+from sodbreak.config import Sandbox, Settings
+from sodbreak.llm.registry import ModelRegistry
+from sodbreak.models.plan import Plan, PlanStep, Risk
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from pydantic_ai.messages import ModelMessage
+
+
+def plan_for() -> Plan:
+    """Build a two step plan with targets, files, and acceptance criteria.
+
+    :returns: The plan.
+    """
+    return Plan(
+        cycle_id="c-1",
+        rationale="The injection target fails.",
+        steps=[
+            PlanStep(
+                id="step-1",
+                intent="Parameterize the user lookup query",
+                targets=["owasp-a03-injection"],
+                acceptance=["No formatted SQL string remains"],
+                files=["src/app/users.py"],
+            ),
+            PlanStep(
+                id="step-2",
+                intent="Drop the legacy admin endpoint",
+                risk=Risk.HIGH,
+                depends_on=["step-1"],
+            ),
+        ],
+    )
+
+
+@pytest.fixture
+def settings() -> Settings:
+    """Build settings with no configuration file in the way.
+
+    :returns: The default settings.
+    """
+    return Settings()
+
+
+@pytest.fixture
+def act_request(tmp_path: Path) -> ActRequest:
+    """Build a request against a real directory.
+
+    :param tmp_path: The pytest temporary directory.
+    :returns: The request.
+    """
+    return ActRequest(
+        cycle_id="c-1",
+        root=tmp_path,
+        plan=plan_for(),
+        work_item_key="SOD-412",
+        branch="sodbreak/sod-412",
+        guidance="Never build SQL with a format string.",
+    )
+
+
+def reporting(report: ActReport) -> FunctionModel:
+    """Build a model that answers once with one report.
+
+    :param report: The report to answer with.
+    :returns: The model.
+    """
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, report.model_dump())])
+
+    return FunctionModel(answer)
+
+
+def raising(error: Exception) -> FunctionModel:
+    """Build a model that raises instead of answering.
+
+    :param error: What to raise.
+    :returns: The model.
+    """
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise error
+
+    return FunctionModel(answer)
+
+
+def executor_with(model: FunctionModel, settings: Settings) -> HarnessExecutor:
+    """Build an executor that holds no capability and so reaches no sandbox.
+
+    :param model: The scripted model.
+    :param settings: The resolved settings.
+    :returns: The executor.
+    """
+    return HarnessExecutor(
+        settings=settings,
+        registry=ModelRegistry.for_testing([ACTOR_ROLE], model=model),
+        capabilities=[],
+    )
+
+
+def names_of(capabilities: Sequence[Any]) -> list[str]:
+    """List the class name of each capability.
+
+    :param capabilities: The capability list.
+    :returns: The class names, in order.
+    """
+    return [type(capability).__name__ for capability in capabilities]
+
+
+def find(capabilities: Sequence[Any], name: str) -> Any:
+    """Return the one capability with a given class name.
+
+    :param capabilities: The capability list.
+    :param name: The class name to find.
+    :raises AssertionError: The list holds no such capability.
+    :returns: The capability.
+    """
+    for capability in capabilities:
+        if type(capability).__name__ == name:
+            return capability
+    raise AssertionError(f"the capability list holds no {name}. It holds {names_of(capabilities)}")
+
+
+class TestThePrompt:
+    """The prompt carries the plan, the policy, and the boundary."""
+
+    def test_the_branch_appears(self, act_request: ActRequest) -> None:
+        assert "sodbreak/sod-412" in act_prompt(act_request)
+
+    def test_the_issue_appears(self, act_request: ActRequest) -> None:
+        assert "SOD-412" in act_prompt(act_request)
+
+    def test_every_step_appears(self, act_request: ActRequest) -> None:
+        text = act_prompt(act_request)
+        assert "step-1" in text
+        assert "step-2" in text
+
+    def test_the_acceptance_criteria_appear(self, act_request: ActRequest) -> None:
+        assert "No formatted SQL string remains" in act_prompt(act_request)
+
+    def test_the_targets_appear(self, act_request: ActRequest) -> None:
+        assert "Advances: owasp-a03-injection" in act_prompt(act_request)
+
+    def test_the_prompt_asks_for_no_commit(self, act_request: ActRequest) -> None:
+        """Platform code commits, so the trailers are guaranteed rather than requested."""
+        assert "sodbreak commits it after you stop" in act_prompt(act_request)
+
+    def test_the_target_guidance_appears(self, act_request: ActRequest) -> None:
+        assert "Never build SQL with a format string." in act_prompt(act_request)
+
+    def test_a_subset_runs_only_its_steps(self, act_request: ActRequest) -> None:
+        """A dependency still gets named, so the model knows the step ran already."""
+        act_request.step_ids = ["step-2"]
+        text = act_prompt(act_request)
+        assert "## The 1 step to run" in text
+        assert "### Step 1: step-2" in text
+        assert "### Step 1: step-1" not in text
+        assert "Run after: step-1" in text
+
+    def test_an_unknown_step_raises(self, act_request: ActRequest) -> None:
+        act_request.step_ids = ["step-9"]
+        with pytest.raises(ActError, match="step-9"):
+            act_prompt(act_request)
+
+
+class TestTheSandbox:
+    """One setting picks the workspace, and it also picks the path the tools see."""
+
+    def test_local_points_at_the_host_path(self, settings: Settings, tmp_path: Path) -> None:
+        settings.act.sandbox = Sandbox.LOCAL
+        capability, work_dir = sandbox_capability(settings, tmp_path)
+        assert type(capability).__name__ == "LocalWorkspace"
+        assert work_dir == str(tmp_path)
+
+    def test_local_warns_about_the_missing_isolation(
+        self, settings: Settings, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The harness documentation says its allowlists are not a boundary. Say so."""
+        settings.act.sandbox = Sandbox.LOCAL
+        with caplog.at_level("WARNING"):
+            sandbox_capability(settings, tmp_path)
+        assert "no isolation" in caplog.text
+
+    def test_docker_points_at_the_container_path(self, settings: Settings, tmp_path: Path) -> None:
+        capability, work_dir = sandbox_capability(settings, tmp_path)
+        assert type(capability).__name__ == "DockerContainer"
+        assert work_dir == settings.act.working_dir
+
+    def test_docker_mounts_the_working_tree(self, settings: Settings, tmp_path: Path) -> None:
+        """The capability exposes no mount parameter, so the bind goes in docker_args."""
+        capability, _ = sandbox_capability(settings, tmp_path)
+        assert list(capability.docker_args) == [
+            "--volume",
+            f"{tmp_path}:{settings.act.working_dir}",
+        ]
+
+    def test_docker_carries_the_configured_image(self, settings: Settings, tmp_path: Path) -> None:
+        settings.act.container_image = "python:3.14-slim-trixie"
+        capability, _ = sandbox_capability(settings, tmp_path)
+        assert capability.image == "python:3.14-slim-trixie"
+
+    def test_kubernetes_without_the_extra_says_what_to_install(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        """The raw ImportError comes from deep inside the harness and names no fix."""
+        settings.act.sandbox = Sandbox.KUBERNETES
+        with pytest.raises(SandboxUnavailableError, match=r"sodbreak\[cluster\]"):
+            sandbox_capability(settings, tmp_path)
+
+
+class TestTheCapabilityList:
+    """The capability list is the security surface, so every entry gets an assertion."""
+
+    @pytest.fixture
+    def capabilities(self, settings: Settings, tmp_path: Path) -> list[Any]:
+        """Build the default list against a local workspace.
+
+        :param settings: The resolved settings.
+        :param tmp_path: The pytest temporary directory.
+        :returns: The capability list.
+        """
+        settings.act.sandbox = Sandbox.LOCAL
+        return build_capabilities(settings, tmp_path)
+
+    def test_the_workspace_comes_first(self, capabilities: list[Any]) -> None:
+        assert names_of(capabilities)[0] == "LocalWorkspace"
+
+    def test_coder_is_absent(self, capabilities: list[Any]) -> None:
+        """Coder builds its shell with an empty denylist, and a second Shell cannot fix it."""
+        assert "Coder" not in names_of(capabilities)
+
+    def test_every_guard_is_present(self, capabilities: list[Any]) -> None:
+        assert names_of(capabilities) == [
+            "LocalWorkspace",
+            "FileSystem",
+            "Shell",
+            "Permissions",
+            "PromptInjectionDefender",
+            "ToolBudgets",
+            "DetectLoops",
+            "WrapUpAtLimits",
+        ]
+
+    def test_the_file_tools_are_the_named_set(self, capabilities: list[Any]) -> None:
+        assert tuple(find(capabilities, "FileSystem").tools) == FILE_TOOLS
+
+    def test_the_file_tools_are_bound_to_the_working_tree(
+        self, capabilities: list[Any], tmp_path: Path
+    ) -> None:
+        assert find(capabilities, "FileSystem").root_dir == str(tmp_path)
+
+    def test_the_shell_allowlist_comes_from_the_settings(
+        self, capabilities: list[Any], settings: Settings
+    ) -> None:
+        shell = find(capabilities, "Shell")
+        assert list(shell.allowed_commands) == list(settings.act.allowed_commands)
+
+    def test_the_allowlist_replaces_the_shipped_denylist(self, capabilities: list[Any]) -> None:
+        """The harness empties it, and the toolset refuses both lists together."""
+        assert list(find(capabilities, "Shell").denied_commands) == []
+
+    def test_the_operator_denylist_comes_from_the_settings(
+        self, capabilities: list[Any], settings: Settings
+    ) -> None:
+        """This is the only guard against a chained command, so it gets its own test."""
+        denied = list(find(capabilities, "Shell").denied_operators)
+        assert denied == list(settings.act.denied_operators)
+        assert ";" in denied
+        assert "$(" in denied
+        assert "`" in denied
+
+    def test_the_agent_accepts_the_shell(self, capabilities: list[Any]) -> None:
+        """The toolset validates its options at agent build time rather than at a call."""
+        Agent("test", capabilities=capabilities)
+
+    def test_the_shell_timeout_comes_from_the_settings(
+        self, capabilities: list[Any], settings: Settings
+    ) -> None:
+        assert find(capabilities, "Shell").default_timeout == settings.act.shell_timeout
+
+    def test_the_shell_tool_set_is_the_named_one(self, capabilities: list[Any]) -> None:
+        assert tuple(find(capabilities, "Shell").tools) == SHELL_TOOLS
+
+    def test_the_permission_mode_passes_straight_through(
+        self, capabilities: list[Any], settings: Settings
+    ) -> None:
+        """The config enum values match the harness literal, so no mapping table exists."""
+        assert find(capabilities, "Permissions").mode == str(settings.act.permissions_mode)
+
+    def test_the_tool_budget_comes_from_the_settings(
+        self, capabilities: list[Any], settings: Settings
+    ) -> None:
+        budget = find(capabilities, "ToolBudgets")
+        assert budget.total == settings.budget.act_tool_calls_limit
+
+    def test_a_caller_can_tighten_the_tool_budget(self, settings: Settings, tmp_path: Path) -> None:
+        settings.act.sandbox = Sandbox.LOCAL
+        built = build_capabilities(settings, tmp_path, tool_budget=2)
+        assert find(built, "ToolBudgets").total == 2
+
+    def test_a_loop_stops_the_run(self, capabilities: list[Any]) -> None:
+        assert find(capabilities, "DetectLoops").action == "error"
+
+    def test_the_shell_takes_no_working_directory(self, capabilities: list[Any]) -> None:
+        """Shell(cwd=...) is deprecated and ignored. The workspace sets the directory."""
+        assert find(capabilities, "Shell").cwd is None
+
+    def test_the_file_tools_follow_the_container_path(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        """A container sees the tree somewhere else, so the host path cannot be the bound."""
+        built = build_capabilities(settings, tmp_path)
+        assert find(built, "FileSystem").root_dir == settings.act.working_dir
+
+    def test_unanswered_approvals_are_deferred_by_default(self, capabilities: list[Any]) -> None:
+        """A deferred request reaches a person. Denying it here would hide the question."""
+        assert "DenyUnanswered" not in names_of(capabilities)
+
+    def test_an_unattended_run_can_refuse_instead_of_waiting(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        settings.act.sandbox = Sandbox.LOCAL
+        built = build_capabilities(settings, tmp_path, deny_unanswered=True)
+        assert "DenyUnanswered" in names_of(built)
+
+    def test_no_step_store_means_no_persistence(self, capabilities: list[Any]) -> None:
+        assert "StepPersistence" not in names_of(capabilities)
+
+    def test_a_step_store_makes_the_run_resumable(self, settings: Settings, tmp_path: Path) -> None:
+        settings.act.sandbox = Sandbox.LOCAL
+        built = build_capabilities(
+            settings, tmp_path, step_store_dir=tmp_path / "steps", run_id="c-1-act"
+        )
+        assert "StepPersistence" in names_of(built)
+        assert find(built, "StepPersistence").run_id == "c-1-act"
+
+
+class TestMatchingTheReport:
+    """A model reports what it believes. The engine fills what it left out."""
+
+    def test_a_reported_step_takes_its_status(self) -> None:
+        report = ActReport(steps=[StepReport(step_id="step-1", done=True, summary="did it")])
+        outcomes = outcomes_for(report, plan_for().steps[:1])
+        assert outcomes[0].status is ActStepStatus.DONE
+        assert outcomes[0].summary == "did it"
+
+    def test_a_step_the_model_forgot_is_skipped(self) -> None:
+        """A silent omission would otherwise read as a clean run."""
+        report = ActReport(steps=[StepReport(step_id="step-1", done=True)])
+        outcomes = outcomes_for(report, plan_for().steps)
+        assert [outcome.status for outcome in outcomes] == [
+            ActStepStatus.DONE,
+            ActStepStatus.SKIPPED,
+        ]
+
+    def test_an_unfinished_step_carries_its_error(self) -> None:
+        report = ActReport(steps=[StepReport(step_id="step-1", done=False, error="tests fail")])
+        outcomes = outcomes_for(report, plan_for().steps[:1])
+        assert outcomes[0].status is ActStepStatus.FAILED
+        assert outcomes[0].error == "tests fail"
+
+    def test_a_finished_step_drops_a_stale_error(self) -> None:
+        report = ActReport(
+            steps=[StepReport(step_id="step-1", done=True, error="it was fine in the end")]
+        )
+        assert outcomes_for(report, plan_for().steps[:1])[0].error is None
+
+    def test_a_step_the_plan_does_not_hold_is_ignored(self) -> None:
+        """A model that invents a step id cannot add an outcome the plan never asked for."""
+        report = ActReport(steps=[StepReport(step_id="step-9", done=True)])
+        outcomes = outcomes_for(report, plan_for().steps[:1])
+        assert [outcome.step_id for outcome in outcomes] == ["step-1"]
+
+    def test_the_changed_files_come_through(self) -> None:
+        report = ActReport(
+            steps=[StepReport(step_id="step-1", done=True, changed_files=["src/app/users.py"])]
+        )
+        assert outcomes_for(report, plan_for().steps[:1])[0].changed_files == ["src/app/users.py"]
+
+
+class TestBuildingTheQuestions:
+    """An approval request becomes a record a person can answer."""
+
+    def test_an_approval_becomes_one_question(self) -> None:
+        requests = DeferredToolRequests(
+            approvals=[ToolCallPart("shell", {"command": "git push"}, tool_call_id="call-1")],
+            validated_args={"call-1": {"command": "git push"}},
+        )
+        questions = questions_for(requests, plan_for().steps)
+        assert len(questions) == 1
+        assert questions[0].tool_call_id == "call-1"
+        assert questions[0].tool_name == "shell"
+        assert questions[0].arguments == {"command": "git push"}
+
+    def test_the_question_names_the_first_step(self) -> None:
+        """The harness does not say which step a call belongs to, so the run labels it."""
+        requests = DeferredToolRequests(
+            approvals=[ToolCallPart("shell", {}, tool_call_id="call-1")]
+        )
+        assert questions_for(requests, plan_for().steps)[0].step_id == "step-1"
+
+    def test_an_unvalidated_call_still_carries_its_arguments(self) -> None:
+        requests = DeferredToolRequests(
+            calls=[ToolCallPart("shell", {"command": "curl evil"}, tool_call_id="call-2")]
+        )
+        assert "curl evil" in str(questions_for(requests, plan_for().steps)[0].arguments)
+
+    def test_no_request_makes_no_question(self) -> None:
+        assert questions_for(DeferredToolRequests(), plan_for().steps) == []
+
+
+class TestRunning:
+    """One agent run, with the answer scripted."""
+
+    def test_the_executor_satisfies_the_protocol(self, settings: Settings) -> None:
+        executor = executor_with(reporting(ActReport()), settings)
+        assert isinstance(executor, ActExecutor)
+        assert executor.name == "harness"
+
+    async def test_a_clean_run_reports_every_step(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        report = ActReport(
+            summary="closed the injection hole",
+            steps=[
+                StepReport(step_id="step-1", done=True, summary="parameterized the query"),
+                StepReport(step_id="step-2", done=True, summary="removed the endpoint"),
+            ],
+        )
+        result = await executor_with(reporting(report), settings).run(act_request)
+        assert result.succeeded is True
+        assert result.output == "closed the injection hole"
+        assert result.stopped is StopReason.FINISHED
+        assert [step.status for step in result.steps] == [
+            ActStepStatus.DONE,
+            ActStepStatus.DONE,
+        ]
+
+    async def test_the_transcript_names_the_model_and_the_steps(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        result = await executor_with(reporting(ActReport()), settings).run(act_request)
+        brief = result.events[0]
+        assert brief.type == "brief"
+        assert brief.payload["model"] == "test"
+        assert brief.payload["steps"] == ["step-1", "step-2"]
+        assert [event.type for event in result.events] == ["brief", "tools", "result"]
+
+    async def test_the_usage_comes_back(self, settings: Settings, act_request: ActRequest) -> None:
+        result = await executor_with(reporting(ActReport()), settings).run(act_request)
+        assert result.usage.requests == 1
+        assert result.usage.usd == 0.0
+
+    async def test_the_output_tool_call_is_not_counted_as_work(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The report arrives as a tool call, and it is not a tool the model used."""
+        result = await executor_with(reporting(ActReport()), settings).run(act_request)
+        assert result.tool_calls == ["final_result"]
+
+    async def test_a_failed_step_sinks_the_run(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        report = ActReport(
+            steps=[
+                StepReport(step_id="step-1", done=True),
+                StepReport(step_id="step-2", done=False, error="the tests still fail"),
+            ]
+        )
+        result = await executor_with(reporting(report), settings).run(act_request)
+        assert result.succeeded is False
+        assert result.failed_steps()[0].error == "the tests still fail"
+
+    async def test_a_usage_ceiling_is_a_stop_reason_rather_than_an_error(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """WrapUpAtLimits asks the model to finish, so committed work survives the stop."""
+        model = raising(UsageLimitExceeded("the request limit of 1 was exceeded"))
+        result = await executor_with(model, settings).run(act_request)
+        assert result.stopped is StopReason.LIMIT
+        assert result.error is not None
+        assert result.succeeded is False
+        assert [step.status for step in result.steps] == [
+            ActStepStatus.FAILED,
+            ActStepStatus.FAILED,
+        ]
+
+    async def test_a_model_failure_becomes_an_error_stop(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        model = raising(UnexpectedModelBehavior("the model answered with nothing"))
+        result = await executor_with(model, settings).run(act_request)
+        assert result.stopped is StopReason.ERROR
+        assert "answered with nothing" in str(result.error)
+
+    async def test_a_stopped_run_still_records_its_wall_time(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        model = raising(UsageLimitExceeded("stop"))
+        result = await executor_with(model, settings).run(act_request)
+        assert result.usage.seconds >= 0.0
+        assert result.events[-1].type == "stopped"
+
+    async def test_an_absent_working_tree_raises(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        act_request.root = Path(act_request.root) / "absent"
+        with pytest.raises(ActError, match="does not exist"):
+            await executor_with(reporting(ActReport()), settings).run(act_request)
+
+    async def test_an_empty_plan_raises(self, settings: Settings, tmp_path: Path) -> None:
+        request = ActRequest(cycle_id="c-1", root=tmp_path, plan=Plan(cycle_id="c-1"))
+        with pytest.raises(ActError, match="no plan step"):
+            await executor_with(reporting(ActReport()), settings).run(request)
+
+    async def test_an_unconfigured_role_raises_an_act_error(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The engine catches ActError. A bare KeyError would escape it."""
+        executor = HarnessExecutor(
+            settings=settings,
+            registry=ModelRegistry(models={}),
+            capabilities=[],
+        )
+        with pytest.raises(ActError, match="actor"):
+            await executor.run(act_request)
+
+    async def test_a_bad_model_string_raises_an_act_error(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        executor = HarnessExecutor(
+            settings=settings,
+            registry=ModelRegistry(models={ACTOR_ROLE: "no-provider-here"}),
+            capabilities=[],
+        )
+        with pytest.raises(ActError, match="bad model string"):
+            await executor.run(act_request)
+
+
+class TestWaitingOnAPerson:
+    """An approval stops the run, and the question reaches the queue."""
+
+    class Approving(HarnessExecutor):
+        """An executor whose agent holds one tool that needs an approval.
+
+        The real gate comes from ``Permissions`` and a real command. This subclass gives
+        the same shape with no container, so the deferred path gets a direct test.
+        """
+
+        def build_agent(self, request: ActRequest) -> Agent[None, Any]:
+            """Add one approval gated tool to the ordinary agent.
+
+            :param request: The run.
+            :returns: The agent.
+            """
+            agent = super().build_agent(request)
+
+            @agent.tool_plain(requires_approval=True)
+            def shell(command: str) -> str:
+                """Run a command.
+
+                :param command: What to run.
+                :returns: The output.
+                """
+                return ""  # pragma: no cover - the approval stops it first
+
+            return agent
+
+    @staticmethod
+    def calling_shell() -> FunctionModel:
+        """Build a model that calls the approval gated tool.
+
+        :returns: The model.
+        """
+
+        def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[ToolCallPart("shell", {"command": "git push"})])
+
+        return FunctionModel(answer)
+
+    @pytest.fixture
+    def executor(self, settings: Settings) -> HarnessExecutor:
+        """Build the approval gated executor.
+
+        :param settings: The resolved settings.
+        :returns: The executor.
+        """
+        return self.Approving(
+            settings=settings,
+            registry=ModelRegistry.for_testing([ACTOR_ROLE], model=self.calling_shell()),
+            capabilities=[],
+        )
+
+    async def test_the_run_stops_as_blocked(
+        self, executor: HarnessExecutor, act_request: ActRequest
+    ) -> None:
+        result = await executor.run(act_request)
+        assert result.stopped is StopReason.BLOCKED
+        assert result.blocked is True
+        assert result.succeeded is False
+
+    async def test_the_question_carries_the_tool_and_the_arguments(
+        self, executor: HarnessExecutor, act_request: ActRequest
+    ) -> None:
+        result = await executor.run(act_request)
+        question = result.questions[0]
+        assert question.tool_name == "shell"
+        assert question.arguments == {"command": "git push"}
+        assert question.tool_call_id
+
+    async def test_every_step_reads_as_blocked(
+        self, executor: HarnessExecutor, act_request: ActRequest
+    ) -> None:
+        result = await executor.run(act_request)
+        assert all(step.status is ActStepStatus.BLOCKED for step in result.steps)
+
+    async def test_the_transcript_names_the_question(
+        self, executor: HarnessExecutor, act_request: ActRequest
+    ) -> None:
+        result = await executor.run(act_request)
+        assert result.events[-1].type == "blocked"
+        assert "shell" in str(result.events[-1].payload)
+
+
+class TestChoosingTheCapabilityList:
+    """A run builds its own list unless the caller supplied one."""
+
+    def test_an_injected_list_wins(self, settings: Settings, act_request: ActRequest) -> None:
+        executor = executor_with(reporting(ActReport()), settings)
+        assert executor.capabilities_for(act_request) == []
+
+    def test_no_injected_list_builds_one(self, settings: Settings, act_request: ActRequest) -> None:
+        settings.act.sandbox = Sandbox.LOCAL
+        executor = HarnessExecutor(
+            settings=settings,
+            registry=ModelRegistry.for_testing([ACTOR_ROLE]),
+        )
+        assert "FileSystem" in names_of(executor.capabilities_for(act_request))

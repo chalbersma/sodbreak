@@ -1,0 +1,231 @@
+"""A Jira issue, its lease, and a question for a human.
+
+Jira supplies the work. A JQL query from configuration selects it, because the queue is a
+filter over an existing board. A project that marks work ready with a label needs a
+different query than one that uses a status.
+
+A lease stops two workers from claiming one issue. The lease carries a timeout, so a
+crashed worker releases its issue rather than holding it forever.
+
+A question is how the loop reaches a person. Two things raise one. The loop may need an
+answer it cannot derive, and the Act stage may hit an approval gate. Both land in one queue,
+so a human reads one list rather than two.
+"""
+
+from __future__ import annotations
+
+import enum
+from datetime import datetime, timedelta
+
+from pydantic import BaseModel, Field
+
+__all__ = [
+    "Lease",
+    "Question",
+    "QuestionKind",
+    "QuestionStatus",
+    "WorkItem",
+    "WorkItemStatus",
+]
+
+
+class WorkItemStatus(enum.StrEnum):
+    """How one work item stands inside sodbreak.
+
+    This is sodbreak's own view. The Jira status stays in :attr:`WorkItem.jira_status`,
+    because a board owner may rename a Jira status at any time and the engine must not
+    depend on the name.
+    """
+
+    QUEUED = "queued"
+    LEASED = "leased"
+    RUNNING = "running"
+    BLOCKED = "blocked"
+    DONE = "done"
+    FAILED = "failed"
+
+
+class QuestionKind(enum.StrEnum):
+    """Why the loop needs a person.
+
+    ``APPROVAL`` comes from the Act stage. The harness raises ``ApprovalRequired`` for a
+    command that matches its ask list, and the platform turns that into a question.
+    ``CLARIFICATION`` comes from a stage that cannot derive an answer from the issue text.
+    """
+
+    APPROVAL = "approval"
+    CLARIFICATION = "clarification"
+    PROMOTION = "promotion"
+    DEMOTION = "demotion"
+
+
+class QuestionStatus(enum.StrEnum):
+    """How one question stands."""
+
+    OPEN = "open"
+    ANSWERED = "answered"
+    EXPIRED = "expired"
+    WITHDRAWN = "withdrawn"
+
+
+class Lease(BaseModel):
+    """A time limited claim on one work item.
+
+    :attr:`owner` names the worker. :attr:`expires_at` is what makes a crash recoverable.
+    A worker that dies holds the lease only until it lapses.
+    """
+
+    owner: str = Field(min_length=1, description="The worker id that holds the claim.")
+    acquired_at: datetime
+    expires_at: datetime
+
+    def is_expired(self, now: datetime) -> bool:
+        """Report whether the lease has lapsed.
+
+        :param now: The time to test against.
+        :returns: True when another worker may claim the item.
+        """
+        return now >= self.expires_at
+
+    def seconds_left(self, now: datetime) -> float:
+        """Return how long the lease still holds.
+
+        :param now: The time to measure from.
+        :returns: The remaining seconds. A lapsed lease returns 0.0.
+        """
+        return max(0.0, (self.expires_at - now).total_seconds())
+
+    def renewed(self, now: datetime, seconds: int) -> Lease:
+        """Return the same lease with a later expiry.
+
+        A long Act run outlives one lease period, so the worker renews rather than
+        reacquires. Reacquiring would let a second worker slip in between.
+
+        :param now: The current time.
+        :param seconds: How long the renewed lease holds.
+        :returns: A new lease.
+        """
+        return Lease(
+            owner=self.owner,
+            acquired_at=self.acquired_at,
+            expires_at=now + timedelta(seconds=seconds),
+        )
+
+
+class WorkItem(BaseModel):
+    """One Jira issue, mapped onto what the loop needs.
+
+    The loop treats every text field here as untrusted input. Anyone who can comment on an
+    issue can write into it, and that text reaches a model prompt. So the Act agent runs
+    behind ``PromptInjectionDefender`` and inside a sandbox.
+    """
+
+    key: str = Field(min_length=1, description="The Jira issue key, such as SOD-412.")
+    summary: str = Field(default="")
+    description: str = Field(default="")
+    issue_type: str = Field(default="")
+    priority: str = Field(default="")
+    labels: list[str] = Field(default_factory=list)
+    url: str = Field(default="")
+    jira_status: str = Field(default="", description="The status name Jira reported.")
+    status: WorkItemStatus = WorkItemStatus.QUEUED
+    lease: Lease | None = None
+    branch: str | None = None
+    workspace: str | None = Field(
+        default=None,
+        description="The worktree path, while one exists.",
+    )
+    cycle_ids: list[str] = Field(default_factory=list)
+    updated_at: datetime | None = None
+
+    def is_claimable(self, now: datetime) -> bool:
+        """Report whether a worker may claim this item.
+
+        :param now: The current time.
+        :returns: True when no live lease holds the item.
+        """
+        if self.status in (WorkItemStatus.DONE, WorkItemStatus.FAILED):
+            return False
+        return self.lease is None or self.lease.is_expired(now)
+
+    def branch_name(self, prefix: str = "sodbreak/") -> str:
+        """Return the work branch name for this item.
+
+        The branch carries the issue key, so a reviewer can find the issue from the branch
+        and the forge layer can refuse anything that is not a work branch.
+
+        :param prefix: The configured branch prefix.
+        :returns: The branch name.
+        """
+        return f"{prefix}{self.key.lower()}"
+
+    def prompt_text(self) -> str:
+        """Render the issue as the text a planning stage reads.
+
+        :returns: The summary and the description, joined.
+        """
+        if not self.description:
+            return self.summary
+        return f"{self.summary}\n\n{self.description}"
+
+
+class Question(BaseModel):
+    """One question waiting on a person.
+
+    An answer arrives either through the web UI or through a Jira comment, and the poller
+    reads both. ``DenyUnanswered`` covers the unattended path, so a worker never blocks
+    forever on an unanswered approval.
+    """
+
+    id: str = Field(min_length=1)
+    issue_key: str = Field(min_length=1)
+    kind: QuestionKind = QuestionKind.CLARIFICATION
+    text: str = Field(min_length=1)
+    context: str = Field(default="", description="What the loop was doing when it asked.")
+    options: list[str] = Field(
+        default_factory=list,
+        description="Allowed answers, when the question is a choice. Empty means free text.",
+    )
+    cycle_id: str | None = None
+    step_id: str | None = None
+    status: QuestionStatus = QuestionStatus.OPEN
+    answer: str | None = None
+    answered_by: str | None = None
+    answered_at: datetime | None = None
+    created_at: datetime | None = None
+    expires_at: datetime | None = Field(
+        default=None,
+        description="When an unanswered question becomes a denial. None means it waits.",
+    )
+    jira_comment_id: str | None = None
+
+    def is_open(self, now: datetime) -> bool:
+        """Report whether the question still waits on an answer.
+
+        :param now: The current time.
+        :returns: True while the question is open and unexpired.
+        """
+        if self.status is not QuestionStatus.OPEN:
+            return False
+        return self.expires_at is None or now < self.expires_at
+
+    def answered(self, answer: str, by: str, at: datetime) -> Question:
+        """Return the question with an answer recorded.
+
+        :param answer: The answer text.
+        :param by: Who answered.
+        :param at: When they answered.
+        :raises ValueError: The answer is not one of the offered options.
+        :returns: A new instance.
+        """
+        if self.options and answer not in self.options:
+            allowed = ", ".join(self.options)
+            raise ValueError(f"answer {answer!r} is not an option. Allowed: {allowed}")
+        return self.model_copy(
+            update={
+                "status": QuestionStatus.ANSWERED,
+                "answer": answer,
+                "answered_by": by,
+                "answered_at": at,
+            }
+        )

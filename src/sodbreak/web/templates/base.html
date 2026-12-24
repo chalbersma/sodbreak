@@ -1,0 +1,61 @@
+{#
+  The page frame. Every page extends this one.
+
+  Jinja escapes by default and no template here adds the safe filter. That matters, because
+  a work item summary and a council rationale both hold untrusted text.
+
+  htmx loads only when web.htmx_url holds a value. Every page works without it.
+#}
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}sodbreak{% endblock %} &middot; {{ project_id }}</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='sodbreak.css') }}">
+    {% if htmx_url %}
+      <script src="{{ htmx_url }}"
+              {% if htmx_integrity %}integrity="{{ htmx_integrity }}" crossorigin="anonymous"{% endif %}
+              defer></script>
+    {% endif %}
+  </head>
+  <body>
+    <header class="bar">
+      <a class="brand" href="{{ url_for('dashboard.index') }}">sodbreak</a>
+      <span class="project">{{ project_id }}</span>
+      <nav>
+        <a href="{{ url_for('dashboard.index') }}">Dashboard</a>
+        <a href="{{ url_for('targets.index') }}">Targets</a>
+        <a href="{{ url_for('cycles.index') }}">Cycles</a>
+        <a href="{{ url_for('work.index') }}">Work</a>
+        <a href="{{ url_for('questions.index') }}">
+          Questions
+          {% if open_question_count %}<span class="badge">{{ open_question_count }}</span>{% endif %}
+        </a>
+        <a href="{{ api_prefix }}/openapi.json">API</a>
+      </nav>
+    </header>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        <ul class="flashes">
+          {% for category, message in messages %}
+            <li class="flash {{ category }}">{{ message }}</li>
+          {% endfor %}
+        </ul>
+      {% endif %}
+    {% endwith %}
+
+    <main>
+      <h1>{% block heading %}{{ self.title() }}{% endblock %}</h1>
+      {% block content %}{% endblock %}
+    </main>
+
+    <footer>
+      <p>
+        Every page here reads what the loop recorded. The loop and the worker own every
+        write. A person answers a question and decides a maturity change.
+      </p>
+    </footer>
+  </body>
+</html>
