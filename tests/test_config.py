@@ -29,6 +29,8 @@ from sodbreak.config import (
     CouncilShape,
     ElectionStrategy,
     ForgeSettings,
+    ProviderKind,
+    ProviderSettings,
     Sandbox,
     Settings,
     WebSettings,
@@ -321,6 +323,90 @@ class TestForgeSettings:
     def test_the_committer_address_bounces(self) -> None:
         """The .invalid suffix is reserved, so no real mailbox receives a commit notice."""
         assert ForgeSettings().committer_email.endswith(".invalid")
+
+
+class TestProviderSettings:
+    """The ``[providers]`` table is how a deployment reaches a backend the code never saw.
+
+    :mod:`tests.test_llm_providers` covers the merge onto the shipped registry. These tests
+    cover the model itself, and one of them is the reason the model holds a variable name
+    rather than a credential.
+    """
+
+    def test_an_entry_adjusts_a_shipped_backend_by_default(self) -> None:
+        """The common case names no kind. It points one shipped backend somewhere else."""
+        entry = ProviderSettings(base_url="http://box.local:11434/v1")
+        assert entry.kind is ProviderKind.BUILT_IN
+
+    def test_a_custom_entry_needs_an_endpoint(self) -> None:
+        """An absent endpoint would reach the OpenAI API, which is the litellm misroute."""
+        with pytest.raises(ValidationError, match="needs base_url"):
+            ProviderSettings(kind=ProviderKind.OPENAI_COMPATIBLE, model="vllm:m")
+
+    def test_a_custom_entry_needs_a_model(self) -> None:
+        """No default exists for it, and `sodbreak llm list` prints it."""
+        with pytest.raises(ValidationError, match="needs model"):
+            ProviderSettings(kind=ProviderKind.OPENAI_COMPATIBLE, base_url="http://x/v1")
+
+    def test_a_complete_custom_entry_validates(self) -> None:
+        entry = ProviderSettings(
+            kind="openai-compatible",
+            base_url="http://vllm.internal:8000/v1",
+            model="vllm:qwen3-coder-30b",
+        )
+        assert entry.api_key_var == ""
+
+    def test_the_file_supplies_a_provider(self, tmp_path: Path) -> None:
+        """A whole entry has to arrive from TOML, because that is the documented path."""
+        path = tmp_path / "sodbreak.toml"
+        path.write_text(
+            '[providers.vllm]\nkind = "openai-compatible"\n'
+            'base_url = "http://vllm.internal:8000/v1"\nmodel = "vllm:qwen3-coder-30b"\n',
+            encoding="utf-8",
+        )
+        settings = load_settings(path)
+        assert settings.providers["vllm"].base_url == "http://vllm.internal:8000/v1"
+
+    def test_the_table_holds_no_credential_field(self) -> None:
+        """This is the point of :attr:`ProviderSettings.api_key_var`, so a test pins it.
+
+        ``SecretDeniedTomlSource`` drops the five names in ``SECRET_FIELD_NAMES``, and those
+        are fields on ``Settings`` itself. A nested table is out of its reach. So a key field
+        here would let a committed file carry a credential, which is the one failure this
+        project refuses outright.
+        """
+        assert "api_key" not in ProviderSettings.model_fields
+        assert "api_key_var" in ProviderSettings.model_fields
+
+    def test_a_key_written_into_the_table_is_dropped(self, tmp_path: Path) -> None:
+        """``extra`` is not set on the model, so pydantic ignores an unknown nested key.
+
+        A person who writes ``api_key`` reaches nothing. That is the safe direction. The
+        test records which way it fails, because the other way would commit a credential.
+        """
+        path = tmp_path / "sodbreak.toml"
+        path.write_text(
+            '[providers.vllm]\nkind = "openai-compatible"\nbase_url = "http://x/v1"\n'
+            'model = "vllm:m"\napi_key = "not-a-real-value"\n',
+            encoding="utf-8",
+        )
+        entry = load_settings(path).providers["vllm"]
+        assert "not-a-real-value" not in entry.model_dump_json()
+
+    def test_a_nested_variable_needs_the_double_underscore(
+        self, monkeypatch: pytest.MonkeyPatch, no_config_file: Path
+    ) -> None:
+        """``providers`` is keyed by a name an operator chose, exactly like ``council``.
+
+        No field tree can enumerate a data key, so the single underscore resolver cannot
+        reach this table. ``docs/configuration.md`` states that, and this test holds it true.
+        """
+        monkeypatch.setenv("SODBREAK_PROVIDERS__VLLM__KIND", "openai-compatible")
+        monkeypatch.setenv("SODBREAK_PROVIDERS__VLLM__BASE_URL", "http://vllm:8000/v1")
+        monkeypatch.setenv("SODBREAK_PROVIDERS__VLLM__MODEL", "vllm:m")
+        settings = load_settings()
+        assert settings.providers["vllm"].base_url == "http://vllm:8000/v1"
+        assert not [name for name in single_underscore_aliases(Settings) if "PROVIDERS" in name]
 
 
 class TestLookups:

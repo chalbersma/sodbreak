@@ -31,6 +31,7 @@ from sodbreak.llm.providers import (
     missing_for_model,
     options_for,
     provider_for_model,
+    resolve_providers,
     spec_for,
 )
 from sodbreak.llm.registry import (
@@ -61,6 +62,7 @@ __all__ = [
     "options_for",
     "price_for",
     "provider_for_model",
+    "resolve_providers",
     "run_agent",
     "spec_for",
     "split_model_string",

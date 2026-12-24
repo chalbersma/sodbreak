@@ -4,7 +4,8 @@ The command answers three questions an operator asks before a run costs money.
 
 ``list``
     Which backends does sodbreak know how to reach, and which variable supplies each
-    credential? This reads nothing and needs nothing.
+    credential? This makes no network call. It does read the configuration, because the
+    ``[providers]`` section can add a backend that no Python file declares.
 
 ``check``
     Can a run start? The check reports a missing package and a missing credential. It makes
@@ -23,6 +24,7 @@ with no gateway URL does not fail. It sends the evidence pack to OpenAI instead.
 from __future__ import annotations
 
 import argparse
+from typing import TYPE_CHECKING
 
 from sodbreak.cli.common import (
     EXIT_OK,
@@ -30,6 +32,11 @@ from sodbreak.cli.common import (
     add_global_arguments,
     settings_from_args,
 )
+
+if TYPE_CHECKING:  # pragma: no cover - imported for typing only
+    from collections.abc import Mapping
+
+    from sodbreak.llm.providers import ProviderSpec
 
 
 def get_argparse(
@@ -90,40 +97,67 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     return parser
 
 
-def _print_list() -> None:
-    """Print every known backend, its flags, and its credentials."""
+def _print_list(providers: Mapping[str, ProviderSpec]) -> None:
+    """Print every known backend, its flags, and its credentials.
+
+    A backend the ``[providers]`` section declared prints beside the shipped ones. It shows
+    its configuration key where a shipped backend shows a flag, because a parser is built
+    before any configuration file is read and so it can carry no flag.
+
+    The source line says where the entry came from, and an argument prints its default. Both
+    exist for one reason. An operator who writes an endpoint has to see it here, or they
+    cannot tell a setting that took effect from one that did nothing. No shipped argument
+    carries a default today, so a printed default comes from the ``[providers]`` section.
+
+    :param providers: The effective backend table.
+    """
     from sodbreak.llm.providers import DEFAULT_PROVIDER, PROVIDERS
 
-    for name, spec in PROVIDERS.items():
+    for name, spec in providers.items():
         marker = "  (the default)" if name == DEFAULT_PROVIDER else ""
+        if name not in PROVIDERS:
+            source = "configured"
+        elif spec != PROVIDERS[name]:
+            source = f"shipped, adjusted by [providers.{name}]"
+        else:
+            source = "shipped"
         print(f"{name}{marker}")
-        print(f"  flags   {', '.join(spec.flags)}")
+        print(f"  source  {source}, {spec.kind}")
+        if spec.flags:
+            print(f"  flags   {', '.join(spec.flags)}")
         print(f"  model   {spec.model}")
         print(f"  purpose {spec.help}")
         for arg in spec.args:
             need = "required" if arg.required else "optional"
             kind = "secret" if arg.secret else "value "
-            print(f"  {need:8} {kind} {arg.flag:22} ${arg.env_var}")
+            floor = f"  (default {arg.default})" if arg.default else ""
+            print(f"  {need:8} {kind} {arg.flag:26} ${arg.env_var}{floor}")
         if spec.notes:
             print(f"  note    {spec.notes}")
         print()
 
 
-def _configured_providers(models: dict[str, str]) -> list[str]:
+def _configured_providers(
+    models: dict[str, str],
+    providers: Mapping[str, ProviderSpec],
+) -> list[str]:
     """Return every provider the role table names, in registry order.
 
     A model string whose prefix the registry does not carry is skipped. pydantic-ai supports
     more backends than sodbreak declares, and a role may use one of those.
 
     :param models: The ``[models]`` table.
+    :param providers: The effective backend table.
     :returns: The provider names.
     """
-    from sodbreak.llm.providers import PROVIDERS, provider_for_model
+    from sodbreak.llm.providers import provider_for_model
 
     found = {
-        spec.name for model in models.values() if (spec := provider_for_model(model)) is not None
+        spec.name
+        for model in models.values()
+        if (spec := provider_for_model(model, providers=providers)) is not None
     }
-    return [name for name in PROVIDERS if name in found]
+    return [name for name in providers if name in found]
 
 
 def run(args: argparse.Namespace) -> int:
@@ -132,21 +166,28 @@ def run(args: argparse.Namespace) -> int:
     :param args: The parsed arguments.
     :returns: A process exit code. ``check`` and ``roles`` return 2 when a run cannot start.
     """
-    if args.action == "list":
-        _print_list()
-        return EXIT_OK
-
     settings = settings_from_args(args)
 
-    from sodbreak.llm.providers import PROVIDERS, check_provider, options_for, provider_for_model
+    from sodbreak.llm.providers import (
+        check_provider,
+        options_for,
+        provider_for_model,
+        resolve_providers,
+    )
     from sodbreak.llm.registry import ModelRegistry
+
+    providers = resolve_providers(settings.providers)
+
+    if args.action == "list":
+        _print_list(providers)
+        return EXIT_OK
 
     if args.action == "roles":
         registry = ModelRegistry.from_settings(settings)
         broken = registry.preflight()
         table = sorted(registry.describe().items())
         for role, model in table:
-            spec = provider_for_model(model)
+            spec = provider_for_model(model, providers=providers)
             backend = spec.name if spec is not None else "not in the registry"
             state = "cannot start" if role in broken else "ready"
             print(f"{role:24} {model:46} {backend:20} {state}")
@@ -164,14 +205,18 @@ def run(args: argparse.Namespace) -> int:
             print(f"Set {', '.join(missing)} to reach: {', '.join(roles)}")
         return EXIT_USAGE
 
-    names = list(PROVIDERS) if args.all else _configured_providers(settings.models)
+    names = list(providers) if args.all else _configured_providers(settings.models, providers)
     if not names:
         print("The [models] table names no backend this registry carries.")
         return EXIT_OK
 
     failed = False
     for name in names:
-        result = check_provider(name, options=options_for(name))
+        result = check_provider(
+            name,
+            options=options_for(name, providers=providers),
+            providers=providers,
+        )
         state = "ok  " if result.ok else "FAIL"
         print(f"{state} {name:12} {result.summary()}")
         if result.present:

@@ -54,6 +54,8 @@ __all__ = [
     "LoggingSettings",
     "PermissionsMode",
     "ProjectSettings",
+    "ProviderKind",
+    "ProviderSettings",
     "Sandbox",
     "SecretDeniedTomlSource",
     "Settings",
@@ -125,6 +127,21 @@ class PermissionsMode(enum.StrEnum):
     FULL = "full"
     AUTO = "auto"
     READ_ONLY = "read-only"
+
+
+class ProviderKind(enum.StrEnum):
+    """What a ``[providers]`` entry does to the provider registry.
+
+    ``BUILT_IN`` adjusts a backend :mod:`sodbreak.llm.providers` already carries. The entry
+    key has to name one, such as ``ollama``.
+
+    ``OPENAI_COMPATIBLE`` declares a backend the code does not know. The entry key becomes
+    the model prefix, and sodbreak reaches it through ``OpenAIProvider``. This covers a self
+    hosted vLLM, a vendor that serves the OpenAI API, and any other endpoint that speaks it.
+    """
+
+    BUILT_IN = "built-in"
+    OPENAI_COMPATIBLE = "openai-compatible"
 
 
 class ProjectSettings(BaseModel):
@@ -489,6 +506,52 @@ class GoldenSettings(BaseModel):
     require_reviewed: bool = True
 
 
+class ProviderSettings(BaseModel):
+    """One model backend, set from configuration rather than from code.
+
+    :mod:`sodbreak.llm.providers` ships five backends as Python. This model is how a
+    deployment adjusts one of those, or adds one the code never heard of. Two kinds do the
+    two jobs. See :class:`ProviderKind`.
+
+    **No credential goes in this model.** :attr:`api_key_var` names the environment variable
+    that holds the key. It never holds the key. This is deliberate and it closes a real gap:
+    :class:`SecretDeniedTomlSource` drops the five names in :data:`SECRET_FIELD_NAMES`, and
+    those are fields on :class:`Settings` itself. A key written into a nested table would
+    reach the process, and then a committed file would carry a credential.
+
+    :ivar kind: What the entry does. See :class:`ProviderKind`.
+    :ivar base_url: The endpoint. Required for an ``openai-compatible`` entry. On a built in
+        entry it replaces whatever the provider's own variable supplies.
+    :ivar model: The default model string, written as ``prefix:model``. The prefix has to
+        match the entry key. Required for an ``openai-compatible`` entry.
+    :ivar api_key_var: The variable that holds the credential. Empty means the backend needs
+        none, which a self hosted server usually does not.
+    """
+
+    kind: ProviderKind = ProviderKind.BUILT_IN
+    base_url: str = ""
+    model: str = ""
+    api_key_var: str = ""
+
+    @model_validator(mode="after")
+    def _custom_entry_is_complete(self) -> ProviderSettings:
+        """Reject a custom entry that names no endpoint or no model.
+
+        Neither value has a usable default. An absent endpoint would send the evidence pack
+        to the OpenAI API, which is the same silent misroute that ``litellm:`` already has.
+        An absent model would leave ``sodbreak llm list`` printing a bare prefix.
+
+        :raises ValueError: The entry declares a custom kind and omits a required value.
+        :returns: The unchanged model.
+        """
+        if self.kind is not ProviderKind.OPENAI_COMPATIBLE:
+            return self
+        for name in ("base_url", "model"):
+            if not getattr(self, name):
+                raise ValueError(f"an openai-compatible provider needs {name}")
+        return self
+
+
 class SecretDeniedTomlSource(TomlConfigSettingsSource):
     """A TOML settings source that refuses to supply a secret.
 
@@ -512,8 +575,9 @@ def _leaf_paths(model: type[BaseModel], prefix: tuple[str, ...] = ()) -> Iterato
     """Walk a settings model and yield the field path of every leaf.
 
     A field whose annotation is a model gets walked. Every other field is a leaf, which
-    includes ``council``. That field is a ``dict`` keyed by a council name, so its keys
-    are data rather than fields and this function cannot enumerate them.
+    includes ``council`` and ``providers``. Each of those is a ``dict`` keyed by a name the
+    operator chose, so its keys are data rather than fields and this function cannot
+    enumerate them.
 
     :param model: The model to walk.
     :param prefix: The path that leads to this model.
@@ -541,7 +605,7 @@ def single_underscore_aliases(settings_cls: type[BaseSettings]) -> dict[str, str
 
     Three rules keep the map unambiguous.
 
-    A nested path of one part gets no alias, because the two forms are already identical.
+    A path of one part gets no alias, because the two forms are already identical.
     A field on :class:`Settings` itself always wins, so ``SODBREAK_WEB_SECRET_KEY`` keeps
     reaching the ``web_secret_key`` secret even if :class:`WebSettings` later grows a
     ``secret_key`` field. And a single underscore name that two paths both claim gets
@@ -589,9 +653,10 @@ class UnderscoreEnvSettingsSource(EnvSettingsSource):
     The double underscore form keeps working, and it wins when both are set. So no
     existing compose file, document, or test changes meaning.
 
-    One case keeps needing the double underscore. ``council`` is a ``dict`` keyed by a
-    council name, so ``SODBREAK_COUNCIL__DEFAULT__MEMBERS`` holds a key in the middle of
-    the path and no field tree can predict it.
+    One rule keeps needing the double underscore. A table keyed by a name the operator chose
+    holds data in the middle of the path, and no field tree can predict it. ``council`` and
+    ``providers`` are both such tables, so ``SODBREAK_COUNCIL__DEFAULT__MEMBERS`` and
+    ``SODBREAK_PROVIDERS__VLLM__BASE_URL`` each need the double form.
     """
 
     def _load_env_vars(self) -> Mapping[str, str | None]:
@@ -621,6 +686,7 @@ class Settings(BaseSettings):
     :ivar project: The project under development and its promotion rule.
     :ivar council: Named council shapes. ``default`` scores targets. ``meta`` writes plans.
     :ivar models: A role name mapped to a pydantic-ai model string.
+    :ivar providers: Backends set from configuration. See :class:`ProviderSettings`.
     """
 
     model_config: ClassVar[SettingsConfigDict] = SettingsConfigDict(
@@ -655,6 +721,10 @@ class Settings(BaseSettings):
             "actor": "anthropic:claude-opus-5-5",
             "evidence": "anthropic:claude-sonnet-5",
         }
+    )
+    providers: dict[str, ProviderSettings] = Field(
+        default_factory=dict,
+        description="Backends set from configuration. Empty uses the shipped registry alone.",
     )
     jira: JiraSettings = Field(default_factory=JiraSettings)
     forge: ForgeSettings = Field(default_factory=ForgeSettings)

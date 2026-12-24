@@ -116,6 +116,14 @@ Two honest limits in the phase 3 work. Both are worth fixing, and neither blocks
 
 Four limits come out of the phase 4 work. The first two bound what a sweep can measure today.
 
+- Price a configured backend correctly, or report no price for it. A `[providers]` entry with
+  `kind = "openai-compatible"` builds an `OpenAIChatModel`, and that model reports its system
+  as `openai`. So `genai-prices` looks the model up in the OpenAI catalog. A self hosted model
+  then gets priced at an OpenAI rate, or at no rate, and neither number is the cost. A sweep
+  that mixes a hosted backend with a self hosted one would compare one real price against one
+  invented one, which is worse than comparing nothing. Two fixes exist. Carry a cost per
+  million tokens on the provider entry and use it. Or mark the verdict as unpriced and leave
+  the `usd` column empty for that row.
 - Add a control member axis to `shape_grid`. The grid varies the member count, the round
   count, the election strategy, the aggregator, and the model mix. It does not vary
   `control_member`, so a sweep cannot vary the one input `control_delta` measures. The column
@@ -233,6 +241,12 @@ Work worth doing, then notes from the phase 6 build.
   browser, so a script cannot confirm a maturity proposal. A token authenticated `POST` would
   fix that, and it needs an authentication design first. The `api-authn-authz` target scores
   that work, so the target is the specification.
+- Add a Settings page that reads the resolved configuration. The `[providers]` section lands
+  the configuration half of that work. A page would show which backends a process resolved,
+  which variables are set, and what `sodbreak llm check` reports, without a shell. It reads
+  and writes nothing, because a write path needs the token authentication above. A write path
+  also needs a decision this project has not made: a configuration file in git is the record,
+  so a page that edits one has to either write the file or hold a second source of truth.
 - Vendor htmx, or name a URL and a hash. `web.htmx_url` and `web.htmx_integrity` default to
   empty, so no page loads a script and the council transcript does not refresh itself. A
   deployment sets `SODBREAK_WEB_HTMX_URL` and `SODBREAK_WEB_HTMX_INTEGRITY`, or it drops the
@@ -339,6 +353,13 @@ Work worth doing, then notes from the phase 6 build.
 
 ## Developer experience
 
+- Print a clean message for a bad configuration value. Every command calls
+  `settings_from_args`, and a rejected value raises a `ValidationError` or a `ValueError`
+  straight to the terminal. So `maturity = 99` prints a pydantic traceback, and so does a
+  `[providers]` entry that names a backend nobody ships. The message inside the traceback is
+  already good. A person who sees forty lines of stack does not read it. Catch both at the
+  dispatcher in `cli/main.py`, print the message alone, and return `EXIT_USAGE`. Keep the
+  traceback behind `--log-level DEBUG`, because a developer wants it.
 - Add a `bitbucket-pipelines.yml` beside the GitHub Actions workflow. sodbreak must run
   against both forges, and only one has CI today.
 - Evaluate `ctlptl` with a local registry, which mise can install, for a faster inner loop

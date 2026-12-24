@@ -29,7 +29,7 @@ import pytest
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers import infer_provider_class
 
-from sodbreak.config import Settings
+from sodbreak.config import ProviderKind, ProviderSettings, Settings
 from sodbreak.llm.providers import (
     DEFAULT_PROVIDER,
     MODEL_DEFAULTS,
@@ -44,6 +44,7 @@ from sodbreak.llm.providers import (
     options_for,
     provider_for_model,
     resolve_model,
+    resolve_providers,
     spec_for,
 )
 from sodbreak.llm.registry import ModelRegistry
@@ -401,6 +402,21 @@ class TestAnAbsentExtra:
         monkeypatch.setattr("pydantic_ai.providers.infer_provider_class", _raise)
         assert not check_provider("anthropic").importable
 
+    def test_a_configured_backend_checks_the_openai_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A configured backend reaches ``OpenAIProvider``, not ``infer_provider_class``.
+
+        ``infer_provider_class`` raises on a prefix pydantic-ai never heard of, and that
+        prefix is exactly what a ``[providers]`` entry declares. So the check has to look
+        at the class that actually builds the client.
+
+        :param monkeypatch: The pytest attribute patcher.
+        """
+        table = resolve_providers({"vllm": VLLM})
+        monkeypatch.delattr("pydantic_ai.providers.openai.OpenAIProvider")
+        assert not check_provider("vllm", providers=table).importable
+
 
 class TestTheRegistryWiring:
     """Cover what :class:`ModelRegistry` does with the provider layer."""
@@ -489,3 +505,237 @@ class TestTheRegistryWiring:
         model = registry.model_for("role")
         assert isinstance(model, OpenAIChatModel)
         assert "from-flag" in str(model.client.base_url)
+
+
+#: One complete custom entry, reused by several tests below.
+VLLM = ProviderSettings(
+    kind=ProviderKind.OPENAI_COMPATIBLE,
+    base_url="http://vllm.internal:8000/v1",
+    model="vllm:qwen3-coder-30b",
+)
+
+
+class TestTheConfiguredProviders:
+    """Cover the ``[providers]`` merge onto the shipped registry.
+
+    This is how a deployment reaches a backend no Python file declares. Two paths exist.
+    An entry adjusts a shipped backend, or it declares a new OpenAI compatible one.
+
+    Every refusal below gets a test, and each one has the same reason. A setting that does
+    nothing is the worst outcome. The operator reads the file, sees the endpoint they
+    wrote, and the run still reaches the old one.
+    """
+
+    def test_no_configuration_returns_the_shipped_table(self) -> None:
+        """The common case adds nothing, so the result has to equal :data:`PROVIDERS`."""
+        assert resolve_providers() == PROVIDERS
+        assert resolve_providers({}) == PROVIDERS
+
+    def test_a_custom_entry_adds_a_prefix(self) -> None:
+        """The entry key becomes the model prefix a ``[models]`` role writes."""
+        table = resolve_providers({"vllm": VLLM})
+        assert set(table) == set(PROVIDERS) | {"vllm"}
+        assert table["vllm"].prefix == "vllm"
+        assert table["vllm"].model == "vllm:qwen3-coder-30b"
+        assert table["vllm"].kind is ProviderKind.OPENAI_COMPATIBLE
+
+    def test_the_merge_leaves_the_shipped_table_alone(self) -> None:
+        """:data:`PROVIDERS` is module state, so a mutation would leak across a process."""
+        before = dict(PROVIDERS)
+        resolve_providers({"vllm": VLLM, "ollama": ProviderSettings(base_url="http://box/v1")})
+        assert before == PROVIDERS
+
+    def test_a_custom_entry_carries_no_flag(self) -> None:
+        """A parser is built before any configuration file is read.
+
+        ``sphinx-argparse`` also calls every parser builder with no arguments. So a
+        configured backend can carry no command line flag, and
+        :func:`add_provider_args` keeps reading the shipped table alone.
+        """
+        table = resolve_providers({"vllm": VLLM})
+        assert table["vllm"].flags == ()
+        assert table["vllm"].dest == ""
+        assert "vllm" not in add_provider_args(argparse.ArgumentParser(prog="t")).format_help()
+
+    def test_a_custom_entry_resolves_its_endpoint(self) -> None:
+        """The TOML ``base_url`` lands in the argument default, not in a separate slot.
+
+        That keeps the project precedence rule intact. A flag beats a variable, and a
+        variable beats the file. See :meth:`ProviderArg.resolve`.
+        """
+        table = resolve_providers({"vllm": VLLM})
+        assert options_for("vllm", providers=table) == {"base_url": "http://vllm.internal:8000/v1"}
+
+    def test_a_variable_beats_the_configured_endpoint(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An operator has to redirect one process without editing the file.
+
+        :param monkeypatch: The pytest environment patcher.
+        """
+        monkeypatch.setenv("VLLM_BASE_URL", "http://from-env:8000/v1")
+        table = resolve_providers({"vllm": VLLM})
+        assert options_for("vllm", providers=table) == {"base_url": "http://from-env:8000/v1"}
+
+    def test_a_custom_entry_builds_an_openai_client(self) -> None:
+        """The whole point. A configured endpoint has to produce a usable model."""
+        table = resolve_providers({"vllm": VLLM})
+        model = build_model(
+            "vllm:qwen3-coder-30b",
+            options=options_for("vllm", providers=table),
+            providers=table,
+        )
+        assert isinstance(model, OpenAIChatModel)
+        assert model.model_name == "qwen3-coder-30b"
+        assert str(model.client.base_url) == "http://vllm.internal:8000/v1/"
+
+    def test_an_unset_credential_passes_as_none(self) -> None:
+        """``OpenAIProvider`` builds with ``None`` and raises on an empty string.
+
+        A self hosted server usually asks for no key. So the keyless path has to work, and
+        it only works because :func:`options_for` records no empty value.
+        """
+        table = resolve_providers({"vllm": VLLM})
+        options = options_for("vllm", providers=table)
+        assert "api_key" not in options
+        assert isinstance(build_model("vllm:q", options=options, providers=table), OpenAIChatModel)
+
+    def test_a_named_variable_supplies_the_credential(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The entry names a variable. It never holds the key itself.
+
+        :param monkeypatch: The pytest environment patcher.
+        """
+        monkeypatch.setenv("MY_VLLM_TOKEN", "not-a-real-testing-credential")
+        entry = VLLM.model_copy(update={"api_key_var": "MY_VLLM_TOKEN"})
+        table = resolve_providers({"vllm": entry})
+        assert options_for("vllm", providers=table)["api_key"] == ("not-a-real-testing-credential")
+        assert check_provider(
+            "vllm", options=options_for("vllm", providers=table), providers=table
+        ).ok
+
+    def test_a_missing_credential_fails_the_check(self) -> None:
+        """The named variable is unset, so the preflight has to name it."""
+        entry = VLLM.model_copy(update={"api_key_var": "MY_VLLM_TOKEN"})
+        table = resolve_providers({"vllm": entry})
+        result = check_provider(
+            "vllm", options=options_for("vllm", providers=table), providers=table
+        )
+        assert not result.ok
+        assert "MY_VLLM_TOKEN" in result.summary()
+
+    def test_an_entry_adjusts_a_shipped_backend(self) -> None:
+        """The second path. One shipped backend points somewhere else."""
+        table = resolve_providers({"ollama": ProviderSettings(base_url="http://box.local/v1")})
+        assert set(table) == set(PROVIDERS)
+        assert options_for("ollama", providers=table) == {"base_url": "http://box.local/v1"}
+        assert options_for("ollama") == {}
+
+    def test_an_adjusted_entry_can_replace_the_model(self) -> None:
+        """A deployment serves its own model behind a shipped backend's API."""
+        entry = ProviderSettings(model="ollama:qwen3-coder")
+        table = resolve_providers({"ollama": entry})
+        assert table["ollama"].model == "ollama:qwen3-coder"
+
+    def test_an_adjusted_entry_can_rename_the_credential_variable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One process may hold two keys for one backend, under two names.
+
+        :param monkeypatch: The pytest environment patcher.
+        """
+        monkeypatch.setenv("TEAM_OLLAMA_KEY", "not-a-real-testing-credential")
+        table = resolve_providers({"ollama": ProviderSettings(api_key_var="TEAM_OLLAMA_KEY")})
+        assert options_for("ollama", providers=table)["api_key"] == (
+            "not-a-real-testing-credential"
+        )
+
+    def test_an_unknown_name_raises_and_names_the_shipped_ones(self) -> None:
+        """A typo under a default kind would otherwise add a backend nothing can reach."""
+        with pytest.raises(UnknownProviderError, match=r"providers\.ollamma"):
+            resolve_providers({"ollamma": ProviderSettings(base_url="http://x/v1")})
+
+    def test_an_endpoint_on_a_hosted_backend_raises(self) -> None:
+        """``anthropic:`` reaches an address pydantic-ai owns, so the setting would do nothing."""
+        with pytest.raises(ValueError, match="takes no endpoint"):
+            resolve_providers({"anthropic": ProviderSettings(base_url="http://x/v1")})
+
+    def test_renaming_a_credential_this_project_never_passes_raises(self) -> None:
+        """This refusal stops a green check on a run that cannot start.
+
+        pydantic-ai reads ``ANTHROPIC_API_KEY`` itself, and the shipped spec passes no
+        credential to the constructor. A rename would move the preflight to the new name
+        and leave the run reading the old one. The check would pass and the call would
+        fail, which is worse than either alone.
+        """
+        with pytest.raises(ValueError, match="passes no credential"):
+            resolve_providers({"anthropic": ProviderSettings(api_key_var="TEAM_KEY")})
+
+    def test_a_mismatched_model_prefix_raises_on_a_shipped_backend(self) -> None:
+        """A model under ``[providers.ollama]`` has to start with ``ollama:``."""
+        with pytest.raises(ValueError, match="rather than 'ollama'"):
+            resolve_providers({"ollama": ProviderSettings(model="openai:gpt-5")})
+
+    def test_a_mismatched_model_prefix_raises_on_a_custom_backend(self) -> None:
+        """The entry key is the prefix, so a role in ``[models]`` could not reach this."""
+        entry = VLLM.model_copy(update={"model": "qwen:q"})
+        with pytest.raises(ValueError, match="Write vllm:<model> instead"):
+            resolve_providers({"vllm": entry})
+
+    def test_a_model_on_an_unknown_prefix_still_needs_the_table(self) -> None:
+        """Without the table the role falls through, which is the bug this keyword fixes."""
+        assert provider_for_model("vllm:qwen3-coder-30b") is None
+        table = resolve_providers({"vllm": VLLM})
+        spec = provider_for_model("vllm:qwen3-coder-30b", providers=table)
+        assert spec is not None
+        assert spec.name == "vllm"
+
+    def test_spec_for_names_the_configured_backend_in_an_error(self) -> None:
+        """The known list has to show the merged table, not the shipped one."""
+        with pytest.raises(UnknownProviderError, match="vllm"):
+            spec_for("nope", providers=resolve_providers({"vllm": VLLM}))
+
+    def test_an_endpoint_resolving_to_nothing_raises_at_build_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A build with no endpoint would reach the OpenAI API, which is the litellm misroute.
+
+        :param monkeypatch: The pytest environment patcher.
+        """
+        table = resolve_providers({"vllm": VLLM})
+        with pytest.raises(UnknownProviderError, match="no endpoint resolved"):
+            build_model("vllm:q", options={}, providers=table)
+
+    def test_the_check_reports_a_configured_backend_as_ready(self) -> None:
+        """``sodbreak llm check`` has to pass on an endpoint the file supplies."""
+        table = resolve_providers({"vllm": VLLM})
+        result = check_provider(
+            "vllm", options=options_for("vllm", providers=table), providers=table
+        )
+        assert result.ok
+        assert result.present == ("providers.vllm.base_url",)
+
+    def test_the_registry_reaches_a_configured_backend(self) -> None:
+        """The whole path, from settings to a built model.
+
+        A role naming a configured prefix has to work with no code change. This is the
+        test that proves the keyword threading reaches every call.
+        """
+        settings = _settings_with_models({"role": "vllm:qwen3-coder-30b"}).model_copy(
+            update={"providers": {"vllm": VLLM}}
+        )
+        registry = ModelRegistry.from_settings(settings)
+        assert registry.preflight() == {}
+        model = registry.model_for("role")
+        assert isinstance(model, OpenAIChatModel)
+        assert "vllm.internal" in str(model.client.base_url)
+
+    def test_the_registry_reports_a_configured_backend_as_broken(self) -> None:
+        """An unset credential on a configured backend has to surface before a run."""
+        entry = VLLM.model_copy(update={"api_key_var": "MY_VLLM_TOKEN"})
+        settings = _settings_with_models({"role": "vllm:qwen3-coder-30b"}).model_copy(
+            update={"providers": {"vllm": entry}}
+        )
+        registry = ModelRegistry.from_settings(settings)
+        assert registry.preflight() == {"role": ("providers.vllm.api_key_var ($MY_VLLM_TOKEN)",)}

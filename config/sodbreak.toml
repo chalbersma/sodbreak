@@ -73,6 +73,40 @@ model_mix = ["planner.deep", "planner.deep", "planner.contrarian"]
 # A self hosted LiteLLM gateway works through the litellm prefix. It talks HTTP to the
 # gateway and needs no Python package.
 # "councilor.alt" = "litellm:my-model"
+# A backend from the [providers] section below works the same way. The entry key is the
+# prefix a role writes here.
+# "councilor.alt" = "vllm:qwen3-coder-30b"
+
+# Backends this deployment reaches, beyond the five sodbreak ships. Run `sodbreak llm list`
+# to read the shipped five. The whole section is optional and it is empty by default.
+#
+# No credential goes in this file. An entry names the variable that holds the key, under
+# api_key_var. A key written here would reach a process, and then a committed file would
+# carry a credential.
+#
+# This table is keyed by a name you choose, exactly like [council]. So its environment
+# variables need the double underscore, such as SODBREAK_PROVIDERS__VLLM__BASE_URL. See
+# docs/configuration.md.
+#
+# Two kinds exist.
+#
+# "openai-compatible" declares a backend the code does not know. The entry key becomes the
+# model prefix, and sodbreak reaches it through OpenAIProvider. This covers a self hosted
+# vLLM, and any other endpoint that serves the OpenAI API. Both base_url and model are
+# required. The backend takes no command line flag, because a parser is built before this
+# file is read.
+# [providers.vllm]
+# kind = "openai-compatible"
+# base_url = "http://vllm.internal:8000/v1"
+# model = "vllm:qwen3-coder-30b"
+# api_key_var = "VLLM_API_KEY"
+
+# "built-in", the default kind, adjusts a backend sodbreak already carries. The entry key
+# has to name one. Use this to point ollama at another host, or to read its credential
+# from a variable of your own naming.
+# [providers.ollama]
+# base_url = "http://gpu-box.internal:11434/v1"
+# api_key_var = "TEAM_OLLAMA_KEY"
 
 [jira]
 url = ""

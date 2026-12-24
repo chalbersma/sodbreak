@@ -47,6 +47,14 @@ export LITELLM_API_KEY=
 # ordinary boto3 chain, so AWS_PROFILE and EKS Pod Identity both work with nothing set here.
 export AWS_BEARER_TOKEN_BEDROCK=
 
+# A backend the [providers] section of config/sodbreak.toml declares. The entry key sets
+# the variable names. An entry named vllm reads VLLM_BASE_URL, and the endpoint variable
+# beats the base_url the file supplies. The credential variable is whatever api_key_var
+# names, so pick a name and export it here. Nothing is exported below, because the shipped
+# configuration declares no such backend.
+# export VLLM_BASE_URL=
+# export VLLM_API_KEY=
+
 # ---------------------------------------------------------------------------------------
 # Jira. The work queue reads a JQL query, so the account needs browse and comment rights
 # on the project only.

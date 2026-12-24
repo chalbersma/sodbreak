@@ -10,6 +10,12 @@ The **provider registry**, this module, says how to reach a backend at all. It h
 credential, the endpoint, and the default model per provider. Adding a provider is one entry
 in :data:`PROVIDERS`. No CLI module and no council module changes.
 
+A deployment adds one without editing Python. The ``[providers]`` configuration section
+adjusts a shipped backend, or declares a new one that serves the OpenAI API.
+:func:`resolve_providers` merges that section over :data:`PROVIDERS`, and every function here
+accepts the result through a ``providers`` keyword. The keyword defaults to the shipped table,
+so a caller that holds no settings keeps working unchanged.
+
 Three jobs come out of one table.
 
 1. **Generated flags.** :func:`add_provider_args` writes the selector flags and one option
@@ -49,11 +55,14 @@ so a later release that renames one fails a test rather than a run.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
+
+from sodbreak.config import ProviderKind, ProviderSettings
 
 if TYPE_CHECKING:  # pragma: no cover - imported for typing only
     import argparse
+    from collections.abc import Mapping
 
     from pydantic_ai.models import Model
 
@@ -73,6 +82,7 @@ __all__ = [
     "options_for",
     "provider_for_model",
     "resolve_model",
+    "resolve_providers",
     "spec_for",
 ]
 
@@ -92,7 +102,9 @@ class ProviderArg:
     Three sources resolve in one order. A command line flag wins. The environment comes next.
     The ``default`` value is the floor.
 
-    :ivar flag: The command line option, such as ``--ollama-url``.
+    :ivar flag: The command line option, such as ``--ollama-url``. A provider that
+        configuration declared takes no flag, so it carries the configuration key instead,
+        such as ``providers.vllm.base_url``. Both forms only ever print.
     :ivar env_var: The variable that supplies it, such as ``OLLAMA_BASE_URL``.
     :ivar key: The provider constructor keyword this value becomes, such as ``api_base``. An
         empty string means pydantic-ai reads the variable itself, so nothing is passed. Only
@@ -140,8 +152,10 @@ class ProviderSpec:
     """One model backend sodbreak knows how to reach.
 
     :ivar name: The registry key, such as ``fireworks``.
-    :ivar flags: The short and long selector flags, such as ``("-F", "--fireworks")``.
-    :ivar prefix: The pydantic-ai model prefix. ``infer_provider_class`` has to accept it.
+    :ivar flags: The short and long selector flags, such as ``("-F", "--fireworks")``. A
+        provider that configuration declared carries none. See :func:`resolve_providers`.
+    :ivar prefix: The pydantic-ai model prefix. ``infer_provider_class`` has to accept it,
+        unless :attr:`kind` says this provider reaches its endpoint another way.
     :ivar model: A default model string for this provider, as ``prefix:model``.
     :ivar help: One line for the selector flag.
     :ivar args: Every credential and endpoint the provider reads. Each one says whether a run
@@ -149,22 +163,32 @@ class ProviderSpec:
     :ivar notes: An operational caveat the other fields cannot carry. Keep this to what
         changes an operator's action. The command prints it on a failure, so design
         rationale belongs in this module's own docstring instead.
+    :ivar kind: How to build the client. ``BUILT_IN`` asks pydantic-ai to resolve the prefix.
+        ``OPENAI_COMPATIBLE`` builds ``OpenAIProvider`` against :attr:`url_key` instead.
+    :ivar url_key: Which constructor keyword takes the endpoint, such as ``api_base``. An
+        empty string means the provider takes no endpoint, which is true of a hosted API.
+        ``[providers]`` reads this to know where a configured ``base_url`` belongs.
     """
 
     name: str
-    flags: tuple[str, str]
+    flags: tuple[str, ...]
     prefix: str
     model: str
     help: str
     args: tuple[ProviderArg, ...] = ()
     notes: str = ""
+    kind: ProviderKind = ProviderKind.BUILT_IN
+    url_key: str = ""
 
     @property
     def dest(self) -> str:
         """Return the argparse destination for the selector flag.
 
-        :returns: The attribute name argparse writes, such as ``fireworks``.
+        :returns: The attribute name argparse writes, such as ``fireworks``. A provider with
+            no selector flag returns an empty string.
         """
+        if len(self.flags) < 2:
+            return ""
         return self.flags[1].lstrip("-").replace("-", "_")
 
 
@@ -224,6 +248,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
                 help="Only a proxied Ollama needs a key. A local server needs none.",
             ),
         ),
+        url_key="base_url",
         notes=(
             "This provider has no base URL default and raises a clear error without one. "
             "An unset key is fine, because the provider substitutes a placeholder for a "
@@ -253,6 +278,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
                 help="The gateway key, when the gateway asks for one.",
             ),
         ),
+        url_key="api_base",
         notes=(
             "This provider reads no environment variable, and its base_url defaults to "
             "https://api.openai.com/v1/. So an unset endpoint does not fail. It sends the "
@@ -294,8 +320,162 @@ PROVIDERS: dict[str, ProviderSpec] = {
 #: holds the seat because the shipped ``[models]`` table already points most roles there.
 DEFAULT_PROVIDER = "anthropic"
 
-#: A flat provider to model string view, for a caller that resolves the model itself.
+#: A flat provider to model string view, for a caller that resolves the model itself. This
+#: covers the shipped backends alone, because a configured one has no default at import time.
 MODEL_DEFAULTS: dict[str, str] = {name: spec.model for name, spec in PROVIDERS.items()}
+
+
+def _custom_spec(name: str, entry: ProviderSettings) -> ProviderSpec:
+    """Build a spec for a backend that configuration declared.
+
+    The entry key becomes the model prefix, so ``[providers.vllm]`` serves
+    ``vllm:qwen3-coder-30b``. pydantic-ai does not know that prefix, which is why
+    :func:`build_model` reaches the endpoint through ``OpenAIProvider`` instead.
+
+    The endpoint lands as the argument's ``default`` rather than as its value. The ordinary
+    precedence then holds: a variable beats the file, and the file beats nothing.
+
+    :param name: The entry key.
+    :param entry: The configured entry.
+    :raises ValueError: The model string does not carry the entry key as its prefix.
+    :returns: The spec.
+    """
+    prefix, _, _ = entry.model.partition(":")
+    if prefix != name:
+        raise ValueError(
+            f"[providers.{name}] sets model = {entry.model!r}, which names the provider "
+            f"{prefix!r}. Write {name}:<model> instead, because the entry key is the prefix "
+            "a role in the [models] table has to use."
+        )
+
+    variable = name.upper().replace("-", "_")
+    args = [
+        ProviderArg(
+            flag=f"providers.{name}.base_url",
+            env_var=f"{variable}_BASE_URL",
+            key="base_url",
+            default=entry.base_url,
+            required=True,
+            help="The endpoint that serves the OpenAI API.",
+        )
+    ]
+    if entry.api_key_var:
+        args.append(
+            ProviderArg(
+                flag=f"providers.{name}.api_key_var",
+                env_var=entry.api_key_var,
+                key="api_key",
+                secret=True,
+                required=True,
+                help="The credential the endpoint asks for.",
+            )
+        )
+
+    return ProviderSpec(
+        name=name,
+        flags=(),
+        prefix=name,
+        model=entry.model,
+        help=f"Use {name}, an OpenAI compatible endpoint this project configured.",
+        args=tuple(args),
+        kind=ProviderKind.OPENAI_COMPATIBLE,
+        url_key="base_url",
+        notes=(
+            "This backend takes no command line flag, because a parser is built before any "
+            "configuration file is read. Reach it through the [models] table. Note also "
+            "that the built client reports its system as openai, so a cost report may "
+            "price a self hosted model at the OpenAI rate."
+        ),
+    )
+
+
+def _adjusted_arg(arg: ProviderArg, entry: ProviderSettings, url_key: str) -> ProviderArg:
+    """Apply one configured entry to one argument of a shipped provider.
+
+    :param arg: The shipped argument.
+    :param entry: The configured entry.
+    :param url_key: Which constructor keyword takes the endpoint.
+    :returns: The argument, adjusted or unchanged.
+    """
+    if entry.base_url and url_key and arg.key == url_key:
+        return replace(arg, default=entry.base_url)
+    if entry.api_key_var and arg.secret:
+        return replace(arg, env_var=entry.api_key_var)
+    return arg
+
+
+def _adjusted_spec(name: str, entry: ProviderSettings, spec: ProviderSpec) -> ProviderSpec:
+    """Apply one configured entry to a backend this module ships.
+
+    Each of the three refusals below stops a setting that would otherwise do nothing at all.
+    A silent no-op is the worst outcome here, because the operator reads the file, sees the
+    endpoint they wrote, and the run still reaches the old one.
+
+    :param name: The entry key.
+    :param entry: The configured entry.
+    :param spec: The shipped spec.
+    :raises ValueError: The entry sets a value this provider cannot take.
+    :returns: The adjusted spec.
+    """
+    if entry.base_url and not spec.url_key:
+        raise ValueError(
+            f"[providers.{name}] sets base_url, and that backend takes no endpoint. It "
+            "reaches a hosted API at an address pydantic-ai owns."
+        )
+    if entry.api_key_var and not any(arg.secret and arg.key for arg in spec.args):
+        raise ValueError(
+            f"[providers.{name}] sets api_key_var, and this project passes no credential to "
+            "that backend. pydantic-ai reads the variable itself, under the name it chose. A "
+            "rename would move the preflight and leave the run where it was."
+        )
+    if entry.model:
+        prefix, _, _ = entry.model.partition(":")
+        if prefix != spec.prefix:
+            raise ValueError(
+                f"[providers.{name}] sets model = {entry.model!r}, which names the provider "
+                f"{prefix!r} rather than {spec.prefix!r}."
+            )
+
+    return replace(
+        spec,
+        model=entry.model or spec.model,
+        args=tuple(_adjusted_arg(arg, entry, spec.url_key) for arg in spec.args),
+    )
+
+
+def resolve_providers(
+    configured: Mapping[str, ProviderSettings] | None = None,
+) -> dict[str, ProviderSpec]:
+    """Return the backend table one process actually uses.
+
+    :data:`PROVIDERS` holds the backends this module ships. The ``[providers]`` configuration
+    section adjusts one of those, or declares one the code never heard of. This merges the
+    two and every other function in this module accepts the result.
+
+    An empty section returns a copy of :data:`PROVIDERS`, which is the normal path.
+
+    :param configured: The ``[providers]`` section, from
+        :attr:`sodbreak.config.Settings.providers`.
+    :raises UnknownProviderError: An entry adjusts a backend that does not exist.
+    :raises ValueError: An entry sets a value its backend cannot take.
+    :returns: The effective table, keyed by provider name.
+    """
+    table = dict(PROVIDERS)
+    for name, entry in (configured or {}).items():
+        if entry.kind is ProviderKind.OPENAI_COMPATIBLE:
+            table[name] = _custom_spec(name, entry)
+            continue
+        try:
+            spec = table[name]
+        except KeyError as exc:
+            known = ", ".join(sorted(PROVIDERS))
+            raise UnknownProviderError(
+                f"[providers.{name}] adjusts a backend sodbreak ships, and none carries "
+                f"that name. Known backends: {known}. Set "
+                f'kind = "{ProviderKind.OPENAI_COMPATIBLE}" to declare a new one instead.'
+            ) from exc
+        table[name] = _adjusted_spec(name, entry, spec)
+    return table
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,23 +518,34 @@ class ProviderCheck:
         return "ready"
 
 
-def spec_for(provider: str) -> ProviderSpec:
+def spec_for(
+    provider: str,
+    *,
+    providers: Mapping[str, ProviderSpec] | None = None,
+) -> ProviderSpec:
     """Return one provider spec by name.
 
     :param provider: The registry key, such as ``fireworks``.
+    :param providers: The effective table, from :func:`resolve_providers`. ``None`` reads the
+        shipped backends alone, which is what a caller holding no settings wants.
     :raises UnknownProviderError: The registry holds no such provider.
     :returns: The spec.
     """
+    table = PROVIDERS if providers is None else providers
     try:
-        return PROVIDERS[provider]
+        return table[provider]
     except KeyError as exc:
-        known = ", ".join(sorted(PROVIDERS))
+        known = ", ".join(sorted(table))
         raise UnknownProviderError(
             f"no provider named {provider!r}. Known providers: {known}"
         ) from exc
 
 
-def provider_for_model(model: str) -> ProviderSpec | None:
+def provider_for_model(
+    model: str,
+    *,
+    providers: Mapping[str, ProviderSpec] | None = None,
+) -> ProviderSpec | None:
     """Return the spec whose prefix matches a model string.
 
     A model string may name a provider this registry does not carry. pydantic-ai supports
@@ -362,26 +553,34 @@ def provider_for_model(model: str) -> ProviderSpec | None:
     ``None`` and passes the string straight through.
 
     :param model: A model string, such as ``fireworks:deepseek-v3``.
+    :param providers: The effective table, from :func:`resolve_providers`.
     :returns: The matching spec, or ``None``.
     """
     prefix, _, _ = model.strip().partition(":")
-    for spec in PROVIDERS.values():
+    table = PROVIDERS if providers is None else providers
+    for spec in table.values():
         if spec.prefix == prefix:
             return spec
     return None
 
 
-def resolve_model(provider: str, model_override: str | None = None) -> str:
+def resolve_model(
+    provider: str,
+    model_override: str | None = None,
+    *,
+    providers: Mapping[str, ProviderSpec] | None = None,
+) -> str:
     """Return a concrete model string for one provider.
 
     :param provider: The registry key.
     :param model_override: A caller supplied model string, which wins.
+    :param providers: The effective table, from :func:`resolve_providers`.
     :raises UnknownProviderError: The registry holds no such provider.
     :returns: The model string.
     """
     if model_override:
         return model_override
-    return spec_for(provider).model
+    return spec_for(provider, providers=providers).model
 
 
 def add_provider_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -393,6 +592,11 @@ def add_provider_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParse
 
     This adds no model flag and no role flag. A command owns those, because a council command
     names a role and a connectivity command names a model.
+
+    This reads :data:`PROVIDERS` and takes no effective table. A parser is built before any
+    configuration file is read, so a configured backend cannot have a flag. ``sphinx-argparse``
+    also calls every parser builder with no arguments at all. A configured backend is still
+    reachable through the ``[models]`` table, which is the path a real run uses anyway.
 
     :param parser: The parser or subparser to extend.
     :returns: The same parser.
@@ -448,15 +652,26 @@ def build_provider_options(args: argparse.Namespace) -> tuple[str | None, dict[s
     return selected, options_for(selected, args)
 
 
-def options_for(provider: str, args: argparse.Namespace | None = None) -> dict[str, Any]:
+def options_for(
+    provider: str,
+    args: argparse.Namespace | None = None,
+    *,
+    providers: Mapping[str, ProviderSpec] | None = None,
+) -> dict[str, Any]:
     """Resolve the constructor arguments for one provider.
+
+    An empty value never lands in the mapping. That rule matters more than it looks.
+    ``OpenAIProvider`` builds with ``api_key=None`` and raises ``OpenAIError`` on
+    ``api_key=""``, so an exported but empty variable would fail a run that an unset variable
+    completes.
 
     :param provider: The registry key.
     :param args: Parsed arguments, when a command line supplied an override.
+    :param providers: The effective table, from :func:`resolve_providers`.
     :raises UnknownProviderError: The registry holds no such provider.
     :returns: The constructor arguments, holding only the values that resolved.
     """
-    spec = spec_for(provider)
+    spec = spec_for(provider, providers=providers)
     options: dict[str, Any] = {}
     for arg in spec.args:
         if not arg.key:
@@ -472,6 +687,7 @@ def check_provider(
     provider: str,
     *,
     options: dict[str, Any] | None = None,
+    providers: Mapping[str, ProviderSpec] | None = None,
 ) -> ProviderCheck:
     """Report whether a run against one provider can start.
 
@@ -482,10 +698,11 @@ def check_provider(
     :param provider: The registry key.
     :param options: Constructor arguments the caller already resolved. A key present here
         counts as supplied, so a command line override is honored.
+    :param providers: The effective table, from :func:`resolve_providers`.
     :raises UnknownProviderError: The registry holds no such provider.
     :returns: The result.
     """
-    spec = spec_for(provider)
+    spec = spec_for(provider, providers=providers)
     supplied = dict(options or {})
 
     missing: list[str] = []
@@ -506,7 +723,12 @@ def check_provider(
     )
 
 
-def missing_for_model(model: str, *, options: dict[str, Any] | None = None) -> tuple[str, ...]:
+def missing_for_model(
+    model: str,
+    *,
+    options: dict[str, Any] | None = None,
+    providers: Mapping[str, ProviderSpec] | None = None,
+) -> tuple[str, ...]:
     """Return every required argument a model string cannot resolve.
 
     The council code calls this before a run. A role pointing at an unreachable backend then
@@ -517,13 +739,14 @@ def missing_for_model(model: str, *, options: dict[str, Any] | None = None) -> t
 
     :param model: A model string.
     :param options: Constructor arguments the caller already resolved.
+    :param providers: The effective table, from :func:`resolve_providers`.
     :returns: The missing argument descriptions. Empty means the model is reachable.
     """
-    spec = provider_for_model(model)
+    spec = provider_for_model(model, providers=providers)
     if spec is None:
         return ()
-    resolved = options if options is not None else options_for(spec.name)
-    return check_provider(spec.name, options=resolved).missing
+    resolved = options if options is not None else options_for(spec.name, providers=providers)
+    return check_provider(spec.name, options=resolved, providers=providers).missing
 
 
 def _importable(spec: ProviderSpec) -> bool:
@@ -533,9 +756,20 @@ def _importable(spec: ProviderSpec) -> bool:
     ``infer_provider_class`` raises ``ImportError`` when the extra is absent and
     ``ValueError`` when the prefix is unknown. Both mean the run cannot start.
 
+    A configured backend takes the other path on purpose. ``infer_provider_class`` raises
+    ``ValueError`` for a prefix pydantic-ai never heard of, and that prefix is exactly what a
+    ``[providers]`` entry declares. So this checks the class that actually builds it.
+
     :param spec: The provider spec.
     :returns: True when the client class imports.
     """
+    if spec.kind is ProviderKind.OPENAI_COMPATIBLE:
+        try:
+            from pydantic_ai.providers.openai import OpenAIProvider  # noqa: F401
+        except ImportError:
+            return False
+        return True
+
     from pydantic_ai.providers import infer_provider_class
 
     try:
@@ -545,29 +779,42 @@ def _importable(spec: ProviderSpec) -> bool:
     return True
 
 
-def build_model(model: str, *, options: dict[str, Any] | None = None) -> Model | str:
+def build_model(
+    model: str,
+    *,
+    options: dict[str, Any] | None = None,
+    providers: Mapping[str, ProviderSpec] | None = None,
+) -> Model | str:
     """Return something an ``Agent`` accepts for one model string.
 
     Most calls return the string unchanged, because pydantic-ai reads the prefix and the
     environment variable itself. That path stays the default, because a hand built provider
     skips pydantic-ai's own resolution and a future provider default with it.
 
-    The string becomes a built model in one case. When the caller supplies a constructor
-    argument that no environment variable covers, this builds the provider and hands it to
-    ``infer_model``. pydantic-ai then picks the model class, so this module never hardcodes
-    one and never drifts from the class pydantic-ai would have chosen.
+    The string becomes a built model in two cases.
+
+    1. The caller supplies a constructor argument that no environment variable covers. This
+       builds the provider and hands it to ``infer_model``. pydantic-ai then picks the model
+       class, so this module never hardcodes one and never drifts from the class pydantic-ai
+       would have chosen.
+    2. A ``[providers]`` entry declared the backend. pydantic-ai cannot resolve that prefix
+       at all, so this builds ``OpenAIChatModel`` over ``OpenAIProvider`` itself.
 
     :param model: A model string, such as ``litellm:my-model``.
     :param options: Constructor arguments from :func:`build_provider_options`. An empty
-        mapping returns the string.
+        mapping returns the string, unless a configured backend serves it.
+    :param providers: The effective table, from :func:`resolve_providers`.
     :returns: A model instance when an argument needs passing, else the string.
     """
     resolved = dict(options or {})
-    if not resolved:
+    spec = provider_for_model(model, providers=providers)
+    if spec is None:
         return model
 
-    spec = provider_for_model(model)
-    if spec is None:
+    if spec.kind is ProviderKind.OPENAI_COMPATIBLE:
+        return _build_openai_compatible(model, spec, resolved)
+
+    if not resolved:
         return model
 
     from pydantic_ai.models import infer_model
@@ -575,3 +822,37 @@ def build_model(model: str, *, options: dict[str, Any] | None = None) -> Model |
 
     provider_class = infer_provider_class(spec.prefix)
     return infer_model(model, provider_factory=lambda _name: provider_class(**resolved))
+
+
+def _build_openai_compatible(
+    model: str,
+    spec: ProviderSpec,
+    options: dict[str, Any],
+) -> Model:
+    """Build a model for a backend that configuration declared.
+
+    The credential passes as ``None`` when nothing supplies one, never as an empty string.
+    ``OpenAIProvider`` builds with ``None`` and raises ``OpenAIError`` on ``""``, so the
+    difference decides whether a keyless self hosted server works.
+
+    :param model: The model string, such as ``vllm:qwen3-coder-30b``.
+    :param spec: The spec :func:`resolve_providers` built for it.
+    :param options: The resolved constructor arguments.
+    :raises UnknownProviderError: Nothing resolved an endpoint for this backend.
+    :returns: A model instance pointed at the configured endpoint.
+    """
+    base_url = options.get("base_url")
+    if not base_url:
+        raise UnknownProviderError(
+            f"no endpoint resolved for the configured provider {spec.name!r}. Set "
+            f"base_url under [providers.{spec.name}]."
+        )
+
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    _, _, name = model.strip().partition(":")
+    return OpenAIChatModel(
+        name,
+        provider=OpenAIProvider(base_url=base_url, api_key=options.get("api_key")),
+    )

@@ -10,9 +10,11 @@ registry that answers every role with a pydantic-ai ``TestModel``. A test and a 
 need no key and no network, and the council code takes no branch for it.
 
 :mod:`sodbreak.llm.providers` sits under this. That module says how to reach a backend, and
-this one says which backend fills a seat. The registry calls it for two things. It passes a
-constructor argument no environment variable supplies, such as a LiteLLM gateway URL. And
-:meth:`ModelRegistry.preflight` reports an unreachable role before the first call.
+this one says which backend fills a seat. The registry calls it for three things. It merges
+the ``[providers]`` configuration over the shipped backends, so a role may name one that no
+Python file declares. It passes a constructor argument no environment variable supplies, such
+as a LiteLLM gateway URL. And :meth:`ModelRegistry.preflight` reports an unreachable role
+before the first call.
 
 :var TEST_MODEL: The value that selects the test path on the command line.
 :var MODEL_STRING_PATTERN: The shape a configured model string has to match.
@@ -29,10 +31,12 @@ from pydantic_ai.models.test import TestModel
 
 from sodbreak.config import Settings
 from sodbreak.llm.providers import (
+    ProviderSpec,
     build_model,
     missing_for_model,
     options_for,
     provider_for_model,
+    resolve_providers,
 )
 
 __all__ = [
@@ -98,6 +102,7 @@ class ModelRegistry:
         *,
         test_models: Mapping[str, Model] | None = None,
         provider_options: Mapping[str, Mapping[str, Any]] | None = None,
+        providers: Mapping[str, ProviderSpec] | None = None,
     ) -> None:
         """Hold the role table.
 
@@ -107,12 +112,16 @@ class ModelRegistry:
         :param provider_options: A provider name mapped to its constructor arguments, from
             :func:`sodbreak.llm.providers.build_provider_options`. An absent provider gets
             the model string unchanged, which is the normal path.
+        :param providers: The effective backend table, from
+            :func:`sodbreak.llm.providers.resolve_providers`. ``None`` reads the shipped
+            backends alone, so a role pointing at a configured backend needs this.
         """
         self._models = dict(models or {})
         self._test_models = dict(test_models or {})
         self._provider_options = {
             name: dict(options) for name, options in (provider_options or {}).items()
         }
+        self._providers = dict(providers) if providers is not None else None
 
     @classmethod
     def from_settings(
@@ -127,19 +136,25 @@ class ModelRegistry:
         is what carries a LiteLLM gateway URL to the provider, because ``LiteLLMProvider``
         reads no variable of its own.
 
+        The ``[providers]`` section merges over the shipped backends first, so a role may
+        point at a backend the code never heard of. This resolves that table once and holds
+        it, because the merge validates every entry and a per call merge would repeat the
+        work for every role.
+
         :param settings: The resolved configuration.
         :param provider_options: An override per provider, such as a command line flag. It
             replaces the environment resolution for that provider alone.
         :returns: A registry that answers every configured role.
         """
+        providers = resolve_providers(settings.providers)
         resolved: dict[str, dict[str, Any]] = {}
         for model in settings.models.values():
-            spec = provider_for_model(model)
+            spec = provider_for_model(model, providers=providers)
             if spec is not None and spec.name not in resolved:
-                resolved[spec.name] = options_for(spec.name)
+                resolved[spec.name] = options_for(spec.name, providers=providers)
         for name, options in (provider_options or {}).items():
             resolved[name] = dict(options)
-        return cls(models=settings.models, provider_options=resolved)
+        return cls(models=settings.models, provider_options=resolved, providers=providers)
 
     @classmethod
     def for_testing(
@@ -209,7 +224,11 @@ class ModelRegistry:
         if role in self._test_models:
             return self._test_models[role]
         model = self.resolve(role)
-        return build_model(model, options=self._options_for_model(model))
+        return build_model(
+            model,
+            options=self._options_for_model(model),
+            providers=self._providers,
+        )
 
     def preflight(self) -> dict[str, tuple[str, ...]]:
         """Report every role that cannot reach its backend.
@@ -228,7 +247,11 @@ class ModelRegistry:
             if role in self._test_models:
                 continue
             model = self.resolve(role)
-            missing = missing_for_model(model, options=self._options_for_model(model))
+            missing = missing_for_model(
+                model,
+                options=self._options_for_model(model),
+                providers=self._providers,
+            )
             if missing:
                 broken[role] = missing
         return broken
@@ -239,7 +262,7 @@ class ModelRegistry:
         :param model: A model string.
         :returns: The arguments, or an empty mapping when the registry holds none.
         """
-        spec = provider_for_model(model)
+        spec = provider_for_model(model, providers=self._providers)
         if spec is None:
             return {}
         return dict(self._provider_options.get(spec.name, {}))

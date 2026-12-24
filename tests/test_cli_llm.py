@@ -22,6 +22,7 @@ import pytest
 
 from sodbreak.cli import llm_cmd
 from sodbreak.cli.common import EXIT_OK, EXIT_USAGE
+from sodbreak.llm.providers import PROVIDERS
 
 #: A value no provider would accept. It stands in for a key, so a test can assert that the
 #: output never carries it.
@@ -85,16 +86,72 @@ class TestList:
         assert "required" in out
         assert "optional" in out
 
-    def test_it_reads_no_configuration(self, capsys: pytest.CaptureFixture[str]) -> None:
-        """``list`` answers from the registry alone.
+    def test_it_needs_no_configuration_file(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """The action has to work before a project has a configuration file.
 
-        The action must work before a project has a configuration file, because an operator
-        runs it while setting one up.
+        An operator runs ``list`` while setting the file up, so an absent file prints the
+        shipped backends rather than an error.
 
         :param capsys: The pytest output capture.
         """
         assert _run("list") == EXIT_OK
         assert capsys.readouterr().out
+
+    def test_it_prints_a_configured_backend(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        """A ``[providers]`` entry has to appear beside the shipped backends.
+
+        The entry prints a configuration key where a shipped backend prints a flag, and it
+        prints no flags line at all. A parser is built before any configuration file is
+        read, so a configured backend can carry no flag.
+
+        :param capsys: The pytest output capture.
+        :param tmp_path: The pytest temporary directory.
+        """
+        path = tmp_path / "sodbreak.toml"
+        path.write_text(
+            '[providers.vllm]\nkind = "openai-compatible"\n'
+            'base_url = "http://vllm.internal:8000/v1"\nmodel = "vllm:qwen3-coder-30b"\n',
+            encoding="utf-8",
+        )
+        assert _run("list", "--config", str(path)) == EXIT_OK
+        out = capsys.readouterr().out
+        assert "vllm:qwen3-coder-30b" in out
+        assert "configured, openai-compatible" in out
+        assert "providers.vllm.base_url" in out
+        assert "$VLLM_BASE_URL" in out
+        block = out.split("\n\nvllm\n", 1)[1].split("\n\n", 1)[0]
+        assert "flags" not in block
+        assert "note" in block
+        assert "(default http://vllm.internal:8000/v1)" in block
+
+    def test_it_marks_an_adjusted_backend(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+    ) -> None:
+        """An adjusted shipped backend has to say that it was adjusted.
+
+        Without the marker the output is identical to the shipped entry apart from one
+        value, and an operator cannot tell a setting that took effect from one that did
+        nothing.
+
+        :param capsys: The pytest output capture.
+        :param tmp_path: The pytest temporary directory.
+        """
+        path = tmp_path / "sodbreak.toml"
+        path.write_text(
+            '[providers.ollama]\nbase_url = "http://gpu-box.internal:11434/v1"\n',
+            encoding="utf-8",
+        )
+        assert _run("list", "--config", str(path)) == EXIT_OK
+        out = capsys.readouterr().out
+        assert "shipped, adjusted by [providers.ollama]" in out
+        assert "(default http://gpu-box.internal:11434/v1)" in out
+        assert out.count("source  shipped, built-in") == len(PROVIDERS) - 1
 
 
 class TestCheck:

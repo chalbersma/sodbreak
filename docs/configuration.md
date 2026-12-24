@@ -50,9 +50,11 @@ and resolves `SODBREAK_FORGE_BASE_URL` to `forge.base_url`. It matches whole fie
 rather than splitting on every underscore, which is why a field name holding an underscore
 works. The double underscore form still works, and it wins when both are set.
 
-One setting keeps needing the double underscore. `council` is a table keyed by a council
-name, so `SODBREAK_COUNCIL__DEFAULT__MEMBERS` holds data in the middle of the path and no
-field tree can predict it.
+One rule keeps needing the double underscore. Two tables are keyed by a name an operator
+chose rather than by a field name. `council` is one and `providers` is the other. The key
+sits in the middle of the path, and no field tree can predict it. So
+`SODBREAK_COUNCIL__DEFAULT__MEMBERS` and `SODBREAK_PROVIDERS__VLLM__BASE_URL` each need the
+double form.
 
 :::{warning}
 A misspelled name is still dropped in silence, because `extra="ignore"` is set. Run
@@ -111,6 +113,72 @@ swaps the whole mix. This is what makes a sweep cheap to run.
 pydantic-ai resolves the prefix itself. `anthropic:` reaches Claude. `fireworks:` reaches
 Fireworks AI. `litellm:` reaches a self hosted LiteLLM gateway over HTTP, and it needs no
 Python package. A test uses `test`, which selects `TestModel` and makes no network call.
+
+## Providers
+
+`sodbreak` ships five backends. Run `sodbreak llm list` to read them, along with the variable
+behind each credential. The `[providers]` table reaches a sixth. It is optional, and it is
+empty by default.
+
+Two kinds exist, and `kind` picks between them.
+
+### Declare a new backend
+
+`kind = "openai-compatible"` declares a backend the code does not know. The entry key becomes
+the model prefix, and `sodbreak` reaches the endpoint through `OpenAIProvider`. This covers a
+self hosted vLLM, a vendor that serves the OpenAI API, and any other endpoint that speaks it.
+
+```toml
+[providers.vllm]
+kind = "openai-compatible"
+base_url = "http://vllm.internal:8000/v1"
+model = "vllm:qwen3-coder-30b"
+api_key_var = "VLLM_API_KEY"
+
+[models]
+"councilor.deep" = "vllm:qwen3-coder-30b"
+```
+
+Both `base_url` and `model` are required, and `model` has to start with the entry key. The
+entry key is the prefix a role writes, so a mismatch would name a backend that does not exist.
+
+The credential is optional. A self hosted server usually asks for none, and `sodbreak` then
+reaches it with no key rather than with an empty one. The difference matters, because
+`OpenAIProvider` builds with no credential and raises on an empty string.
+
+### Adjust a backend that ships
+
+`kind = "built-in"` is the default. The entry key has to name one of the five shipped
+backends. Use this to point `ollama` at another host, or to read a credential from a variable
+of your own naming.
+
+```toml
+[providers.ollama]
+base_url = "http://gpu-box.internal:11434/v1"
+api_key_var = "TEAM_OLLAMA_KEY"
+```
+
+An entry that would do nothing raises rather than passing in silence. A `base_url` on a
+hosted backend raises, because `anthropic:` reaches an address pydantic-ai owns. An
+`api_key_var` on `anthropic`, `fireworks`, or `bedrock` raises too, because pydantic-ai reads
+those variables itself under the name it chose. A rename would move the preflight and leave
+the run where it was.
+
+### Two limits worth knowing
+
+A configured backend carries no command line flag. A parser is built before any configuration
+file is read, so the flag cannot exist. Reach the backend through the `[models]` table, and
+override the endpoint with the environment variable `sodbreak llm list` prints.
+
+A built client reports its system as `openai`. So a cost report may price a self hosted model
+at the OpenAI rate.
+
+:::{warning}
+No credential goes in this table. `api_key_var` names the variable that holds the key, and it
+never holds the key. The TOML secret filter covers the five fields on `Settings` itself, and
+a nested table is out of its reach. A key written here would reach the process, and then a
+committed file would carry a credential.
+:::
 
 ## Council shape
 
