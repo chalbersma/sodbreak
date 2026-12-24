@@ -1,0 +1,130 @@
+{#
+  The settings page. It reads and writes nothing.
+
+  No value of a secret renders here. A credential shows as a variable name and a set or
+  unset state. The configuration block comes from Settings.redacted, so a set secret renders
+  as a mask and an unset one renders as null.
+#}
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block heading %}Settings{% endblock %}
+
+{% block content %}
+  <p class="lead">
+    What this process resolved. The page reads and writes nothing, so a change goes in
+    <code>config/sodbreak.toml</code> or in the environment, and the process restarts.
+  </p>
+  <p class="warn">
+    No credential value renders on this page. A secret shows as a variable name and a set or
+    unset state.
+  </p>
+
+  <h2>Model backends</h2>
+  <p class="note">
+    The five sodbreak ships, plus every entry the <code>[providers]</code> section adds.
+    <em>shipped</em> means the configuration left the entry alone. The check makes no network
+    call. It asks whether pydantic-ai can build the client and whether every required value
+    resolved.
+  </p>
+
+  {% for backend in backends %}
+    <div class="card">
+      <h3>{{ backend.name }}</h3>
+      <dl class="pairs">
+        <dt>source</dt><dd>{{ backend.source }}, {{ backend.kind }}</dd>
+        <dt>model</dt><dd>{{ backend.model }}</dd>
+        {% if backend.flags %}<dt>flags</dt><dd>{{ backend.flags }}</dd>{% endif %}
+        <dt>purpose</dt><dd>{{ backend.help }}</dd>
+      </dl>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Setting</th>
+            <th>Variable</th>
+            <th>Need</th>
+            <th>Kind</th>
+            <th>State</th>
+            <th>Default</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for arg in backend.args %}
+            <tr class="status-{{ arg.state }}">
+              <td><code>{{ arg.flag }}</code></td>
+              <td><code>${{ arg.env_var }}</code></td>
+              <td>{{ arg.need }}</td>
+              <td>{{ arg.kind }}</td>
+              <td>{{ 'set' if arg.set else 'unset' }}</td>
+              <td>{{ arg.default }}</td>
+            </tr>
+          {% else %}
+            <tr><td colspan="6">This backend needs no value at all.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+
+      <p class="reason status-{{ backend.state }}">{{ backend.summary }}</p>
+      {% if backend.notes %}<p class="note">{{ backend.notes }}</p>{% endif %}
+    </div>
+  {% endfor %}
+
+  <h2>Council seats</h2>
+  <p class="note">
+    Council code names a role and never a model, so the <code>[models]</code> table swaps the
+    whole mix from one place. A seat that cannot start names the value that would fix it.
+  </p>
+  <table>
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Model</th>
+        <th>Backend</th>
+        <th>State</th>
+        <th>Unset and required</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for role in roles %}
+        <tr class="status-{{ role.state }}">
+          <td>{{ role.role }}</td>
+          <td><code>{{ role.model }}</code></td>
+          <td>{{ role.backend }}</td>
+          <td>{{ 'ready' if role.state == 'pass' else 'cannot start' }}</td>
+          <td>{{ role.missing }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="5">The [models] table is empty.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>Configuration files</h2>
+  <p class="note">
+    The loader reads these in increasing order of precedence.
+    <code>SODBREAK_CONFIG_FILE</code> replaces the whole list. A path given as
+    <code>sodbreak serve --config</code> does not appear, because the settings resolve before
+    the application is built and nothing records it.
+  </p>
+  <table>
+    <thead>
+      <tr><th>Path</th><th>State</th></tr>
+    </thead>
+    <tbody>
+      {% for candidate in config_paths %}
+        <tr class="status-{{ 'pass' if candidate.found else 'none' }}">
+          <td><code>{{ candidate.path }}</code></td>
+          <td>{{ 'found' if candidate.found else 'missing' }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>Resolved configuration</h2>
+  <p class="note">
+    Every value this process resolved, with each secret masked. This is the payload
+    <code>sodbreak config show</code> prints. An environment variable beats a file, so a
+    value here may match no file on disk.
+  </p>
+  <pre>{{ config }}</pre>
+{% endblock %}

@@ -241,12 +241,13 @@ Work worth doing, then notes from the phase 6 build.
   browser, so a script cannot confirm a maturity proposal. A token authenticated `POST` would
   fix that, and it needs an authentication design first. The `api-authn-authz` target scores
   that work, so the target is the specification.
-- Add a Settings page that reads the resolved configuration. The `[providers]` section lands
-  the configuration half of that work. A page would show which backends a process resolved,
-  which variables are set, and what `sodbreak llm check` reports, without a shell. It reads
-  and writes nothing, because a write path needs the token authentication above. A write path
-  also needs a decision this project has not made: a configuration file in git is the record,
-  so a page that edits one has to either write the file or hold a second source of truth.
+- Add a write path to the Settings page. The page reads the resolved configuration today at
+  `/settings/`, and it writes nothing. A write needs the token authentication above. It also
+  needs a decision this project has not made: a configuration file in git is the record, so
+  a page that edits one has to either write that file or hold a second source of truth.
+- Record the path that `sodbreak serve --config PATH` read. The flag resolves the settings
+  before `create_app` runs, and nothing keeps the path. So the Settings page lists the
+  default candidates and says it cannot see the flag. One field on `Settings` would fix it.
 - Vendor htmx, or name a URL and a hash. `web.htmx_url` and `web.htmx_integrity` default to
   empty, so no page loads a script and the council transcript does not refresh itself. A
   deployment sets `SODBREAK_WEB_HTMX_URL` and `SODBREAK_WEB_HTMX_INTEGRITY`, or it drops the

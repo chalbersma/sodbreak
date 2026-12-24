@@ -118,7 +118,7 @@ Python package. A test uses `test`, which selects `TestModel` and makes no netwo
 
 `sodbreak` ships five backends. Run `sodbreak llm list` to read them, along with the variable
 behind each credential. The `[providers]` table reaches a sixth. It is optional, and it is
-empty by default.
+empty by default. [The settings page](web.md) shows the same table in a browser.
 
 Two kinds exist, and `kind` picks between them.
 
