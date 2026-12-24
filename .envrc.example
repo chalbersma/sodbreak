@@ -78,10 +78,19 @@ export SODBREAK_JIRA_TOKEN=
 # The organization and the repository are private rather than secret, so they follow the
 # same rule as the Jira values above. Set them here or in config/sodbreak.local.toml.
 # ---------------------------------------------------------------------------------------
-export SODBREAK_FORGE_KIND=
+# Which forge. Two values work: github or bitbucket. The spelling is lower case and exact,
+# because nothing normalizes it. `bitbucket` covers Cloud and Data Center both, and the base
+# URL below picks between them.
+#
+# This line stays commented out, and that is deliberate. The setting defaults to github, and
+# an empty export beats a default. A blank value here would reach `forge_for` and raise
+# `forge.kind is ''`, which reads as a bug rather than as an unfilled line.
+# export SODBREAK_FORGE_KIND=github
 export SODBREAK_FORGE_ORG=
 export SODBREAK_FORGE_REPO=
 export SODBREAK_GITHUB_TOKEN=
+# A Bitbucket Data Center HTTP access token, or a Bitbucket Cloud API token. Both travel as
+# a bearer token. A Cloud app password needs basic authentication, so it does not work.
 export SODBREAK_BITBUCKET_TOKEN=
 # Bitbucket Data Center needs its base URL. Bitbucket Cloud and GitHub do not.
 export SODBREAK_FORGE_BASE_URL=

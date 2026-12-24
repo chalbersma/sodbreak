@@ -29,7 +29,8 @@ from pydantic import SecretStr
 from sodbreak.config import load_settings
 from sodbreak.forges.base import ProtectedBranchError, RepoRef
 from sodbreak.forges.workspace import (
-    CREDENTIAL_HELPER,
+    DEFAULT_GIT_USERNAME,
+    GIT_USERNAMES,
     SCRATCH_DIR,
     TOKEN_ENV,
     Commit,
@@ -37,6 +38,7 @@ from sodbreak.forges.workspace import (
     Workspace,
     WorkspaceManager,
     commit_message,
+    credential_helper,
     repo_url_for,
     run_git,
 )
@@ -621,7 +623,43 @@ class TestTheCredentialHandling:
             worktree_root=tmp_path / "worktrees",
             token=SecretStr("secret-token"),
         )
-        assert manager._auth_arguments() == ["-c", f"credential.helper={CREDENTIAL_HELPER}"]
+        expected = credential_helper(DEFAULT_GIT_USERNAME)
+        assert manager._auth_arguments() == ["-c", f"credential.helper={expected}"]
+
+    @pytest.mark.parametrize(
+        ("kind", "username"), [("github", "x-access-token"), ("bitbucket", "x-token-auth")]
+    )
+    def test_the_kind_picks_the_user_name(
+        self, monkeypatch: pytest.MonkeyPatch, no_config_file: Path, kind: str, username: str
+    ) -> None:
+        """Bitbucket Cloud refuses an access token under any other name.
+
+        So a shared user name would clone on one forge and fail on the other. The failure
+        reads as a bad token rather than as a wrong user name, which is why this is a test.
+        """
+        monkeypatch.setenv("SODBREAK_FORGE_KIND", kind)
+        manager = WorkspaceManager.from_settings(load_settings(), token=SecretStr("t"))
+        assert manager.git_username == username
+        assert username in credential_helper(manager.git_username)
+
+    def test_a_configured_user_name_wins(
+        self, monkeypatch: pytest.MonkeyPatch, no_config_file: Path
+    ) -> None:
+        """A forge sodbreak never heard of needs an escape hatch."""
+        monkeypatch.setenv("SODBREAK_FORGE_GIT_USERNAME", "someone")
+        assert WorkspaceManager.from_settings(load_settings()).git_username == "someone"
+
+    def test_every_known_kind_has_a_user_name(self) -> None:
+        """`forge_for` and this mapping must agree, or one kind falls back in silence."""
+        from sodbreak.forges.bitbucket import BitbucketForge
+        from sodbreak.forges.github import GitHubForge
+
+        assert set(GIT_USERNAMES) == {GitHubForge.kind, BitbucketForge.kind}
+
+    def test_the_helper_holds_no_token(self) -> None:
+        """The user name is not a secret. The token still travels in the environment."""
+        assert "secret" not in credential_helper("x-token-auth")
+        assert TOKEN_ENV in credential_helper("x-token-auth")
 
     def test_the_token_travels_in_the_environment(self, tmp_path: Path) -> None:
         manager = WorkspaceManager(

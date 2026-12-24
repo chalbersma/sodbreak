@@ -235,6 +235,27 @@ class TestTheScanner:
         line = "SODBREAK_JIRA_TOKEN=" + "s3cr3t-value-here"
         assert scan(scratch_repo, "config/local.sh", f"{line}\n") == 1
 
+    def test_two_blank_exports_in_a_row_are_clean(self, scratch_repo: Path) -> None:
+        """The false positive the wide spacing class caused.
+
+        ``.envrc.example`` is a column of blank exports. The rule used a whitespace class
+        that matches a newline, so the gap after the equals sign crossed the blank
+        assignment and the value class matched the start of the next line. A path allowlist
+        hid it for the example file itself, and the same two lines in a documentation page
+        failed the commit.
+
+        The name and the equals sign join at run time, for the reason :data:`FAKE_KEY_ID`
+        states. gitleaks scans this file too, and the joined form is a real finding here.
+        """
+        names = ["SODBREAK_GITHUB_TOKEN", "SODBREAK_BITBUCKET_TOKEN"]
+        text = "".join(f"export {name}" + "=\n" for name in names)
+        assert scan(scratch_repo, "docs/guide.md", text) == 0
+
+    def test_a_value_after_a_tab_is_still_a_finding(self, scratch_repo: Path) -> None:
+        """The narrower spacing class must still reach a value a tab pushed away."""
+        line = "SODBREAK_WEB_SECRET_KEY\t=\t" + "s3cr3t-value-here"
+        assert scan(scratch_repo, "config/local.sh", f"{line}\n") == 1
+
     def test_a_provider_key_is_a_finding(self, scratch_repo: Path) -> None:
         """The sodbreak-provider-key rule covers the four model providers."""
         line = "ANTHROPIC_API_KEY=" + "sk-ant-not-telling-you"

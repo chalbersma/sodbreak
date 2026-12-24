@@ -28,7 +28,8 @@ Garbage collection runs in one place
 The token never reaches a command line or a config file
     ``git`` reads it from the environment through a credential helper. A token in a URL
     lands in ``.git/config`` and in ``ps`` output. The helper here echoes the value of
-    :data:`TOKEN_ENV`, so the token travels in the process environment only.
+    :data:`TOKEN_ENV`, so the token travels in the process environment only. The user name
+    beside it comes from :data:`GIT_USERNAMES`, because each forge wants its own.
 
 The agent never pushes
     :meth:`WorkspaceManager.push` is platform code, and it calls
@@ -66,6 +67,8 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.config import Settings
 
 __all__ = [
+    "DEFAULT_GIT_USERNAME",
+    "GIT_USERNAMES",
     "SCRATCH_DIR",
     "TOKEN_ENV",
     "Commit",
@@ -73,6 +76,7 @@ __all__ = [
     "Workspace",
     "WorkspaceManager",
     "commit_message",
+    "credential_helper",
     "repo_url_for",
     "run_git",
 ]
@@ -84,9 +88,29 @@ SCRATCH_DIR = ".pydantic-ai-harness/"
 #: The variable the credential helper reads. The token never appears in an argument.
 TOKEN_ENV = "SODBREAK_GIT_TOKEN"
 
-#: A git credential helper that reads the token from the environment. The shell function
-#: itself appears in the argument list, and the token does not.
-CREDENTIAL_HELPER = f'!f() {{ echo username=sodbreak; echo "password=${TOKEN_ENV}"; }}; f'
+#: The git user name each forge wants beside a token, keyed by ``forge.kind``. The name is
+#: not a login here. Each forge reads the token from the password field, and it reads this
+#: field to learn which kind of credential arrived. Bitbucket Cloud rejects any other name
+#: with an access token, so a wrong value fails the clone rather than the request.
+GIT_USERNAMES = {
+    "github": "x-access-token",
+    "bitbucket": "x-token-auth",
+}
+
+#: The name for a forge :data:`GIT_USERNAMES` does not name.
+DEFAULT_GIT_USERNAME = "sodbreak"
+
+
+def credential_helper(username: str) -> str:
+    """Build a git credential helper that reads the token from the environment.
+
+    The shell function itself appears in the argument list, and the token does not.
+
+    :param username: The user name to send beside the token.
+    :returns: The helper, for ``git -c credential.helper=``.
+    """
+    return f'!f() {{ echo username={username}; echo "password=${TOKEN_ENV}"; }}; f'
+
 
 #: Separators for ``git log --format``. A newline cannot separate records, because a commit
 #: subject may hold one. These two control characters cannot appear in a commit message.
@@ -267,6 +291,7 @@ class WorkspaceManager:
     :ivar mirror_root: Where the bare mirrors live.
     :ivar worktree_root: Where the per issue working trees live.
     :ivar token: The forge credential. ``None`` suits a public repository and a local path.
+    :ivar git_username: The user name git sends beside the token. See :data:`GIT_USERNAMES`.
     :ivar committer_name: Who the commits name as the author.
     :ivar committer_email: The address the commits carry. The identity passes through ``git
         -c``, so no global or repository git configuration changes.
@@ -277,6 +302,7 @@ class WorkspaceManager:
     mirror_root: Path = field(default_factory=lambda: Path("var/mirrors"))
     worktree_root: Path = field(default_factory=lambda: Path("var/worktrees"))
     token: SecretStr | None = None
+    git_username: str = DEFAULT_GIT_USERNAME
     committer_name: str = "sodbreak"
     committer_email: str = "sodbreak@sodbreak.invalid"
 
@@ -308,6 +334,7 @@ class WorkspaceManager:
             mirror_root=forge.mirror_root,
             worktree_root=forge.worktree_root,
             token=token,
+            git_username=forge.git_username or GIT_USERNAMES.get(forge.kind, DEFAULT_GIT_USERNAME),
             committer_name=forge.committer_name,
             committer_email=forge.committer_email,
         )
@@ -353,7 +380,7 @@ class WorkspaceManager:
         """
         if not self._needs_credentials():
             return []
-        return ["-c", f"credential.helper={CREDENTIAL_HELPER}"]
+        return ["-c", f"credential.helper={credential_helper(self.git_username)}"]
 
     def _git(self, *arguments: str, cwd: Path | None = None) -> str:
         """Run one git command against the mirror or a worktree.

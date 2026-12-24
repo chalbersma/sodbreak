@@ -64,6 +64,24 @@ PRIVATE_KEYS: tuple[tuple[str, str], ...] = (
 requires_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 
 
+def blank_exports() -> list[str]:
+    """Read every ``SODBREAK_`` name that `.envrc.example` exports with no value.
+
+    A commented line is not an export, so the parser skips one. That is the whole point of
+    commenting a line out: direnv reads nothing, and the shipped default applies.
+
+    :returns: The variable names, in file order.
+    """
+    text = (REPO_ROOT / ".envrc.example").read_text(encoding="utf-8")
+    found = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("export SODBREAK_") or not stripped.endswith("="):
+            continue
+        found.append(stripped.removeprefix("export ").removesuffix("="))
+    return found
+
+
 class TestDefaults:
     """Every field carries a default, so sodbreak runs with no configuration file."""
 
@@ -322,6 +340,41 @@ class TestPrivateValues:
         )
         for table, key in PRIVATE_KEYS:
             assert key in payload[table], f"the example file omits {table}.{key}"
+
+
+class TestTheExampleEnvironmentFile:
+    """`.envrc.example` names every variable and holds no value.
+
+    direnv exports a blank line as an empty string, and an empty string beats a default. So a
+    name in that file is a name a person can blank out by copying the file and filling in one
+    line. The file is a teaching document, and a line that breaks a default teaches wrongly.
+    """
+
+    def test_a_blank_export_changes_no_default(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A blank export must resolve to the shipped default, not past it.
+
+        ``SODBREAK_FORGE_KIND`` is why this test exists. The setting defaults to ``github``,
+        and a blank export set it to an empty string instead. ``forge_for`` then raised
+        ``forge.kind is ''``, which reads as a bug rather than as an unfilled line. So that
+        one line is commented out, and this test fails if it comes back.
+
+        A secret field is exempt. A blank credential there resolves to an empty secret, and
+        every reader of one already names the variable that fixes it.
+        """
+        baseline = load_settings().redacted()
+        for name in blank_exports():
+            monkeypatch.setenv(name, "")
+        changed = load_settings().redacted()
+        for field in SECRET_FIELD_NAMES:
+            baseline.pop(field, None)
+            changed.pop(field, None)
+        assert changed == baseline
+
+    def test_the_file_names_at_least_one_variable(self) -> None:
+        """A parser that matched nothing would make the test above pass for free."""
+        assert len(blank_exports()) > 5
 
 
 class TestCouncilShape:

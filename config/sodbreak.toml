@@ -127,6 +127,8 @@ comment_on_question = true
 # The coordinates below are private too, for the same reason. Set them in
 # config/sodbreak.local.toml, or export SODBREAK_FORGE_ORG and SODBREAK_FORGE_REPO.
 [forge]
+# Two values work: github or bitbucket. Lower case and exact, because nothing normalizes it.
+# bitbucket covers Cloud and Data Center both, and base_url picks between them.
 kind = "github"
 base_url = ""
 org = ""

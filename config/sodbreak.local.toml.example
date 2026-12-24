@@ -48,7 +48,10 @@ project_key = "SOD"
 jql = "project = SOD AND status = 'Ready for Agent' ORDER BY priority DESC, created ASC"
 
 [forge]
-# github | bitbucket
+# Two values work: github or bitbucket. The spelling is lower case and exact, because
+# nothing normalizes it. A typo loads fine here and raises later in forge_for.
+#
+# bitbucket covers Cloud and Data Center both. The base URL below picks between them.
 kind = "github"
 # Empty reaches github.com or bitbucket.org. Set it for a Data Center or Server install.
 base_url = ""

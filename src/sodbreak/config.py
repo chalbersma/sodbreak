@@ -292,11 +292,19 @@ class JiraSettings(BaseModel):
     search with a page token, and Data Center pages with an offset. :attr:`cloud` picks
     both. ``None`` derives the answer from :attr:`url`, because a Cloud site always sits
     under ``atlassian.net``.
+
+    Three fields default to an empty string, and that is the safe default rather than a
+    missing one. Each one is private, so the tracked configuration file leaves it blank. A
+    default here would survive a replaced file, and ``SODBREAK_CONFIG_FILE`` pointing at an
+    absent path leaves nothing else. The query is the one that matters: it is the whole gate
+    on what the agent touches, because :meth:`~sodbreak.jira.queue.WorkQueue.refresh` writes
+    every matched issue into the store and nothing filters a second time. So an unconfigured
+    process reaches no board at all.
     """
 
     url: str = ""
-    project_key: str = "SOD"
-    jql: str = "project = SOD AND status = 'Ready for Agent' ORDER BY priority DESC"
+    project_key: str = ""
+    jql: str = ""
     lease_seconds: int = Field(default=3600, ge=60)
     page_size: int = Field(default=50, ge=1, le=100)
     cloud: bool | None = Field(
@@ -464,6 +472,15 @@ class ForgeSettings(BaseModel):
     :attr:`repo_url` is what git clones. It stays separate from :attr:`base_url`, which is
     the API root, because the two differ on every forge. A test points
     :attr:`repo_url` at a scratch repository on disk and never reaches the network.
+
+    :attr:`kind` takes two values, ``github`` and ``bitbucket``. The spelling is lower case
+    and exact, because nothing normalizes it. ``bitbucket`` covers Cloud and Data Center
+    both, and :attr:`base_url` picks between them. An unknown value loads without a
+    complaint and raises later in :func:`~sodbreak.forges.forge_for`.
+
+    :attr:`git_username` exists because a token needs a user name beside it over HTTPS, and
+    each forge wants a different one. Leave it empty. See
+    :data:`~sodbreak.forges.workspace.GIT_USERNAMES`.
     """
 
     kind: str = Field(default="github", description="github | bitbucket")
@@ -478,6 +495,13 @@ class ForgeSettings(BaseModel):
     branch_prefix: str = "sodbreak/"
     mirror_root: Path = Path("var/mirrors")
     worktree_root: Path = Path("var/worktrees")
+    git_username: str = Field(
+        default="",
+        description=(
+            "The user name git sends beside the token. Empty picks the one the kind "
+            "wants: x-access-token for github, x-token-auth for bitbucket."
+        ),
+    )
     committer_name: str = Field(
         default="sodbreak",
         description="Who the commits name as the author.",

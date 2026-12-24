@@ -22,13 +22,19 @@ id = "sodbreak-env-assignment"
 description = "A SODBREAK_ secret variable assigned a value in a tracked file"
 # Matches `SODBREAK_JIRA_TOKEN=something` but not `SODBREAK_JIRA_TOKEN=` on its own, which is
 # what .envrc.example carries. The example file documents names and holds no value.
-regex = '''(?i)\b(SODBREAK_(?:JIRA_TOKEN|JIRA_USER|GITHUB_TOKEN|BITBUCKET_TOKEN|WEB_SECRET_KEY))\s*=\s*["']?[^\s"'#]+'''
+#
+# The spacing class is `[ \t]` rather than `\s`, and that is load bearing. `\s` matches a
+# newline, so `\s*=\s*` crossed a blank assignment and matched the start of the next line.
+# Two blank exports in a row then read as one assigned value. That is a false positive, and a
+# false positive teaches a person to pass --no-verify.
+regex = '''(?i)\b(SODBREAK_(?:JIRA_TOKEN|JIRA_USER|GITHUB_TOKEN|BITBUCKET_TOKEN|WEB_SECRET_KEY))[ \t]*=[ \t]*["']?[^\s"'#]+'''
 tags = ["sodbreak", "env"]
 
 [[rules]]
 id = "sodbreak-provider-key"
 description = "A model provider API key assigned a value in a tracked file"
-regex = '''(?i)\b(ANTHROPIC_API_KEY|FIREWORKS_API_KEY|OPENAI_API_KEY|LITELLM_API_KEY)\s*=\s*["']?[^\s"'#]+'''
+# The spacing class matches the rule above. See the note there.
+regex = '''(?i)\b(ANTHROPIC_API_KEY|FIREWORKS_API_KEY|OPENAI_API_KEY|LITELLM_API_KEY)[ \t]*=[ \t]*["']?[^\s"'#]+'''
 tags = ["sodbreak", "llm"]
 
 [[rules]]

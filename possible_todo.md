@@ -334,6 +334,10 @@ Work worth doing, then notes from the phase 6 build.
 - Give `BitbucketForge` basic authentication for Bitbucket Cloud. It sends a bearer token
   today, and a Cloud app password needs `Authorization: Basic` with the account name. A Data
   Center personal access token does work as a bearer token, so the two paths differ.
+- Make `forge.kind` a `StrEnum` rather than a plain string. A typo loads without a complaint
+  today, and `forge_for` raises much later. An enum would refuse it at load time, which is
+  where a configuration error belongs. `sodbreak.forges.workspace.GIT_USERNAMES` and the
+  `forge_for` dispatch table would then key on one type rather than on two string literals.
 - Move the Jira search to `/rest/api/3/search/jql`. Jira Cloud has deprecated the offset based
   `/search` endpoint, and `atlassian-python-api` still calls it. The Data Center paging path
   sodbreak uses has the longer life of the two, so this is not urgent.

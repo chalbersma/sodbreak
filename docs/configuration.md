@@ -182,6 +182,71 @@ query selects the work, so the query is the setting that matters. Set the key fo
 gets a reader, or leave it blank. It changes no behavior either way.
 :::
 
+## The forge
+
+### What to put in `forge.kind`
+
+Two values work, and the spelling is lower case and exact.
+
+| Value | Covers |
+| --- | --- |
+| `github` | github.com and GitHub Enterprise Server, through `forge.base_url`. |
+| `bitbucket` | Bitbucket Cloud and Bitbucket Data Center, through `forge.base_url`. |
+
+`bitbucket` is one value for two products on purpose. `BitbucketForge.cloud` reads
+`forge.base_url` and picks the dialect. An empty base URL means Cloud, because Data Center
+always has a host name of its own. The paths, the request body, and the response field names
+differ between the two, and nothing else does.
+
+:::{warning}
+`forge.kind` is a plain string rather than an enum, so a typo loads without a complaint. The
+failure arrives later, when `forge_for` raises `forge.kind is 'githib'. Known kinds:
+bitbucket, github`. Run `sodbreak config show` to read back what the process resolved.
+
+`.envrc.example` keeps the `SODBREAK_FORGE_KIND` line commented out for the same reason. The
+field defaults to `github`, and an empty export beats a default, so a blank line there would
+reach `forge_for` as `''`.
+:::
+
+### How to add a forge token
+
+Both tokens are secrets, so both read from the environment only.
+
+```bash
+export SODBREAK_GITHUB_TOKEN=
+export SODBREAK_BITBUCKET_TOKEN=
+```
+
+Put the value in `.envrc` and run `direnv allow`. Set the one that matches `forge.kind`.
+`WorkspaceManager.from_settings` reads `bitbucket_token` when the kind is `bitbucket`, and
+`github_token` otherwise. The `worker` service in `compose.yaml` forwards both names, so a
+restart picks up a new value. The `web` service forwards neither, because the dashboard
+opens no pull request.
+
+The token needs rights to push a branch and to open a pull request. It must not need merge
+rights. A human reviews and merges every pull request sodbreak opens.
+
+Three kinds of Bitbucket credential exist, and two work.
+
+| Credential | Works | Note |
+| --- | --- | --- |
+| Data Center HTTP access token | yes | Create it on the repository or the project. |
+| Bitbucket Cloud API token | yes | Replaces the app password. |
+| Bitbucket Cloud app password | no | It needs basic authentication, which this sends no path for. |
+
+`BitbucketForge` sends `Authorization: Bearer <token>`, which is why an app password fails.
+`possible_todo.md` records that gap.
+
+:::{note}
+A token reaches git a second way, and it needs no extra setting. `WorkspaceManager` clones
+and pushes over HTTPS through a credential helper, which reads the token from the process
+environment. The token never enters a URL, an argument, or `.git/config`.
+
+The user name beside it comes from `forge.kind`. Bitbucket wants `x-token-auth` and GitHub
+wants `x-access-token`, and Bitbucket Cloud refuses an access token under any other name. So
+leave `forge.git_username` empty. Set it only for a forge sodbreak never heard of.
+:::
+
 ## Models
 
 One table holds every model name. Council code names a role and never a model, so one edit
