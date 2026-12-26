@@ -34,10 +34,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from requests.exceptions import HTTPError, RequestException
+
 from sodbreak.models.work import WorkItem
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     import requests
     from pydantic import SecretStr
@@ -45,7 +47,9 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.config import Settings
 
 __all__ = [
+    "CLOUD_HOSTS",
     "FIELDS",
+    "MAX_DETAIL",
     "JiraApi",
     "JiraAuthError",
     "JiraClient",
@@ -53,6 +57,7 @@ __all__ = [
     "JiraNotFoundError",
     "looks_like_cloud",
     "plain_text",
+    "raise_for_status",
 ]
 
 #: The issue fields one work item needs.
@@ -69,6 +74,18 @@ FIELDS = (
 #: How many issues one page holds, at most. Jira caps a search page at 100.
 MAX_PAGE_SIZE = 100
 
+#: The domains Atlassian serves Jira Cloud from. ``atlassian.net`` is the common one, and
+#: it is not the only one. A site such as ``reltio.jira.com`` is Cloud too, and a test for
+#: ``atlassian.net`` alone reads it as Data Center. Cloud then answers the bearer token with
+#: ``403 Failed to parse Connect Session Auth Token``, which names no cause an operator can
+#: act on. A customer owned domain still needs ``jira.cloud``, because no host test can
+#: recognize one.
+CLOUD_HOSTS = ("atlassian.net", "jira.com", "jira-dev.com", "atlassian.com")
+
+#: The body of a Jira error page gets truncated to this many characters. A Jira error can
+#: run to a whole HTML document, and a log line that long hides the failure.
+MAX_DETAIL = 300
+
 
 class JiraError(Exception):
     """A Jira call failed."""
@@ -80,6 +97,34 @@ class JiraAuthError(JiraError):
 
 class JiraNotFoundError(JiraError):
     """Jira holds no issue under that key."""
+
+
+def raise_for_status(status: int, body: str, *, what: str, hint: str = "") -> None:
+    """Turn a Jira HTTP failure into the right :class:`JiraError`.
+
+    ``atlassian-python-api`` raises ``requests.exceptions.HTTPError``, and it reports a
+    body it cannot parse as ``Unknown error``. That message names no status, no URL, and
+    no fix. This mirrors :func:`sodbreak.forges.base.raise_for_status`, so a Jira failure
+    and a forge failure read the same way.
+
+    :param status: The HTTP status code.
+    :param body: The response body.
+    :param what: What the call was doing, for the message.
+    :param hint: One sentence on the likely repair. A 401 and a 403 add it, because both
+        arrive from a wrong scheme as often as from a wrong credential.
+    :raises JiraAuthError: The status is 401 or 403.
+    :raises JiraNotFoundError: The status is 404.
+    :raises JiraError: Any other status at or above 400.
+    """
+    if status < 400:
+        return
+    detail = body.strip().replace("\n", " ")[:MAX_DETAIL]
+    message = f"{what} failed with HTTP {status}: {detail}"
+    if status in (401, 403):
+        raise JiraAuthError(f"{message}. {hint}" if hint else message)
+    if status == 404:
+        raise JiraNotFoundError(message)
+    raise JiraError(message)
 
 
 @runtime_checkable
@@ -124,14 +169,25 @@ class JiraApi(Protocol):
 def looks_like_cloud(url: str) -> bool:
     """Guess which Jira product one URL serves.
 
-    Every Jira Cloud site sits under ``atlassian.net``. A Data Center site sits on a host
-    the operator chose. So the host name answers the question, and ``jira.cloud``
-    overrides it when a proxy makes the guess wrong.
+    The guess reads the host against :data:`CLOUD_HOSTS`. Atlassian serves Cloud from more
+    than one domain, so a test for ``atlassian.net`` alone reads ``reltio.jira.com`` as
+    Data Center and sends the wrong authentication scheme.
+
+    The guess stays a guess. Atlassian Cloud also serves a site from a domain the customer
+    owns, and no host test can recognize one. So a wrong answer has two repairs. Set
+    ``jira.cloud`` to override it, and read :meth:`JiraClient.product_hint`, which names
+    that setting in every 401 and 403.
+
+    ``GET /rest/api/2/serverInfo`` reports ``deploymentType`` and needs no credential. That
+    is the authoritative answer, and this function makes no request on purpose. The client
+    builds on the first call, so a probe here would put a network round trip in front of
+    every command, including one that fails for an unrelated reason.
 
     :param url: The configured Jira URL.
-    :returns: True when the URL looks like a Cloud site.
+    :returns: True when the host looks like a Cloud site.
     """
-    return "atlassian.net" in url.lower()
+    host = url.split("//")[-1].split("/")[0].split(":")[0].casefold()
+    return any(host == name or host.endswith(f".{name}") for name in CLOUD_HOSTS)
 
 
 def plain_text(value: Any) -> str:
@@ -291,6 +347,51 @@ class JiraClient:
             return ""
         return f"{self.url}/browse/{issue_key}"
 
+    def product_hint(self) -> str:
+        """Name the scheme sodbreak sent, and the setting that changes it.
+
+        A 401 and a 403 both arrive from a wrong product guess as often as from a wrong
+        credential, and the two read the same. So every one of them carries this sentence.
+
+        :returns: One sentence for the operator.
+        """
+        if self.cloud:
+            return (
+                "sodbreak read the site as Jira Cloud, so it sent SODBREAK_JIRA_USER and "
+                "SODBREAK_JIRA_TOKEN as basic authentication. Check that the token belongs to "
+                "that email address. Set jira.cloud = false for a Data Center site."
+            )
+        return (
+            "sodbreak read the site as Jira Data Center, so it sent SODBREAK_JIRA_TOKEN as a "
+            "bearer token. A Cloud site refuses that scheme and answers 403 'Failed to parse "
+            "Connect Session Auth Token'. Set jira.cloud = true for a Cloud site, because "
+            "looks_like_cloud reads the host and a customer owned domain defeats it."
+        )
+
+    def _call(self, what: str, call: Callable[[], Any]) -> Any:
+        """Run one API call, and turn a transport failure into a :class:`JiraError`.
+
+        ``atlassian-python-api`` raises ``requests.exceptions.HTTPError``. Its message holds
+        whatever the site put in the body, and a body it cannot parse reports as ``Unknown
+        error``. The status never reaches the message, so the caller learns nothing. This
+        reads the status off the response and routes it through :func:`raise_for_status`.
+
+        :param what: What the call was doing, for the message.
+        :param call: The call itself, as a thunk.
+        :raises JiraError: The call failed. The subclass follows the status.
+        :returns: Whatever the call returned.
+        """
+        try:
+            return call()
+        except HTTPError as exc:
+            response = getattr(exc, "response", None)
+            status = int(getattr(response, "status_code", 0) or 0)
+            body = str(getattr(response, "text", "") or exc)
+            raise_for_status(status, body, what=what, hint=self.product_hint())
+            raise JiraError(f"{what} failed: {exc}") from exc
+        except RequestException as exc:
+            raise JiraError(f"{what} failed to reach {self.url}: {exc}") from exc
+
     def _page(self, jql: str, *, start: int, token: str | None) -> dict[str, Any]:
         """Read one search page from whichever product this talks to.
 
@@ -302,10 +403,18 @@ class JiraClient:
         """
         api = self.ensure_api()
         fields = list(FIELDS)
+        what = f"A Jira search for {jql!r}"
         if self.cloud:
-            page = api.enhanced_jql(jql, fields=fields, nextPageToken=token, limit=self.page_size)
+            page = self._call(
+                what,
+                lambda: api.enhanced_jql(
+                    jql, fields=fields, nextPageToken=token, limit=self.page_size
+                ),
+            )
         else:
-            page = api.jql(jql, fields=fields, start=start, limit=self.page_size)
+            page = self._call(
+                what, lambda: api.jql(jql, fields=fields, start=start, limit=self.page_size)
+            )
         if not isinstance(page, dict):
             raise JiraError(f"A Jira search for {jql!r} returned no object")
         return page
@@ -358,7 +467,11 @@ class JiraClient:
         :raises JiraNotFoundError: Jira holds no issue under that key.
         :returns: The raw issue object.
         """
-        found = self.ensure_api().issue(issue_key, fields=",".join(FIELDS))
+        api = self.ensure_api()
+        found = self._call(
+            f"Reading Jira issue {issue_key}",
+            lambda: api.issue(issue_key, fields=",".join(FIELDS)),
+        )
         if not isinstance(found, dict) or not found.get("key"):
             raise JiraNotFoundError(f"Jira holds no issue {issue_key}")
         return found
@@ -412,7 +525,11 @@ class JiraClient:
         """
         if not body.strip():
             raise JiraError("A Jira comment needs a body")
-        answer = self.ensure_api().issue_add_comment(issue_key, body)
+        api = self.ensure_api()
+        answer = self._call(
+            f"Commenting on Jira issue {issue_key}",
+            lambda: api.issue_add_comment(issue_key, body),
+        )
         if isinstance(answer, dict):
             return str(answer.get("id", ""))
         return ""
@@ -425,7 +542,11 @@ class JiraClient:
             upward, so a numeric comparison orders them.
         :returns: The comments, oldest first.
         """
-        answer = self.ensure_api().issue_get_comments(issue_key)
+        api = self.ensure_api()
+        answer = self._call(
+            f"Reading the comments on Jira issue {issue_key}",
+            lambda: api.issue_get_comments(issue_key),
+        )
         found = answer.get("comments") or [] if isinstance(answer, dict) else []
         if since_id is None:
             return list(found)

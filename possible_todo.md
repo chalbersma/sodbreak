@@ -409,3 +409,12 @@ Work worth doing, then notes from the phase 6 build.
   fix freezes the clock at `SEEDED_NOW` for that module. A fixed future date in any other
   fixture holds the same trap, and it fails on a date rather than on a change. Add a CI job
   that runs the suite under a clock set a year ahead, so the next one shows up early.
+- Probe `/rest/api/2/serverInfo` once, and cache the answer. `looks_like_cloud` reads the
+  host against four Atlassian domains, and that is a guess. Atlassian Cloud also serves a
+  site from a domain the customer owns, so the guess fails on a real deployment and
+  `jira.cloud` is the repair. `GET /rest/api/2/serverInfo` reports `deploymentType` and needs
+  no credential, so it is the authoritative answer. The client makes no request today,
+  because a probe inside `ensure_api` would put one network round trip in front of every
+  command. Two shapes work. Probe only after a 401 or a 403, and name the real product in the
+  error. Or add `sodbreak config check-jira`, which probes on demand and prints the setting
+  to write.

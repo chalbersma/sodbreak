@@ -182,6 +182,39 @@ query selects the work, so the query is the setting that matters. Set the key fo
 gets a reader, or leave it blank. It changes no behavior either way.
 :::
 
+### What to put in `jira.cloud`
+
+Leave it out. `looks_like_cloud` reads the host and decides.
+
+| Value | What sodbreak sends |
+| --- | --- |
+| `true` | `SODBREAK_JIRA_USER` and `SODBREAK_JIRA_TOKEN`, as basic authentication. |
+| `false` | `SODBREAK_JIRA_TOKEN`, as a bearer token. |
+| absent | Whatever the host says. |
+
+The guess checks four Atlassian domains: `atlassian.net`, `jira.com`, `jira-dev.com`, and
+`atlassian.com`. It matches a whole label, so `atlassian.net.example.invalid` stays Data
+Center.
+
+Set the value when the guess is wrong. Atlassian Cloud also serves a site from a domain the
+customer owns, and no host test can recognize one. A wrong guess sends the wrong scheme, and
+Cloud answers a bearer token with `403 Failed to parse Connect Session Auth Token`. So every
+401 and 403 from Jira carries one sentence that names the scheme sodbreak sent and this
+setting.
+
+```console
+$ curl -s https://your-site.example.com/rest/api/2/serverInfo | grep deploymentType
+```
+
+That endpoint needs no credential, and `deploymentType` is the authoritative answer. The
+client does not call it, because a probe would put one network round trip in front of every
+command.
+
+Cloud takes an API token from
+[id.atlassian.com](https://id.atlassian.com/manage-profile/security/api-tokens). A classic
+token starts `ATATT`, and a scoped token starts `ATCTT`. Both reach the site host. Only a
+scoped token reaches `api.atlassian.com/ex/jira/<cloudId>/`, which sodbreak never calls.
+
 ## The forge
 
 ### What to put in `forge.kind`

@@ -338,7 +338,14 @@ def _run_one(args: argparse.Namespace, settings: Settings) -> int:
     except JiraError as exc:
         print(f"work item error: {exc}", file=sys.stderr)
         return EXIT_USAGE
-    result = asyncio.run(engine.run(cycle=cycle, work_item=work_item, dry_run=args.dry_run))
+    try:
+        result = asyncio.run(engine.run(cycle=cycle, work_item=work_item, dry_run=args.dry_run))
+    except (ForgeError, GitError, JiraError) as exc:
+        # The setup above builds the clients and reaches nothing. A wrong credential or a
+        # wrong product guess fails here, on the first request. So it prints one line and
+        # exits 2, because a traceback would name requests rather than the setting.
+        print(f"cycle error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
 
     if args.output_format == "json":
         print(result.cycle.model_dump_json(indent=2))

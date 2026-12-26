@@ -22,9 +22,22 @@
 # holds it better than a shell export does.
 
 [jira]
-# The site. Jira Cloud always sits under atlassian.net, and sodbreak reads the product from
-# the URL. Set jira.cloud to override that.
+# The site. sodbreak reads the product from the host, and it checks four Atlassian domains:
+# atlassian.net, jira.com, jira-dev.com, and atlassian.com.
 url = "https://your-site.atlassian.net"
+
+# Which product the site serves. Leave it out to let the host decide.
+#
+# Set it when the guess is wrong. Atlassian Cloud also serves a site from a domain the
+# customer owns, and no host test can recognize one. A wrong guess sends the wrong scheme,
+# and the 401 or the 403 then reads like a bad credential.
+#
+#   true    Cloud. sodbreak sends SODBREAK_JIRA_USER and SODBREAK_JIRA_TOKEN as basic
+#           authentication. The token comes from id.atlassian.com, and a classic token
+#           starts ATATT.
+#   false   Data Center. sodbreak sends SODBREAK_JIRA_TOKEN as a bearer token.
+#
+# cloud = true
 
 # Your Jira project key, which is the prefix on the issue keys. SOD for SOD-412.
 #

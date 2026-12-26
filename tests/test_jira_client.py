@@ -26,6 +26,7 @@ from requests.adapters import BaseAdapter
 from sodbreak.config import load_settings
 from sodbreak.jira.client import (
     FIELDS,
+    MAX_DETAIL,
     JiraApi,
     JiraAuthError,
     JiraClient,
@@ -33,6 +34,7 @@ from sodbreak.jira.client import (
     JiraNotFoundError,
     looks_like_cloud,
     plain_text,
+    raise_for_status,
 )
 
 if TYPE_CHECKING:
@@ -235,6 +237,40 @@ class TestWhichProduct:
 
     def test_another_host_is_data_center(self) -> None:
         assert looks_like_cloud(DC_URL) is False
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://acme.jira.com",
+            "https://acme.jira.com/",
+            "https://acme.jira.com:443/browse/SOD-1",
+            "https://acme.jira-dev.com",
+            "https://acme.atlassian.com",
+        ],
+    )
+    def test_every_cloud_domain_reads_as_cloud(self, url: str) -> None:
+        """Atlassian serves Cloud from four domains, and ``atlassian.net`` is one of them.
+
+        A test for ``atlassian.net`` alone read ``acme.jira.com`` as Data Center. Cloud then
+        refused the bearer token with a message that named no cause.
+        """
+        assert looks_like_cloud(url) is True
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://jira.example.invalid",
+            "https://notatlassian.net.example.invalid",
+            "https://atlassian.net.example.invalid",
+        ],
+    )
+    def test_a_lookalike_host_stays_data_center(self, url: str) -> None:
+        """The test matches a whole label, so a suffix in the middle of a host loses."""
+        assert looks_like_cloud(url) is False
+
+    def test_the_host_test_ignores_the_path(self) -> None:
+        """A Data Center site under a path must not read as Cloud."""
+        assert looks_like_cloud("https://jira.example.invalid/atlassian.net") is False
 
     def test_the_setting_wins_over_the_guess(self, no_config_file: Path) -> None:
         """A proxy in front of Cloud defeats the guess, so the guess is overridable."""
@@ -617,6 +653,122 @@ class TestTheRealTransport:
     def test_the_mapping_runs_over_the_real_transport(self) -> None:
         client, _ = self._client({"issues": [an_issue("SOD-7")], "total": 1})
         assert [item.key for item in client.work_items("project = SOD")] == ["SOD-7"]
+
+
+class TestTheStatusMapping:
+    """A Jira HTTP failure has to name the status and the likely repair.
+
+    ``atlassian-python-api`` raises ``requests.exceptions.HTTPError``, and it reports a body
+    it cannot parse as ``Unknown error``. That message named no status, no URL, and no fix,
+    so an operator read a traceback instead of an instruction.
+    """
+
+    def test_a_good_status_raises_nothing(self) -> None:
+        assert raise_for_status(204, "", what="A read") is None
+
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_a_refused_credential_raises_the_auth_error(self, status: int) -> None:
+        with pytest.raises(JiraAuthError) as caught:
+            raise_for_status(status, "nope", what="A read", hint="Set jira.cloud")
+        assert str(status) in str(caught.value)
+        assert "Set jira.cloud" in str(caught.value)
+
+    def test_a_missing_issue_raises_the_not_found_error(self) -> None:
+        with pytest.raises(JiraNotFoundError):
+            raise_for_status(404, "gone", what="A read")
+
+    def test_another_failure_raises_the_base_error(self) -> None:
+        with pytest.raises(JiraError) as caught:
+            raise_for_status(500, "boom", what="A read")
+        assert type(caught.value) is JiraError
+
+    def test_a_long_body_gets_truncated(self) -> None:
+        """A Jira error can run to a whole HTML page, and that hides the failure."""
+        with pytest.raises(JiraError) as caught:
+            raise_for_status(500, "x" * 5000, what="A read")
+        assert len(str(caught.value)) < MAX_DETAIL * 2
+
+    def test_the_detail_holds_no_newline(self) -> None:
+        """One failure stays one log line."""
+        with pytest.raises(JiraError) as caught:
+            raise_for_status(500, "first\nsecond", what="A read")
+        assert "\n" not in str(caught.value)
+
+
+class TestTheProductHint:
+    """Every 401 and 403 names the scheme sodbreak sent, and the setting that changes it."""
+
+    def test_the_cloud_hint_names_the_basic_credentials(self) -> None:
+        hint = a_client(FakeApi(), cloud=True).product_hint()
+        assert "SODBREAK_JIRA_USER" in hint
+        assert "jira.cloud = false" in hint
+
+    def test_the_data_center_hint_names_the_bearer_token(self) -> None:
+        hint = a_client(FakeApi()).product_hint()
+        assert "bearer token" in hint
+        assert "jira.cloud = true" in hint
+
+
+class TestAFailingTransport:
+    """The real library over an adapter that answers a failure.
+
+    A fake API raises nothing, so only a real ``atlassian.Jira`` object proves that a
+    ``requests`` failure arrives as a :class:`JiraError`.
+    """
+
+    def _client(self, status: int, payload: dict[str, Any], *, cloud: bool = False) -> JiraClient:
+        """Build a client whose session answers one failing status.
+
+        :param status: The status to answer with.
+        :param payload: The JSON body to answer with.
+        :param cloud: Which product to act like.
+        :returns: The client.
+        """
+        session = requests.Session()
+        session.mount("https://", RecordingAdapter(payload, status=status))
+        return JiraClient(
+            url=CLOUD_URL if cloud else DC_URL,
+            user=SecretStr("person@example.invalid"),
+            token=SecretStr("not-a-real-token"),
+            cloud=cloud,
+            session=session,
+        )
+
+    def test_a_refused_read_names_the_status_and_the_setting(self) -> None:
+        client = self._client(401, {"message": "Unauthorized"})
+        with pytest.raises(JiraAuthError) as caught:
+            client.get_issue("SOD-1")
+        message = str(caught.value)
+        assert "401" in message
+        assert "jira.cloud = true" in message
+
+    def test_a_refused_search_fails_the_same_way(self) -> None:
+        """The poll reaches Jira here, which is where a wrong credential actually lands."""
+        client = self._client(403, {"error": "Failed to parse Connect Session Auth Token"})
+        with pytest.raises(JiraAuthError) as caught:
+            client.work_items("project = SOD")
+        assert "403" in str(caught.value)
+
+    def test_a_missing_issue_reads_as_not_found(self) -> None:
+        client = self._client(404, {"errorMessages": ["Issue does not exist"]})
+        with pytest.raises(JiraNotFoundError):
+            client.get_issue("SOD-404")
+
+    def test_a_refused_comment_fails_too(self) -> None:
+        client = self._client(401, {"message": "Unauthorized"})
+        with pytest.raises(JiraAuthError):
+            client.add_comment("SOD-1", "a question")
+
+    def test_a_refused_comment_read_fails_too(self) -> None:
+        client = self._client(401, {"message": "Unauthorized"})
+        with pytest.raises(JiraAuthError):
+            client.comments("SOD-1")
+
+    def test_a_server_failure_stays_the_base_error(self) -> None:
+        client = self._client(500, {"message": "boom"})
+        with pytest.raises(JiraError) as caught:
+            client.get_issue("SOD-1")
+        assert type(caught.value) is JiraError
 
 
 class TestTheProtocol:

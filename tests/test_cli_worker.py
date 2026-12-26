@@ -29,6 +29,7 @@ from sodbreak.act import ACTOR_ROLE, DryRunExecutor, HarnessExecutor
 from sodbreak.cli import main, worker_cmd
 from sodbreak.cli.common import EXIT_OK, EXIT_POLICY, EXIT_USAGE, settings_from_args
 from sodbreak.forges import ForgeError
+from sodbreak.jira.client import JiraAuthError
 from sodbreak.models.cycle import CycleStatus
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
 from sodbreak.targets.registry import load_registry
@@ -252,6 +253,37 @@ class TestTheRefusals:
         assert code == EXIT_USAGE
         assert "worker setup error" in err
         assert "forge.token is empty" in err
+
+    def test_a_refused_poll_prints_one_line(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Setup reaches nothing, so a wrong Jira credential fails on the first poll.
+
+        That is a configuration problem rather than a crash. It printed a bare traceback and
+        exited 1, which named ``requests`` rather than the setting.
+        """
+
+        class RefusingWorker(FakeWorker):
+            """A worker whose first poll gets a 401."""
+
+            async def run(self, **_kwargs: Any) -> WorkerReport:
+                """Fail the way a wrong credential fails.
+
+                :param _kwargs: The bounds. This never reads them.
+                :raises JiraAuthError: Always.
+                """
+                raise JiraAuthError("A Jira search failed with HTTP 401. Set jira.cloud = true")
+
+        monkeypatch.setattr(worker_cmd, "_worker", lambda *_a, **_k: RefusingWorker())
+        code, _, err = run(capsys, "--once", "--library", str(library))
+        assert code == EXIT_USAGE
+        assert "worker error" in err
+        assert "jira.cloud = true" in err
+        assert "Traceback" not in err
 
 
 class TestTheBounds:
