@@ -22,6 +22,8 @@ from typing import Protocol, runtime_checkable
 from pydantic import BaseModel, Field, SecretStr
 
 __all__ = [
+    "BITBUCKET_CLOUD_HOST",
+    "TOKEN_VARIABLES",
     "Forge",
     "ForgeAuthError",
     "ForgeError",
@@ -30,10 +32,44 @@ __all__ = [
     "PullRequest",
     "PullRequestRequest",
     "RepoRef",
+    "bitbucket_cloud",
     "guard_branch",
     "raise_for_status",
     "token_value",
 ]
+
+#: The host Bitbucket Cloud serves from. Both its API and its git sit under this name, at
+#: ``api.bitbucket.org`` and ``bitbucket.org``. Data Center always has a host of its own.
+BITBUCKET_CLOUD_HOST = "bitbucket.org"
+
+#: The environment variable that holds each forge's credential, keyed by ``forge.kind``.
+#: :func:`token_value` names the right one in its error, because setting the other one
+#: produces the identical symptom.
+TOKEN_VARIABLES = {
+    "github": "SODBREAK_GITHUB_TOKEN",
+    "bitbucket": "SODBREAK_BITBUCKET_TOKEN",
+}
+
+
+def bitbucket_cloud(base_url: str) -> bool:
+    """Report which Bitbucket product a base URL names.
+
+    Two layers need this answer and they must agree. :mod:`sodbreak.forges.bitbucket` picks
+    the API dialect with it, and :func:`sodbreak.forges.workspace.repo_url_for` picks the
+    clone path. A disagreement would open a pull request against a repository that the
+    cycle cloned from somewhere else.
+
+    The test is the host rather than the whole URL, because Cloud answers on two names.
+    ``api.bitbucket.org`` serves the API and ``bitbucket.org`` serves git and the web site.
+    A person setting this value reaches for either one, and both mean Cloud.
+
+    :param base_url: ``forge.base_url``. Empty means Cloud, which is the hosted default.
+    :returns: True for Bitbucket Cloud. False for Bitbucket Data Center.
+    """
+    if not base_url:
+        return True
+    host = base_url.split("//")[-1].split("/")[0].split(":")[0].casefold()
+    return host == BITBUCKET_CLOUD_HOST or host.endswith(f".{BITBUCKET_CLOUD_HOST}")
 
 
 class ForgeError(Exception):
@@ -155,21 +191,26 @@ def guard_branch(branch: str, ref: RepoRef, *, require_prefix: bool = True) -> s
     return branch
 
 
-def token_value(token: SecretStr | None) -> str:
+def token_value(token: SecretStr | None, *, variable: str = "") -> str:
     """Read a secret, and refuse an absent one.
 
     :param token: The configured credential.
-    :raises ForgeAuthError: No token is configured.
+    :param variable: The environment variable that holds it. Naming it turns the error
+        into an instruction, which matters because the two forges read two variables and
+        a blank one reads exactly like an unset one.
+    :raises ForgeAuthError: No token is configured, or the configured one is empty.
     :returns: The plain token.
     """
+    name = variable or "the forge token variable"
     if token is None:
         raise ForgeAuthError(
-            "no forge token is configured. Set it in the environment, which direnv "
-            "populates from an uncommitted .envrc"
+            f"no forge token is configured. Export {name} in .envrc, which direnv loads "
+            "and git ignores. Then restart, because a running container keeps the "
+            "environment it started with"
         )
     value = token.get_secret_value()
     if not value:
-        raise ForgeAuthError("the configured forge token is empty")
+        raise ForgeAuthError(f"{name} is set and empty. A blank export is not a token")
     return value
 
 

@@ -126,6 +126,71 @@ class TestTheCloneUrl:
         with pytest.raises(GitError, match=r"forge\.repo_url"):
             repo_url_for(ref)
 
+    def test_bitbucket_data_center_serves_git_under_scm(self) -> None:
+        """The defect this class missed. A Data Center clone needs the /scm prefix.
+
+        The old code ignored ``base_url`` outright, so every Data Center cycle cloned from
+        bitbucket.org instead. The clone either failed on a repository that does not exist
+        there, or it succeeded against somebody else's repository of the same name.
+        """
+        ref = RepoRef(kind="bitbucket", base_url="https://git.example.invalid", org="SOD", repo="w")
+        assert repo_url_for(ref) == "https://git.example.invalid/scm/SOD/w.git"
+
+    def test_a_trailing_slash_does_not_double(self) -> None:
+        ref = RepoRef(
+            kind="bitbucket", base_url="https://git.example.invalid/", org="SOD", repo="w"
+        )
+        assert repo_url_for(ref) == "https://git.example.invalid/scm/SOD/w.git"
+
+    def test_github_enterprise_serves_git_at_the_root(self) -> None:
+        """Only Bitbucket Data Center uses a prefix."""
+        ref = RepoRef(kind="github", base_url="https://git.example.invalid", org="acme", repo="w")
+        assert repo_url_for(ref) == "https://git.example.invalid/acme/w.git"
+
+    @pytest.mark.parametrize(
+        "base_url",
+        ["https://git.example.invalid/api/v3", "https://git.example.invalid/api/v3/"],
+    )
+    def test_the_github_enterprise_api_path_leaves_the_clone_url(self, base_url: str) -> None:
+        """A correct GitHub Enterprise base URL carries a path that git must not see.
+
+        That product serves its API under ``/api/v3`` and its git at the root. So the one
+        value a person has to set for the API is wrong for a clone, and a clone that keeps
+        the path answers 404.
+        """
+        ref = RepoRef(kind="github", base_url=base_url, org="acme", repo="w")
+        assert repo_url_for(ref) == "https://git.example.invalid/acme/w.git"
+
+    def test_the_api_path_strip_leaves_bitbucket_alone(self) -> None:
+        """Bitbucket Data Center never serves an API under that path, so nothing changes."""
+        ref = RepoRef(kind="bitbucket", base_url="https://git.example.invalid", org="SOD", repo="w")
+        assert repo_url_for(ref) == "https://git.example.invalid/scm/SOD/w.git"
+
+    @pytest.mark.parametrize("base_url", ["https://bitbucket.org", "https://api.bitbucket.org", ""])
+    def test_a_cloud_base_url_never_reaches_the_clone_url(self, base_url: str) -> None:
+        """Cloud serves its API from one host and its git from another.
+
+        So a configured Cloud host is an API root, and putting it in a clone URL would
+        reach a host that serves no git. The hosted site wins for every Cloud value.
+        """
+        ref = RepoRef(kind="bitbucket", base_url=base_url, org="acme", repo="widgets")
+        assert repo_url_for(ref) == "https://bitbucket.org/acme/widgets.git"
+
+    def test_the_clone_url_and_the_api_agree_on_the_product(self) -> None:
+        """Two layers read `forge.base_url`, and a disagreement opens the wrong pull request.
+
+        A clone from Data Center with an API call to Cloud would commit to one repository
+        and open a pull request against another. Both read `bitbucket_cloud` now, so this
+        test asserts the join rather than either half.
+        """
+        from sodbreak.forges.base import bitbucket_cloud
+        from sodbreak.forges.workspace import DATA_CENTER_GIT_PREFIX
+
+        for base_url in ("", "https://bitbucket.org", "https://git.example.invalid"):
+            ref = RepoRef(kind="bitbucket", base_url=base_url, org="SOD", repo="w")
+            prefixed = DATA_CENTER_GIT_PREFIX in repo_url_for(ref)
+            assert prefixed is not bitbucket_cloud(base_url), base_url
+
 
 class TestRunningGit:
     """One helper runs every git command, so one place sets the prompt behavior."""

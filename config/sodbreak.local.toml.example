@@ -53,8 +53,25 @@ jql = "project = SOD AND status = 'Ready for Agent' ORDER BY priority DESC, crea
 #
 # bitbucket covers Cloud and Data Center both. The base URL below picks between them.
 kind = "github"
-# Empty reaches github.com or bitbucket.org. Set it for a Data Center or Server install.
+
+# The API root. Empty reaches github.com or Bitbucket Cloud, which is the common case.
+#
+#   github, Enterprise Server     https://git.example.com/api/v3
+#   bitbucket, Data Center        https://git.example.com
+#   bitbucket, Cloud              leave it empty
+#
+# Leave it empty for Bitbucket Cloud even though bitbucket.org exists. Cloud serves its API
+# from api.bitbucket.org and its git from bitbucket.org, so one value cannot name both.
+# sodbreak reads either spelling as Cloud and ignores the host.
 base_url = ""
+
+# The owner. This field carries a different thing on each Bitbucket product.
+#
+#   github                        the owner, a user or an organization
+#   bitbucket, Cloud              the workspace id, as the web URL spells it
+#   bitbucket, Data Center        the project key, normally upper case
+#
+# Data Center then serves git from /scm/<project>/<repo>.git, and sodbreak adds that prefix.
 org = "your-org"
 repo = "your-repo"
 # What git clones. Empty derives an HTTPS URL from the kind, the org, and the repo. A test

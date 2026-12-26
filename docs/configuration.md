@@ -208,6 +208,35 @@ field defaults to `github`, and an empty export beats a default, so a blank line
 reach `forge_for` as `''`.
 :::
 
+### What to put in `forge.base_url` and `forge.org`
+
+`forge.org` carries a different thing on each Bitbucket product. Two layers read it, and a
+wrong value fails at the clone rather than at the API call.
+
+| Setting | Bitbucket Cloud | Bitbucket Data Center |
+| --- | --- | --- |
+| `forge.base_url` | Leave it empty. | The site, such as `https://git.example.com`. |
+| `forge.org` | The workspace id, from the URL. | The project key, normally upper case. |
+| API root | `https://api.bitbucket.org` | `<base_url>/rest/api/1.0` |
+| Clone URL | `https://bitbucket.org/<org>/<repo>.git` | `<base_url>/scm/<org>/<repo>.git` |
+
+Cloud serves two host names. `api.bitbucket.org` serves the API, and `bitbucket.org` serves
+git and the web site. So a Cloud `forge.base_url` is a site name rather than an API root, and
+`BitbucketForge` ignores it. Either spelling means Cloud, and both reach the API root above.
+
+Data Center serves git under `/scm/<project>/<repo>.git`. GitHub and Bitbucket Cloud both
+serve it at the root. `repo_url_for` adds the prefix for Data Center alone.
+
+:::{tip}
+Set `forge.repo_url` to override the whole clone URL. An SSH URL and a local path both work,
+and neither takes a credential helper. This is the escape hatch for a forge with a path
+layout the table above does not cover.
+:::
+
+GitHub Enterprise Server needs one setting too. Set `forge.base_url` to the API root, which
+is `https://<host>/api/v3`. That product serves git at the root instead, so `repo_url_for`
+drops the `/api/v3` path again and clones `https://<host>/<org>/<repo>.git`.
+
 ### How to add a forge token
 
 Both tokens are secrets, so both read from the environment only.

@@ -59,7 +59,14 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field, SecretStr
 
-from sodbreak.forges.base import ForgeError, RepoRef, guard_branch, token_value
+from sodbreak.forges.base import (
+    TOKEN_VARIABLES,
+    ForgeError,
+    RepoRef,
+    bitbucket_cloud,
+    guard_branch,
+    token_value,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from collections.abc import Sequence
@@ -67,7 +74,10 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.config import Settings
 
 __all__ = [
+    "CLONE_HOSTS",
+    "DATA_CENTER_GIT_PREFIX",
     "DEFAULT_GIT_USERNAME",
+    "GITHUB_API_PREFIX",
     "GIT_USERNAMES",
     "SCRATCH_DIR",
     "TOKEN_ENV",
@@ -99,6 +109,21 @@ GIT_USERNAMES = {
 
 #: The name for a forge :data:`GIT_USERNAMES` does not name.
 DEFAULT_GIT_USERNAME = "sodbreak"
+
+#: Where each forge serves git when ``forge.base_url`` is empty. This is the site, not the
+#: API root. Bitbucket Cloud serves its API from ``api.bitbucket.org`` and its git from
+#: ``bitbucket.org``, so the two names differ and only this one belongs in a clone URL.
+CLONE_HOSTS = {"github": "https://github.com", "bitbucket": "https://bitbucket.org"}
+
+#: Bitbucket Data Center serves git under this path prefix. GitHub and Bitbucket Cloud both
+#: serve it at the root. A clone with no prefix answers 404 on Data Center, and the message
+#: git prints names authentication rather than the path.
+DATA_CENTER_GIT_PREFIX = "/scm"
+
+#: GitHub Enterprise Server serves its API under this path and its git at the root. So a
+#: correct ``forge.base_url`` carries the path, and a clone URL must drop it again.
+#: :func:`repo_url_for` strips it for the ``github`` kind alone.
+GITHUB_API_PREFIX = "/api/v3"
 
 
 def credential_helper(username: str) -> str:
@@ -177,6 +202,25 @@ class Workspace:
 def repo_url_for(ref: RepoRef, configured: str = "") -> str:
     """Return the URL git should clone.
 
+    Four shapes exist, and ``forge.base_url`` picks between them. That value is the API
+    root, and a self hosted install serves git from the same host, so it is also what
+    says the repository is not on the hosted site.
+
+    ==================== ==================================================
+    Where                What git clones
+    ==================== ==================================================
+    GitHub, hosted       ``https://github.com/<org>/<repo>.git``
+    GitHub Enterprise    ``<base_url minus /api/v3>/<org>/<repo>.git``
+    Bitbucket Cloud      ``https://bitbucket.org/<org>/<repo>.git``
+    Bitbucket Data Cen.  ``<base_url>/scm/<project>/<repo>.git``
+    ==================== ==================================================
+
+    Three of those lines are the reason this function exists. Bitbucket Data Center serves
+    git under ``/scm``, and nothing else does. Bitbucket Cloud serves its API from
+    ``api.bitbucket.org`` and its git from ``bitbucket.org``, so a Cloud base URL must not
+    reach this URL at all. GitHub Enterprise Server serves its API under ``/api/v3`` and
+    its git at the root, so a correct base URL carries a path that a clone URL must drop.
+
     :param ref: The repository.
     :param configured: ``forge.repo_url``. A value here wins, so a test can point at a
         scratch repository on disk and reach no network.
@@ -185,13 +229,18 @@ def repo_url_for(ref: RepoRef, configured: str = "") -> str:
     """
     if configured:
         return configured
-    hosts = {"github": "https://github.com", "bitbucket": "https://bitbucket.org"}
-    host = hosts.get(ref.kind)
-    if host is None:
+    if ref.kind not in CLONE_HOSTS:
         raise GitError(
             f"forge.kind is {ref.kind!r}, which has no hosted default. Set forge.repo_url."
         )
-    return f"{host}/{ref.org}/{ref.repo}.git"
+    self_hosted = bool(ref.base_url) and not (
+        ref.kind == "bitbucket" and bitbucket_cloud(ref.base_url)
+    )
+    host = ref.base_url.rstrip("/") if self_hosted else CLONE_HOSTS[ref.kind]
+    if ref.kind == "github":
+        host = host.removesuffix(GITHUB_API_PREFIX)
+    prefix = DATA_CENTER_GIT_PREFIX if ref.kind == "bitbucket" and self_hosted else ""
+    return f"{host}{prefix}/{ref.org}/{ref.repo}.git"
 
 
 def commit_message(
@@ -367,11 +416,16 @@ class WorkspaceManager:
     def _git_env(self) -> dict[str, str]:
         """Build the extra environment one git command needs.
 
+        The error names the variable that matches ``forge.kind``. A git failure here reads
+        as a bad token, and the real cause is often a token in the other forge's variable.
+
+        :raises ForgeAuthError: The configured token is empty.
         :returns: The token under :data:`TOKEN_ENV`, or an empty mapping.
         """
         if not self._needs_credentials():
             return {}
-        return {TOKEN_ENV: token_value(self.token)}
+        variable = TOKEN_VARIABLES.get(self.ref.kind, "")
+        return {TOKEN_ENV: token_value(self.token, variable=variable)}
 
     def _auth_arguments(self) -> list[str]:
         """Build the ``-c`` arguments that wire the credential helper.
