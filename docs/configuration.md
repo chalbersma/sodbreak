@@ -327,6 +327,25 @@ pydantic-ai resolves the prefix itself. `anthropic:` reaches Claude. `fireworks:
 Fireworks AI. `litellm:` reaches a self hosted LiteLLM gateway over HTTP, and it needs no
 Python package. A test uses `test`, which selects `TestModel` and makes no network call.
 
+A variable overrides one role for one run. The name is `SODBREAK_MODELS__` plus the role, such
+as `SODBREAK_MODELS__actor=test`. Five role names hold a dot, and bash refuses to export a
+variable name with a dot in it. Use `env` for those.
+
+```console
+$ env 'SODBREAK_MODELS__councilor.fast=test' sodbreak llm roles
+```
+
+Read back what the process resolved with one command.
+
+```console
+$ make list-set-models
+```
+
+It prints the files the loader found, every role with the model and the backend it reaches,
+and the credential state of each backend. It exits non-zero when a backend cannot start.
+[The running locally page](running-locally.md) covers the container, which resolves its own
+values.
+
 ## Providers
 
 `sodbreak` ships five backends. Run `sodbreak llm list` to read them, along with the variable

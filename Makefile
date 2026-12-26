@@ -151,6 +151,55 @@ stack-config: ## Resolve compose.yaml and print it. It prints your real tokens.
 	$(COMPOSE) config
 
 # ---------------------------------------------------------------------------------------
+# Models
+#
+# Three sources supply a model name. A flag beats a variable, and a variable beats every
+# file. So reading config/sodbreak.toml does not tell you what a run uses. These two targets
+# ask the process instead. See docs/configuration.md.
+# ---------------------------------------------------------------------------------------
+
+# Which compose service `make stack-models` reads. `worker` is the one that carries a model
+# credential.
+MODEL_SERVICE ?= worker
+
+.PHONY: list-set-models
+list-set-models: ## Show every role, the model it reaches, and whether that model can start
+	# This reads your own shell, which direnv fills from .envrc. A key you never exported
+	# reads as unset here. Run `make stack-models` to read the container instead.
+	#
+	# Nothing below prints a credential. Each line names the variable and its state only.
+	@echo
+	@echo "== Configuration files, in the order the loader reads them ======================"
+	@echo
+	@$(UV) run sodbreak config paths
+	@echo
+	@echo "== Every role, its model, the backend behind it, and whether it can start ======="
+	@echo
+	@$(UV) run sodbreak llm roles
+	@echo
+	@echo "   Change a role in the [models] table in config/sodbreak.toml."
+	@echo "   Override one role for one run with SODBREAK_MODELS__<role>, such as"
+	@echo "   SODBREAK_MODELS__actor=test. A role name holding a dot needs env(1), because"
+	@echo "   bash refuses to export a variable name with a dot in it."
+	@echo "   Read every backend sodbreak ships, with its variable, through: sodbreak llm list"
+	@echo
+	@echo "== Whether each backend a role names can start =================================="
+	@echo
+	@echo "   A FAIL line names the variable to export. This target then exits non-zero."
+	@echo
+	@$(UV) run sodbreak llm check
+
+.PHONY: stack-models
+stack-models: ## Read the role table inside the worker container, to compare with the host
+	# The container resolves its own values. compose.yaml forwards a named list of variables
+	# rather than the whole environment, so the host and the container can disagree. `web`
+	# receives no model credential and `worker` receives every one, so this reads `worker`.
+	#
+	# `run` starts a throwaway container, so the worker does not have to be up. It builds the
+	# image first when no image exists yet.
+	$(COMPOSE) run --rm --no-deps $(MODEL_SERVICE) sodbreak llm roles
+
+# ---------------------------------------------------------------------------------------
 # Documentation
 # ---------------------------------------------------------------------------------------
 

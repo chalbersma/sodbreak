@@ -418,3 +418,19 @@ Work worth doing, then notes from the phase 6 build.
   command. Two shapes work. Probe only after a 401 or a 403, and name the real product in the
   error. Or add `sodbreak config check-jira`, which probes on demand and prints the setting
   to write.
+- Price a Fireworks run. `genai-prices` knows the `fireworks` provider and holds no model
+  entry for it, so `price_for` returns `None` for every Fireworks model. A caller reads
+  `None` as zero. The shipped `[models]` table names Fireworks for all seven roles, so
+  `budget.max_cycle_usd` guards nothing today and a cost report reads zero. Three fixes
+  exist. Send the model entries upstream to `genai-prices`. Or add a `[prices]` table that
+  supplies a rate per model and falls back to it. Or refuse at preflight when a configured
+  model carries no price and `max_cycle_usd` is set, which turns a silent zero into a
+  message. A router model such as `fireworks:auto` cannot be priced at all, because the
+  route changes per turn, so the third fix has to allow an opt out.
+- Catch a broken TOML file at the dispatcher. A duplicate table raises
+  `tomllib.TOMLDecodeError` inside `pydantic_settings`, and 40 lines of stack reach the
+  terminal. The message at the bottom is good: `Cannot declare ('models',) twice (at line
+  218, column 8)`. It names no file, and a person who sees the stack does not read that far.
+  Four TOML files load, so the file name matters. The open entry above covers a pydantic
+  `ValidationError` at the same seam. Widen it to `TOMLDecodeError`, and name the file the
+  loader was reading.

@@ -123,8 +123,40 @@ a mounted configuration file, so the first form there would hide the Jira site t
 `config/sodbreak.local.toml` holds.
 
 The stores need no model credential at all, so the stack starts with nothing set. The worker
-needs the credentials for whatever `[models]` names, and `sodbreak llm check` reports which
+needs the credentials for whatever `[models]` names, and `make list-set-models` reports which
 ones are missing.
+
+## Which model a run uses
+
+A flag beats a variable, and a variable beats every file. So reading `config/sodbreak.toml`
+does not tell you what a run uses. Ask the process.
+
+```console
+$ make list-set-models
+```
+
+That target prints three sections. The first names the configuration files the loader found.
+The second lists every role, the model it reaches, the backend behind that model, and whether
+the backend can start. The third reports the credential state of each backend a role names. It
+prints no credential, only the variable name and its state.
+
+The target exits non-zero when a backend cannot start, so CI can run it as a preflight check.
+
+Two more commands sit behind it. `sodbreak llm list` prints every backend the package ships,
+with the variable behind each credential. `sodbreak llm check --all` widens the credential
+report past the backends a role names.
+
+:::{admonition} The host and a container can disagree
+:class: warning
+
+`make list-set-models` reads your own shell. A container resolves its own values, because
+compose forwards a named list of variables rather than the whole environment. The `web`
+service receives no model credential and the `worker` service receives every one. So the
+dashboard can report every role as unready while your terminal reports every role as ready.
+
+Read the container instead with `make stack-models`. It runs the same role table inside a
+throwaway `worker` container, so the worker does not have to be up.
+:::
 
 ## Private values
 

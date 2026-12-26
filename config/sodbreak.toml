@@ -71,9 +71,9 @@ model_mix = ["planner.deep", "planner.deep", "planner.contrarian"]
 "councilor.fast" = "fireworks:nemotron-lightning-3p5-30b-a3b"
 "councilor.deep" = "fireworks:nemotron-lightning-3p5-30b-a3b"
 "councilor.contrarian" = "fireworks:nemotron-lightning-3p5-30b-a3b"
-"planner.deep" = "fireworks:nemotron-lightning-3p5-30b-a3b"
+"planner.deep" = "fireworks:auto"
 "planner.contrarian" = "fireworks:nemotron-lightning-3p5-30b-a3b"
-"actor" = "fireworks:nemotron-lightning-3p5-30b-a3b"
+"actor" = "fireworks:auto"
 "evidence" = "fireworks:nemotron-lightning-3p5-30b-a3b"
 # A self hosted LiteLLM gateway works through the litellm prefix. It talks HTTP to the
 # gateway and needs no Python package.
