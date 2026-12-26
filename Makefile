@@ -138,6 +138,18 @@ dev-check: ## Build the web application, print every route as JSON, and exit
 
 COMPOSE ?= docker compose
 
+# The physical path, with every symlink resolved. bash sets PWD to the path you typed, so a
+# `cd` through a symlink leaves a logical path in it. Both paths name one directory on the
+# host, and the difference still breaks the worker, because the symlink does not exist inside
+# the container.
+#
+# git is what turns the difference into a failure. A worktree records an absolute path in two
+# files, so `git worktree add` under a logical path writes a `gitdir:` nothing in the container
+# can resolve. The next cycle then reports `not a git repository` and refuses the worktree it
+# wrote itself. `git worktree repair` rewrites those pointers, and resolving the path here
+# stops the need for it.
+export PWD := $(shell pwd -P)
+
 # The Act sandbox image. The worker starts a container from this per Act run, through the host
 # daemon, so the image has to exist on the host rather than inside the worker.
 SANDBOX_IMAGE ?= sodbreak-sandbox:local

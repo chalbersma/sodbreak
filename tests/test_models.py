@@ -763,6 +763,20 @@ class TestWorkItem:
     def test_a_prompt_with_no_description_is_the_summary_alone(self) -> None:
         assert self._item().prompt_text() == "Add an audit log."
 
+    def test_the_recent_cycles_read_newest_first(self) -> None:
+        """``cycle_ids`` grows by append, and the page wants the other end of it."""
+        item = self._item(cycle_ids=["cy-1", "cy-2", "cy-3"])
+        assert item.recent_cycle_ids() == ["cy-3", "cy-2", "cy-1"]
+
+    def test_the_recent_cycles_leave_the_stored_order_alone(self) -> None:
+        """A reversal in place would change what the next write stores."""
+        item = self._item(cycle_ids=["cy-1", "cy-2"])
+        item.recent_cycle_ids()
+        assert item.cycle_ids == ["cy-1", "cy-2"]
+
+    def test_an_item_with_no_cycle_has_no_recent_cycle(self) -> None:
+        assert self._item().recent_cycle_ids() == []
+
     def test_a_work_item_needs_a_key(self) -> None:
         with pytest.raises(ValidationError):
             WorkItem(key="")

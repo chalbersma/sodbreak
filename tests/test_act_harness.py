@@ -30,6 +30,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from sodbreak.act.harness import (
     ACTOR_ROLE,
+    ATTEMPT_CHARS,
     FILE_TOOLS,
     SHELL_TOOLS,
     ActReport,
@@ -137,17 +138,41 @@ def raising(error: Exception) -> FunctionModel:
     return FunctionModel(answer)
 
 
-def executor_with(model: FunctionModel, settings: Settings) -> HarnessExecutor:
+def calling(tool: str, args: dict[str, Any]) -> FunctionModel:
+    """Build a model that calls one tool, over and over, and never reports.
+
+    The executor holds no capability, so no such tool exists and every call comes back
+    refused. The run then exhausts its retries and raises, which is the failure shape
+    cycle ``cy-20261226T213824-454366`` hit on a refused ``shell`` call.
+
+    :param tool: The tool name to call.
+    :param args: The arguments to call it with.
+    :returns: The model.
+    """
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(tool, args)])
+
+    return FunctionModel(answer)
+
+
+def executor_with(
+    model: FunctionModel, settings: Settings, retries: int | None = None
+) -> HarnessExecutor:
     """Build an executor that holds no capability and so reaches no sandbox.
 
     :param model: The scripted model.
     :param settings: The resolved settings.
+    :param retries: Override the retry count. ``None`` keeps the shipped default, which is
+        what every test but the retry tests wants.
     :returns: The executor.
     """
+    extra = {} if retries is None else {"retries": retries}
     return HarnessExecutor(
         settings=settings,
         registry=ModelRegistry.for_testing([ACTOR_ROLE], model=model),
         capabilities=[],
+        **extra,
     )
 
 
@@ -554,6 +579,14 @@ class TestRunning:
         assert result.usage.seconds >= 0.0
         assert result.events[-1].type == "stopped"
 
+    async def test_a_stopped_run_records_no_attempts_when_it_made_none(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """A model that raises before any tool call has nothing to show."""
+        result = await executor_with(raising(UsageLimitExceeded("stop")), settings).run(act_request)
+        assert [event.type for event in result.events] == ["brief", "stopped"]
+        assert result.events[-1].payload["tool_calls"] == 0
+
     async def test_an_absent_working_tree_raises(
         self, settings: Settings, act_request: ActRequest
     ) -> None:
@@ -588,6 +621,97 @@ class TestRunning:
         )
         with pytest.raises(ActError, match="bad model string"):
             await executor.run(act_request)
+
+
+class TestReadingAFailedRun:
+    """A run that raised must still say what the model tried.
+
+    This class exists because of one cycle. ``cy-20261226T213824-454366`` reached Act,
+    made twelve model calls, and failed with ``Tool 'shell' exceeded max retries count of
+    1``. Its transcript held two lines, ``brief`` and ``stopped``, so nothing recorded
+    which command the shell refused. The diagnosis stopped there.
+
+    ``result.all_messages()`` cannot help, because a run that raised returns no result.
+    ``capture_run_messages`` fills a list as the run proceeds, so the messages survive the
+    exception. The tests below assert the arguments and the refusal text both land in the
+    transcript, because either one alone leaves the next reader guessing.
+    """
+
+    COMMAND = "cd src && pytest"
+
+    async def test_the_transcript_holds_every_attempt(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        model = calling("shell", {"command": self.COMMAND})
+        result = await executor_with(model, settings, retries=1).run(act_request)
+        assert result.stopped is StopReason.ERROR
+        assert [event.type for event in result.events] == ["brief", "attempts", "stopped"]
+
+    async def test_the_attempt_names_the_command_the_model_ran(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """This is the fact the old transcript lost, and the reason to read one at all."""
+        model = calling("shell", {"command": self.COMMAND})
+        result = await executor_with(model, settings, retries=1).run(act_request)
+        calls = result.events[1].payload["calls"]
+        assert calls[0]["tool"] == "shell"
+        assert self.COMMAND in calls[0]["args"]
+
+    async def test_the_attempt_carries_the_refusal_text(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The refusal says what the model did wrong, so it is half the diagnosis."""
+        model = calling("shell", {"command": self.COMMAND})
+        result = await executor_with(model, settings, retries=1).run(act_request)
+        first = result.events[1].payload["calls"][0]
+        assert first["refused"] is True
+        assert first["result"]
+
+    async def test_the_stop_event_counts_the_attempts(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """Zero tool calls and twenty tool calls are different failures.
+
+        The old summary read the same either way, so a reader could not tell a model that
+        never started from one that tried hard and got refused every time.
+        """
+        model = calling("shell", {"command": self.COMMAND})
+        result = await executor_with(model, settings, retries=1).run(act_request)
+        assert result.events[-1].payload["tool_calls"] >= 2
+
+    async def test_a_long_argument_is_cut_rather_than_stored_whole(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """``read_file`` returns a whole file, and a transcript is not a copy of the tree."""
+        model = calling("shell", {"command": "x" * (ATTEMPT_CHARS * 3)})
+        result = await executor_with(model, settings, retries=1).run(act_request)
+        args = result.events[1].payload["calls"][0]["args"]
+        assert "more characters]" in args
+        assert len(args) < ATTEMPT_CHARS * 2
+
+    async def test_a_higher_retry_count_gives_the_model_more_tries(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The reason the default moved from 1 to 3.
+
+        The ``Shell`` capability refuses a command for ordinary reasons, such as an
+        operator in ``act.denied_operators``. At 1 the second refusal ended the run with no
+        commit. A model that reads the refusal can write a command that passes, and it
+        needs a turn to do that.
+        """
+        model = calling("shell", {"command": self.COMMAND})
+        few = await executor_with(model, settings, retries=1).run(act_request)
+        many = await executor_with(model, settings, retries=3).run(act_request)
+        assert many.events[-1].payload["tool_calls"] > few.events[-1].payload["tool_calls"]
+
+    def test_the_shipped_default_is_three(self, settings: Settings) -> None:
+        """A test asserts the number, because the number is the fix."""
+        executor = HarnessExecutor(
+            settings=settings,
+            registry=ModelRegistry.for_testing([ACTOR_ROLE]),
+            capabilities=[],
+        )
+        assert executor.retries == 3
 
 
 class TestWaitingOnAPerson:

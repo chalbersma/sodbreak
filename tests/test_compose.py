@@ -95,6 +95,18 @@ def dockerfile() -> str:
 
 
 @pytest.fixture(scope="module")
+def makefile() -> str:
+    """Read the Makefile.
+
+    `compose.yaml` reads several values from the environment, and make is what fills them.
+    So a rule about one of those values belongs to both files.
+
+    :returns: The whole text.
+    """
+    return (ROOT / "Makefile").read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
 def mise_tools() -> set[str]:
     """Read every tool name mise installs into the sandbox image.
 
@@ -264,6 +276,20 @@ class TestTheWorkerService:
         env = compose["services"]["worker"]["environment"]
         assert env["SODBREAK_FORGE_MIRROR_ROOT"] == "${PWD}/var/mirrors"
         assert env["SODBREAK_FORGE_WORKTREE_ROOT"] == "${PWD}/var/worktrees"
+
+    def test_make_resolves_every_symlink_out_of_the_path(self, makefile: str) -> None:
+        """`${PWD}` above has to name one path, and bash does not guarantee that.
+
+        bash sets ``PWD`` to the path a person typed, so a ``cd`` through a symlink leaves a
+        logical path in it. Both paths name one directory on the host, and the container sees
+        only the physical one, because the symlink does not exist inside it.
+
+        git turns that difference into a stuck cycle. A worktree records an absolute path in
+        two files, so one created under a logical path writes a ``gitdir:`` the container
+        cannot resolve. The next cycle reports ``not a git repository`` and refuses the
+        worktree it wrote itself. A person then has to run ``git worktree repair`` by hand.
+        """
+        assert "export PWD := $(shell pwd -P)" in makefile
 
     def test_it_mounts_the_docker_socket(self, compose: dict[str, Any]) -> None:
         """`DockerContainer` runs the docker executable, so the socket is required.

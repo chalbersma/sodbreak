@@ -476,6 +476,43 @@ class TestWork:
         """Jira holds the issue. This store holds only what the loop claimed."""
         assert client.get("/work/SOD-999").status_code == 404
 
+    def test_the_newest_cycle_sits_at_the_top(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """An issue that failed several times buries its last run otherwise.
+
+        ``cycle_ids`` grows by append, so the stored order reads oldest first. The last run
+        is the one a person opens this page to read, so the page reverses it.
+        """
+        seed(records, blobs)
+        put_work(
+            records,
+            make_work_item().model_copy(
+                update={"cycle_ids": ["cy-oldest", "cy-middle", "cy-newest"]}
+            ),
+        )
+        body = make_app(records, blobs, registry).test_client().get(f"/work/{ISSUE_KEY}").text
+        positions = [body.index(f"cy-{name}") for name in ("newest", "middle", "oldest")]
+        assert positions == sorted(positions)
+
+    def test_the_newest_cycle_carries_a_marker(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """A cycle id names its own start time, and nobody reads a timestamp at a glance."""
+        seed(records, blobs)
+        put_work(records, make_work_item().model_copy(update={"cycle_ids": ["cy-old", "cy-new"]}))
+        body = make_app(records, blobs, registry).test_client().get(f"/work/{ISSUE_KEY}").text
+        assert body.count(">latest<") == 1
+        assert body.index("cy-new") < body.index(">latest<") < body.index("cy-old")
+
 
 class TestRequeue:
     """Cover the one button that puts a failed issue back in the queue.

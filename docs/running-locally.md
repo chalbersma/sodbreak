@@ -244,6 +244,16 @@ host path at the same path inside the container makes the two agree. The `config
 repeats the path for a different reason. The worker runs with `working_dir: ${PWD}`, so it
 resolves a relative path such as `config/sodbreak.toml` against that directory.
 
+**A symlinked checkout breaks the worktree.** bash sets `PWD` to the path you typed, so a
+`cd` through a symlink leaves a logical path there. The mount above then names a path the
+container cannot resolve, because the symlink does not exist inside it. git turns that into
+a failure, because a worktree records an absolute path in two files. A cycle writes a
+`gitdir:` pointer nobody can follow, and the next cycle reports `not a git repository` and
+refuses the worktree it wrote itself. The `Makefile` sets `export PWD := $(shell pwd -P)`,
+which resolves every symlink before compose reads the value. Run `git worktree repair
+var/worktrees/*/*` once to fix a tree an earlier run already wrote. That command rewrites
+the pointers and deletes nothing.
+
 ## What is not here
 
 There is no Helm chart and no CloudFormation template. The plan carried both, and the

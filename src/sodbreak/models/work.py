@@ -168,6 +168,21 @@ class WorkItem(BaseModel):
             return self.summary
         return f"{self.summary}\n\n{self.description}"
 
+    def recent_cycle_ids(self) -> list[str]:
+        """Return the cycle ids with the newest first.
+
+        ``cycle_ids`` grows by append, so it reads oldest first. A person who opens a work
+        item wants the last run, and an item that failed several times buries that run at
+        the bottom. So the page reads this instead.
+
+        This reverses rather than sorts. A cycle id starts with its timestamp, so a sort
+        would usually agree, but the append order is the real sequence and a sort would
+        quietly reorder two cycles that started in the same second.
+
+        :returns: A new list, newest first.
+        """
+        return list(reversed(self.cycle_ids))
+
 
 class Question(BaseModel):
     """One question waiting on a person.

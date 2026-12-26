@@ -58,9 +58,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
-from pydantic_ai import Agent, DeferredToolRequests
+from pydantic_ai import Agent, DeferredToolRequests, capture_run_messages
 from pydantic_ai.exceptions import AgentRunError, UsageLimitExceeded
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import RetryPromptPart, ToolCallPart, ToolReturnPart
 
 from sodbreak.act.protocol import (
     ActError,
@@ -110,6 +110,11 @@ FILE_TOOLS = ("read_file", "write_file", "edit_file", "list_files", "grep")
 #: The shell tools the agent gets. ``shell`` is the combined tool ``Coder`` exposes, so a
 #: model that has seen the harness before recognizes it.
 SHELL_TOOLS = ("shell",)
+
+#: How many characters of one tool argument or one tool result reach the failure transcript.
+#: ``read_file`` returns a whole file, and the transcript answers "what did it try", not
+#: "what did it read". 2000 holds a long shell command and the refusal text with room spare.
+ATTEMPT_CHARS = 2000
 
 #: The persona. It states the boundary rather than hinting at it, because a model that
 #: knows the rule writes fewer refused commands.
@@ -437,6 +442,70 @@ def _tool_calls(messages: list[Any]) -> list[str]:
     return called
 
 
+def _tool_attempts(messages: list[Any], limit: int = ATTEMPT_CHARS) -> list[dict[str, Any]]:
+    """Pair every tool call with what came back, for the failure transcript.
+
+    :func:`_tool_calls` records tool names alone, which is enough for a run that reported.
+    A run that raised needs the arguments and the refusal text, because the refusal says
+    what the model did wrong. Cycle ``cy-20261226T213824-454366`` failed on a refused
+    ``shell`` call and recorded one sentence, so nobody could tell which command it was.
+
+    An outcome carries the same ``tool_call_id`` as its call. So this walks every message
+    once, keys each call by that id, and attaches the outcome when it appears. A call with
+    no outcome stays in the list with ``result`` set to ``None``, because the run raised
+    before the tool answered.
+
+    Reading the refusal takes care. In pydantic-ai 2.79.0 a ``ModelRetry`` from a tool
+    arrives as an ordinary ``ToolReturnPart`` holding a ``retry`` value, and not as a
+    ``RetryPromptPart``. So a check on the part type alone reports every refused ``shell``
+    call as a plain result, which is the one case this function exists to show. This reads
+    the ``retry`` field first and falls back to the part type.
+
+    :param messages: Every message in the run, including the ones the exception interrupted.
+    :param limit: How many characters of each argument and each result to keep. A tool that
+        reads a file returns the whole file, and the transcript is a diagnostic rather than
+        a copy of the tree.
+    :returns: One mapping per call, in call order, holding ``tool``, ``args``, ``result``,
+        and ``refused``.
+    """
+    attempts: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
+    for message in messages:
+        for part in getattr(message, "parts", []):
+            call_id = getattr(part, "tool_call_id", None)
+            if isinstance(part, ToolCallPart):
+                attempt: dict[str, Any] = {
+                    "tool": part.tool_name,
+                    "args": _clip(part.args, limit),
+                    "result": None,
+                    "refused": False,
+                }
+                attempts.append(attempt)
+                if call_id:
+                    by_id[call_id] = attempt
+            elif isinstance(part, RetryPromptPart | ToolReturnPart):
+                attempt = by_id.get(call_id or "", {})
+                if attempt:
+                    attempt["result"] = _clip(part.content, limit)
+                    attempt["refused"] = getattr(part, "retry", None) is not None or isinstance(
+                        part, RetryPromptPart
+                    )
+    return attempts
+
+
+def _clip(value: Any, limit: int) -> str:
+    """Render one value as text, short enough for a transcript line.
+
+    :param value: Anything a tool call or a tool result carries.
+    :param limit: The character ceiling.
+    :returns: The text, with a marker when it was cut.
+    """
+    text = value if isinstance(value, str) else str(value)
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}... [{len(text) - limit} more characters]"
+
+
 class HarnessExecutor:
     """Run one plan with ``pydantic-ai-harness`` capabilities.
 
@@ -456,7 +525,7 @@ class HarnessExecutor:
         capabilities: Sequence[Any] | None = None,
         deny_unanswered: bool = False,
         step_store_dir: Path | None = None,
-        retries: int = 1,
+        retries: int = 3,
     ) -> None:
         """Set up the executor.
 
@@ -468,7 +537,16 @@ class HarnessExecutor:
             model no tool and so reaches no sandbox.
         :param deny_unanswered: Refuse an approval request rather than deferring it.
         :param step_store_dir: Where to persist the steps, for a resumable run.
-        :param retries: How many times to retry a failed output validation.
+        :param retries: How many times to retry a refused tool call or a failed output
+            validation. This counts refusals as well as validation errors, and the
+            ``Shell`` capability refuses a command for several ordinary reasons. A command
+            outside ``act.allowed_commands`` gets refused, and so does one holding an
+            operator in ``act.denied_operators``, such as ``&&`` or ``>``. A model that
+            writes ``cd src && pytest`` learns from the refusal and writes two commands
+            instead. At 1 the second refusal ended the whole run with no commit, which
+            cycle ``cy-20261226T213824-454366`` did after zero tool calls. 3 gives the
+            model room to learn the shape of the allowlist. ``ToolBudgets`` and
+            ``DetectLoops`` still bound a model that never learns.
         """
         self.settings = settings
         self.registry = registry
@@ -555,14 +633,27 @@ class HarnessExecutor:
             )
         ]
         started = time.monotonic()
-        try:
-            result = await agent.run(act_prompt(request), usage_limits=request.limits)
-        except UsageLimitExceeded as exc:
-            LOGGER.warning("the Act run for cycle %s stopped on a limit: %s", request.cycle_id, exc)
-            return self._stopped(request, steps, events, StopReason.LIMIT, str(exc), started)
-        except AgentRunError as exc:
-            LOGGER.error("the Act run for cycle %s failed: %s", request.cycle_id, exc)
-            return self._stopped(request, steps, events, StopReason.ERROR, str(exc), started)
+        # `capture_run_messages` fills this list as the run proceeds, so it holds the
+        # messages even when the run raises. `result.all_messages()` is unreachable on
+        # that path, because there is no result. Without the capture a failed Act run
+        # records one sentence, and the sentence names the tool and never the command.
+        # Cycle cy-20261226T213824-454366 failed on a refused `shell` call that way, and
+        # reading the logs could not tell anybody which command it refused.
+        with capture_run_messages() as captured:
+            try:
+                result = await agent.run(act_prompt(request), usage_limits=request.limits)
+            except UsageLimitExceeded as exc:
+                LOGGER.warning(
+                    "the Act run for cycle %s stopped on a limit: %s", request.cycle_id, exc
+                )
+                return self._stopped(
+                    request, steps, events, StopReason.LIMIT, str(exc), started, captured
+                )
+            except AgentRunError as exc:
+                LOGGER.error("the Act run for cycle %s failed: %s", request.cycle_id, exc)
+                return self._stopped(
+                    request, steps, events, StopReason.ERROR, str(exc), started, captured
+                )
 
         elapsed = time.monotonic() - started
         usage = usage_from_run(result, model=model, seconds=elapsed)
@@ -630,6 +721,7 @@ class HarnessExecutor:
         reason: StopReason,
         message: str,
         started: float,
+        captured: list[Any] | None = None,
     ) -> ActResult:
         """Build the result for a run that stopped before it reported.
 
@@ -642,10 +734,35 @@ class HarnessExecutor:
         :param reason: Why it stopped.
         :param message: What the exception said.
         :param started: The monotonic clock reading from before the run.
+        :param captured: Every message the run exchanged before it stopped, from
+            ``capture_run_messages``. This turns the transcript into a readable account of
+            what the model tried. ``None`` records the reason alone, which is what a caller
+            with no capture gets.
         :returns: The result.
         """
+        attempts = _tool_attempts(captured) if captured else []
+        if attempts:
+            # Before the `tools` event, so the transcript reads in time order. A reader
+            # wants the attempts first and the verdict last.
+            events.append(ActEvent(type="attempts", at=_now(), payload={"calls": attempts}))
+            refused = [one["tool"] for one in attempts if one["refused"]]
+            if refused:
+                LOGGER.warning(
+                    "the Act run for cycle %s had %d refused tool call(s): %s",
+                    request.cycle_id,
+                    len(refused),
+                    ", ".join(sorted(set(refused))),
+                )
         events.append(
-            ActEvent(type="stopped", at=_now(), payload={"reason": str(reason), "detail": message})
+            ActEvent(
+                type="stopped",
+                at=_now(),
+                payload={
+                    "reason": str(reason),
+                    "detail": message,
+                    "tool_calls": len(attempts),
+                },
+            )
         )
         return ActResult(
             cycle_id=request.cycle_id,

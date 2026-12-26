@@ -60,9 +60,14 @@
 
   <section>
     <h2>Cycles</h2>
+    {# Newest first. An item that failed several times buries its last run at the bottom
+       otherwise, and the last run is the one a person opened this page to read. #}
     <ul>
-      {% for cycle_id in item.cycle_ids %}
-        <li><a href="{{ url_for('cycles.detail', cycle_id=cycle_id) }}">{{ cycle_id }}</a></li>
+      {% for cycle_id in item.recent_cycle_ids() %}
+        <li>
+          <a href="{{ url_for('cycles.detail', cycle_id=cycle_id) }}">{{ cycle_id }}</a>
+          {% if loop.first %}<span class="tag">latest</span>{% endif %}
+        </li>
       {% else %}
         <li>No cycle has run against this issue.</li>
       {% endfor %}

@@ -225,6 +225,45 @@ it. `ActResult.stopped` says why the run ended.
 See [configuration](configuration.md) for the `[act]` and `[budget]` tables, and [the cycle
 loop](loop.md) for how `CycleBudget` narrows a per run ceiling to what the cycle has left.
 
+## A refused command is not a failed run
+
+`Shell` refuses a command for several ordinary reasons. A command outside
+`act.allowed_commands` gets refused, and so does one holding an operator in
+`act.denied_operators`, such as `&&` or `>`. A model that writes `cd src && pytest` gets
+refused and has done nothing wrong yet. It needs a turn to read the refusal and write two
+commands instead.
+
+The retry count decides whether it gets that turn. `HarnessExecutor` sets `retries=3`. At 1
+the second refusal raised `UnexpectedModelBehavior` and ended the cycle with no commit,
+which cycle `cy-20261226T213824-454366` did after zero tool calls. `ToolBudgets` and
+`DetectLoops` still bound a model that never learns, so a higher retry count costs a few
+turns rather than an unbounded run.
+
+### Reading a run that raised
+
+A raised run returns no result, so `result.all_messages()` is unreachable. The transcript
+would then hold `brief` and `stopped` and nothing else, and the stop detail names the tool
+without naming the command. That is what made the cycle above hard to diagnose.
+
+So the run happens inside `capture_run_messages()`, which fills a list as the run proceeds.
+The failure path pairs each tool call with its outcome and writes an `attempts` event.
+
+| Field | Holds |
+| --- | --- |
+| `tool` | The tool name |
+| `args` | What the model passed, cut at `ATTEMPT_CHARS` |
+| `result` | What came back, including the refusal text |
+| `refused` | Whether the tool refused the call |
+
+The `stopped` event also carries `tool_calls`, so a reader can tell a model that never
+started from one that tried and got refused every time.
+
+:::{note}
+Reading `refused` takes care. In pydantic-ai 2.79.0 a `ModelRetry` from a tool arrives as an
+ordinary `ToolReturnPart` holding a `retry` value, and not as a `RetryPromptPart`. A check on
+the part type alone reports every refused `shell` call as a plain result.
+:::
+
 ## How an approval reaches a person
 
 `Permissions(mode="auto")` asks before a command on its ask list. The shipped list already
