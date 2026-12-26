@@ -29,7 +29,8 @@ from pydantic import SecretStr
 from sodbreak.config import load_settings
 from sodbreak.forges.base import ProtectedBranchError, RepoRef
 from sodbreak.forges.workspace import (
-    CREDENTIAL_HELPER,
+    DEFAULT_GIT_USERNAME,
+    GIT_USERNAMES,
     SCRATCH_DIR,
     TOKEN_ENV,
     Commit,
@@ -37,6 +38,7 @@ from sodbreak.forges.workspace import (
     Workspace,
     WorkspaceManager,
     commit_message,
+    credential_helper,
     repo_url_for,
     run_git,
 )
@@ -123,6 +125,71 @@ class TestTheCloneUrl:
         ref = RepoRef(kind="gitea", org="acme", repo="widgets")
         with pytest.raises(GitError, match=r"forge\.repo_url"):
             repo_url_for(ref)
+
+    def test_bitbucket_data_center_serves_git_under_scm(self) -> None:
+        """The defect this class missed. A Data Center clone needs the /scm prefix.
+
+        The old code ignored ``base_url`` outright, so every Data Center cycle cloned from
+        bitbucket.org instead. The clone either failed on a repository that does not exist
+        there, or it succeeded against somebody else's repository of the same name.
+        """
+        ref = RepoRef(kind="bitbucket", base_url="https://git.example.invalid", org="SOD", repo="w")
+        assert repo_url_for(ref) == "https://git.example.invalid/scm/SOD/w.git"
+
+    def test_a_trailing_slash_does_not_double(self) -> None:
+        ref = RepoRef(
+            kind="bitbucket", base_url="https://git.example.invalid/", org="SOD", repo="w"
+        )
+        assert repo_url_for(ref) == "https://git.example.invalid/scm/SOD/w.git"
+
+    def test_github_enterprise_serves_git_at_the_root(self) -> None:
+        """Only Bitbucket Data Center uses a prefix."""
+        ref = RepoRef(kind="github", base_url="https://git.example.invalid", org="acme", repo="w")
+        assert repo_url_for(ref) == "https://git.example.invalid/acme/w.git"
+
+    @pytest.mark.parametrize(
+        "base_url",
+        ["https://git.example.invalid/api/v3", "https://git.example.invalid/api/v3/"],
+    )
+    def test_the_github_enterprise_api_path_leaves_the_clone_url(self, base_url: str) -> None:
+        """A correct GitHub Enterprise base URL carries a path that git must not see.
+
+        That product serves its API under ``/api/v3`` and its git at the root. So the one
+        value a person has to set for the API is wrong for a clone, and a clone that keeps
+        the path answers 404.
+        """
+        ref = RepoRef(kind="github", base_url=base_url, org="acme", repo="w")
+        assert repo_url_for(ref) == "https://git.example.invalid/acme/w.git"
+
+    def test_the_api_path_strip_leaves_bitbucket_alone(self) -> None:
+        """Bitbucket Data Center never serves an API under that path, so nothing changes."""
+        ref = RepoRef(kind="bitbucket", base_url="https://git.example.invalid", org="SOD", repo="w")
+        assert repo_url_for(ref) == "https://git.example.invalid/scm/SOD/w.git"
+
+    @pytest.mark.parametrize("base_url", ["https://bitbucket.org", "https://api.bitbucket.org", ""])
+    def test_a_cloud_base_url_never_reaches_the_clone_url(self, base_url: str) -> None:
+        """Cloud serves its API from one host and its git from another.
+
+        So a configured Cloud host is an API root, and putting it in a clone URL would
+        reach a host that serves no git. The hosted site wins for every Cloud value.
+        """
+        ref = RepoRef(kind="bitbucket", base_url=base_url, org="acme", repo="widgets")
+        assert repo_url_for(ref) == "https://bitbucket.org/acme/widgets.git"
+
+    def test_the_clone_url_and_the_api_agree_on_the_product(self) -> None:
+        """Two layers read `forge.base_url`, and a disagreement opens the wrong pull request.
+
+        A clone from Data Center with an API call to Cloud would commit to one repository
+        and open a pull request against another. Both read `bitbucket_cloud` now, so this
+        test asserts the join rather than either half.
+        """
+        from sodbreak.forges.base import bitbucket_cloud
+        from sodbreak.forges.workspace import DATA_CENTER_GIT_PREFIX
+
+        for base_url in ("", "https://bitbucket.org", "https://git.example.invalid"):
+            ref = RepoRef(kind="bitbucket", base_url=base_url, org="SOD", repo="w")
+            prefixed = DATA_CENTER_GIT_PREFIX in repo_url_for(ref)
+            assert prefixed is not bitbucket_cloud(base_url), base_url
 
 
 class TestRunningGit:
@@ -621,7 +688,43 @@ class TestTheCredentialHandling:
             worktree_root=tmp_path / "worktrees",
             token=SecretStr("secret-token"),
         )
-        assert manager._auth_arguments() == ["-c", f"credential.helper={CREDENTIAL_HELPER}"]
+        expected = credential_helper(DEFAULT_GIT_USERNAME)
+        assert manager._auth_arguments() == ["-c", f"credential.helper={expected}"]
+
+    @pytest.mark.parametrize(
+        ("kind", "username"), [("github", "x-access-token"), ("bitbucket", "x-token-auth")]
+    )
+    def test_the_kind_picks_the_user_name(
+        self, monkeypatch: pytest.MonkeyPatch, no_config_file: Path, kind: str, username: str
+    ) -> None:
+        """Bitbucket Cloud refuses an access token under any other name.
+
+        So a shared user name would clone on one forge and fail on the other. The failure
+        reads as a bad token rather than as a wrong user name, which is why this is a test.
+        """
+        monkeypatch.setenv("SODBREAK_FORGE_KIND", kind)
+        manager = WorkspaceManager.from_settings(load_settings(), token=SecretStr("t"))
+        assert manager.git_username == username
+        assert username in credential_helper(manager.git_username)
+
+    def test_a_configured_user_name_wins(
+        self, monkeypatch: pytest.MonkeyPatch, no_config_file: Path
+    ) -> None:
+        """A forge sodbreak never heard of needs an escape hatch."""
+        monkeypatch.setenv("SODBREAK_FORGE_GIT_USERNAME", "someone")
+        assert WorkspaceManager.from_settings(load_settings()).git_username == "someone"
+
+    def test_every_known_kind_has_a_user_name(self) -> None:
+        """`forge_for` and this mapping must agree, or one kind falls back in silence."""
+        from sodbreak.forges.bitbucket import BitbucketForge
+        from sodbreak.forges.github import GitHubForge
+
+        assert set(GIT_USERNAMES) == {GitHubForge.kind, BitbucketForge.kind}
+
+    def test_the_helper_holds_no_token(self) -> None:
+        """The user name is not a secret. The token still travels in the environment."""
+        assert "secret" not in credential_helper("x-token-auth")
+        assert TOKEN_ENV in credential_helper("x-token-auth")
 
     def test_the_token_travels_in_the_environment(self, tmp_path: Path) -> None:
         manager = WorkspaceManager(

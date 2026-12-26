@@ -4,7 +4,10 @@
 
 {% block content %}
   <p class="lead">
-    {% if code == 404 %}
+    {% if code == 400 %}
+      That form is stale, so the server refused it. Reload the page you came from and press
+      the button again. A restart of the web process stales every form a browser holds.
+    {% elif code == 404 %}
       That page holds nothing. The record may not exist yet, or the id may hold a typo.
     {% else %}
       The server could not finish that request. The log line holds the reason.

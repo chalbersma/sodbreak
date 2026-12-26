@@ -135,24 +135,33 @@ class TestTheCheckFlag:
             assert "HEAD" not in route["methods"]
             assert "OPTIONS" not in route["methods"]
 
-    def test_the_two_write_routes_accept_a_post(
+    def test_the_write_routes_accept_a_post(
         self,
         capsys: pytest.CaptureFixture[str],
         no_config_file: Any,
     ) -> None:
-        """Those are the two decisions a person makes, and both arrive as a form."""
+        """Those are the decisions a person makes, and each one arrives as a form."""
         posts = {route["rule"] for route in check(capsys) if "POST" in route["methods"]}
         assert "/project/proposal" in posts
+        assert "/work/<issue_key>/requeue" in posts
 
-    def test_no_api_route_accepts_a_write(
+    def test_the_api_accepts_one_write(
         self,
         capsys: pytest.CaptureFixture[str],
         no_config_file: Any,
     ) -> None:
-        """The API is a read, by design. The loop and the worker own every write."""
-        for route in check(capsys):
-            if route["rule"].startswith("/api/"):
-                assert route["methods"] == ["GET"]
+        """The API reads, with one exception, and this check names it.
+
+        ``POST /api/v1/work/<issue_key>/requeue`` returns a failed issue to the queue. It
+        carries no authentication, so a person reading ``sodbreak serve --check`` before a
+        deployment should see it listed here rather than find it later.
+        """
+        wrote = {
+            route["rule"]
+            for route in check(capsys)
+            if route["rule"].startswith("/api/") and route["methods"] != ["GET"]
+        }
+        assert wrote == {"/api/v1/work/<issue_key>/requeue"}
 
     def test_it_serves_nothing(
         self,

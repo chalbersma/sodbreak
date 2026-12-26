@@ -23,6 +23,7 @@ from pydantic import SecretStr
 from sodbreak.config import Settings, load_settings
 from sodbreak.forges import forge_for
 from sodbreak.forges.base import (
+    TOKEN_VARIABLES,
     ForgeAuthError,
     ForgeError,
     ForgeNotFoundError,
@@ -43,10 +44,11 @@ TOKEN = SecretStr("not-a-real-token")
 DC_ROOT = "https://bitbucket.example.invalid"
 
 
-def a_request(branch: str = "sodbreak/sod-1") -> PullRequestRequest:
+def a_request(branch: str = "sodbreak/sod-1", *, draft: bool = False) -> PullRequestRequest:
     """Build a pull request to open.
 
     :param branch: The source branch.
+    :param draft: Ask for a draft. Bitbucket Cloud has no draft, so it sends no field.
     :returns: The request.
     """
     return PullRequestRequest(
@@ -54,6 +56,7 @@ def a_request(branch: str = "sodbreak/sod-1") -> PullRequestRequest:
         body="Advances: api-authn-authz\nJira: SOD-1",
         source_branch=branch,
         target_branch="main",
+        draft=draft,
     )
 
 
@@ -148,6 +151,28 @@ class TestTheTokenReader:
         """An unset environment variable arrives as an empty string, not as None."""
         with pytest.raises(ForgeAuthError, match="empty"):
             token_value(SecretStr(""))
+
+    @pytest.mark.parametrize("token", [None, SecretStr("")])
+    def test_the_error_names_the_variable(self, token: SecretStr | None) -> None:
+        """Both failures must name the variable, because the two look identical.
+
+        A token in the wrong forge's variable reads exactly like an unset one. So the
+        message has to say which variable the running configuration reads.
+        """
+        with pytest.raises(ForgeAuthError, match="SODBREAK_BITBUCKET_TOKEN"):
+            token_value(token, variable=TOKEN_VARIABLES["bitbucket"])
+
+    def test_every_known_kind_has_a_variable(self) -> None:
+        """A new forge must land in the mapping, or its error names nothing useful."""
+        assert set(TOKEN_VARIABLES) == {GitHubForge.kind, BitbucketForge.kind}
+
+    def test_each_forge_names_its_own_variable(self) -> None:
+        """The two forges read two variables, so each error must name the right one."""
+        ref = RepoRef(kind="bitbucket", org="acme", repo="widgets")
+        with pytest.raises(ForgeAuthError, match="SODBREAK_BITBUCKET_TOKEN"):
+            BitbucketForge(ref=ref, token=SecretStr(""))
+        with pytest.raises(ForgeAuthError, match="SODBREAK_GITHUB_TOKEN"):
+            GitHubForge(ref=ref.model_copy(update={"kind": "github"}), token=SecretStr(""))
 
 
 class TestTheStatusMapping:
@@ -368,6 +393,41 @@ class TestWhichBitbucketProduct:
     def test_another_host_is_data_center(self, data_center: BitbucketForge) -> None:
         assert data_center.cloud is False
 
+    @pytest.mark.parametrize(
+        "base_url",
+        [
+            "https://bitbucket.org",
+            "https://bitbucket.org/",
+            "https://BITBUCKET.ORG",
+            "https://api.bitbucket.org/2.0",
+        ],
+    )
+    def test_the_site_name_is_cloud_as_well(self, base_url: str) -> None:
+        """A person setting this value reaches for the site, not the API root.
+
+        The old test was ``CLOUD_ROOT in base_url``, so ``https://bitbucket.org`` read as
+        Data Center. Every path then carried the ``/rest/api/1.0`` prefix, and the request
+        went to a web server. The error reads as a 404 on a repository that exists.
+        """
+        forge = BitbucketForge(
+            ref=RepoRef(kind="bitbucket", base_url=base_url, org="acme", repo="widgets"),
+            token=TOKEN,
+        )
+        assert forge.cloud is True
+
+    def test_a_cloud_forge_ignores_the_configured_host(self) -> None:
+        """``bitbucket.org`` serves git and the web site. It serves no API."""
+        forge = BitbucketForge(
+            ref=RepoRef(
+                kind="bitbucket", base_url="https://bitbucket.org", org="acme", repo="widgets"
+            ),
+            token=TOKEN,
+        )
+        assert forge.http.base_url == CLOUD_ROOT
+
+    def test_a_data_center_forge_keeps_its_host(self, data_center: BitbucketForge) -> None:
+        assert data_center.http.base_url == DC_ROOT
+
 
 class TestTheBitbucketCloudForge:
     """Cloud nests the branches and puts a comment under content.raw."""
@@ -477,6 +537,27 @@ class TestTheBitbucketDataCenterForge:
         ).mock(return_value=httpx.Response(201, json={"id": 11}))
         assert await data_center.comment(7, "a question") == "11"
         assert b'"text":"a question"' in route.calls.last.request.content
+
+    async def test_the_payload_carries_the_draft_flag(
+        self, respx_mock: respx.MockRouter, data_center: BitbucketForge
+    ) -> None:
+        """Data Center takes a draft. Cloud has no draft at all, so Cloud sends none."""
+        route = respx_mock.post(
+            f"{DC_ROOT}/rest/api/1.0/projects/SOD/repos/widgets/pull-requests"
+        ).mock(return_value=httpx.Response(201, json={**DC_PULL, "draft": True}))
+        pull = await data_center.open_pull_request(a_request(draft=True))
+        assert b'"draft":true' in route.calls.last.request.content
+        assert pull.draft is True
+
+    async def test_a_cloud_payload_carries_no_draft_flag(
+        self, respx_mock: respx.MockRouter, cloud: BitbucketForge
+    ) -> None:
+        """Cloud refuses an unknown field on some endpoints, so sending one is a risk."""
+        route = respx_mock.post(f"{CLOUD_ROOT}/2.0/repositories/acme/widgets/pullrequests").mock(
+            return_value=httpx.Response(201, json=CLOUD_PULL)
+        )
+        await cloud.open_pull_request(a_request(draft=True))
+        assert b"draft" not in route.calls.last.request.content
 
 
 class TestBuildingAForge:

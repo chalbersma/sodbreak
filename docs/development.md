@@ -11,13 +11,58 @@ $ uv run pre-commit install
 Or run `make setup`, which does all three.
 
 `mise` supplies the OS tools. `uv` supplies the Python packages. One `mise.toml` serves a
-local developer and the Dockerfile, so the two cannot drift.
+local developer and every Docker image, so the two cannot drift.
 
 | File | Load with | Supplies |
 | --- | --- | --- |
 | `mise.toml` | always | `uv`, Python 3.14, `gitleaks` |
+| `mise.sandbox.toml` | `MISE_ENV=sandbox` | `ripgrep`, for the Act sandbox image |
 | `mise.docs.toml` | `MISE_ENV=docs` | `java`, PlantUML, merman |
 | `mise.deploy.toml` | `MISE_ENV=deploy` | `helm`, `kubectl`, `k3d`, `aws-cli`, `yq` |
+
+Each overlay extends `mise.toml` rather than replacing it. `MISE_ENV=sandbox mise install`
+installs python, uv, gitleaks, and ripgrep together.
+
+### Every image reads these files too
+
+`docker/Dockerfile` has one `tools` stage, which runs `mise install` against `mise.toml`.
+The `web`, `worker`, and `sandbox` targets all build on that stage. So `python --version`
+answers the same on your machine and in a container, and a version bump is one edit in one
+file. The `sandbox` target loads `mise.sandbox.toml` on top, which is where its `ripgrep`
+comes from. See [the Act stage](act.md) for what that image is.
+
+The images use no mise shim. A shim resolves its version from the config file it finds by
+walking up from the current directory, and two of these images run somewhere else. The
+worker runs with `working_dir: ${PWD}`, and the sandbox runs in `/work`, which holds
+somebody else's repository. So the `tools` stage symlinks each real binary into `/opt/bin`
+and keeps the shims off `PATH`. mise still owns the version. It owns it at build time
+rather than at run time.
+
+### The lock files
+
+The pins in `mise.toml` are loose on purpose. `python = "3.14"` is a floor, and mise
+resolves it to whatever patch is newest at install time. So a container built today and a
+laptop set up last month would differ by a patch.
+
+`[settings] lockfile = true` closes that. mise records the exact version and checksum of
+every tool in a lock file beside each config, and the Dockerfile copies `mise.lock` into the
+image. Regenerate every lock file after you change a version, and commit the result.
+
+```console
+$ make tools-lock
+```
+
+| Config | Lock file |
+| --- | --- |
+| `mise.toml` | `mise.lock` |
+| `mise.sandbox.toml` | `mise.sandbox.lock` |
+| `mise.docs.toml` | `mise.docs.lock` |
+| `mise.deploy.toml` | `mise.deploy.lock` |
+
+`min_version` in `mise.toml` pins mise itself, because mise is the installer rather than an
+installed tool. The Dockerfile names the matching image tag, and `tests/test_compose.py`
+asserts the two agree. A local mise older than `min_version` refuses to read the file, which
+is loud and correct. An older mise may resolve a different version of something.
 
 ## Three layers of local work
 
@@ -48,7 +93,7 @@ $ make test        # pytest with coverage, failing under 85 percent
 $ make dev         # serve the dashboard and the API on port 8000, memory backend
 $ make stack-up    # run the real stores and the worker in containers
 $ make stack-down  # stop them, and keep the stored records
-$ make secrets     # gitleaks across the whole history
+$ make secrets     # gitleaks across the history and the working tree
 $ make docs        # sphinx-build -W, so a warning fails the build
 $ make check       # everything CI runs
 ```
@@ -120,6 +165,40 @@ because the key itself carries no listed word. This is what keeps the word list 
 
 `tests/test_gitleaks_config.py` holds both rules. It reads the file, and it runs the binary in
 both scan modes against a staged key. A disagreement between the two modes fails the suite.
+
+### Two config files, and why
+
+`make secrets` runs two passes and they read two files.
+
+| Pass | Config | Reads |
+| --- | --- | --- |
+| `gitleaks git` | `.gitleaks.toml` | every commit in the history |
+| `gitleaks dir` | `.gitleaks.dir.toml` | every file on disk, tracked or not |
+
+The pre-commit hook reads `.gitleaks.toml` as well. So two of the three checks read the base
+file and one reads the other.
+
+`.gitleaks.dir.toml` extends the base file and adds one allowlist entry, which exempts
+`.envrc`. That file holds the real credentials, which is the documented place for them, so the
+working tree pass reported nine findings on a clean tree. A check that always fails teaches a
+person to stop reading it.
+
+One file cannot serve both passes, because gitleaks offers no flag that skips a git ignored
+path. An entry in the base file would reach the pre-commit hook, and the hook is the one check
+that catches `git add -f .envrc`. `.gitignore` covers `.envrc`, so that command is the only
+route to a commit.
+
+:::{warning}
+Add a rule or an allowlist to `.gitleaks.toml`, not to `.gitleaks.dir.toml`. Every pass needs
+them, and gitleaks merges both lists through `[extend]`. Moving the `.envrc` entry into the
+base file would look like tidying, and it would remove the forced-add check.
+`tests/test_gitleaks_config.py` asserts the split in both directions.
+:::
+
+`[extend] path` resolves against the current directory rather than against the file that holds
+it. So `gitleaks dir --config .gitleaks.dir.toml` from a subdirectory reports
+`failed to load extended config` and exits 2. `make` runs from the repository root, which
+satisfies the requirement. A run by hand needs a `cd` to the root first.
 
 ## Tests
 

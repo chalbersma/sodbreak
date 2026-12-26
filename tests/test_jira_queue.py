@@ -25,7 +25,7 @@ import time_machine
 from sodbreak.config import load_settings
 from sodbreak.jira.client import JiraClient
 from sodbreak.jira.feedback import DENIAL, FeedbackChannel, answer_pattern, marker_for
-from sodbreak.jira.queue import WorkQueue, worker_id
+from sodbreak.jira.queue import WorkQueue, work_record, worker_id
 from sodbreak.models.work import QuestionKind, QuestionStatus, WorkItemStatus
 from sodbreak.storage.base import Record, RecordKind
 from sodbreak.storage.keys import question_key, work_key
@@ -85,10 +85,14 @@ def api() -> FakeApi:
 def client(api: FakeApi) -> JiraClient:
     """Build a Jira client over the fake API.
 
+    The query carries a value, because :meth:`JiraClient.search` refuses an empty one. The
+    tracked configuration file leaves the query blank, so a real client needs either
+    ``config/sodbreak.local.toml`` or ``SODBREAK_JIRA_JQL``.
+
     :param api: The fake API.
     :returns: The client.
     """
-    return JiraClient(url="https://jira.example.invalid", api=api)
+    return JiraClient(url="https://jira.example.invalid", api=api, _jql="project = SOD")
 
 
 @pytest.fixture
@@ -114,6 +118,37 @@ class TestTheWorkerId:
         self, client: JiraClient, records: MemoryRecordStore
     ) -> None:
         assert WorkQueue(client=client, records=records).owner != ""
+
+
+class TestTheWorkRecord:
+    """Two writers build this record, so the shape gets its own tests.
+
+    The worker writes it through :class:`WorkQueue`. The web process writes it through
+    :class:`~sodbreak.web.writer.StoreWriter` when a person requeues a failed item. Two
+    copies of the shape would drift, and the status field is the one that would hurt.
+    """
+
+    def test_it_keys_on_the_issue(self, queue: WorkQueue) -> None:
+        item = queue.refresh()[0]
+        pk, sk = work_key(item.key)
+        record = work_record(item, version=0)
+        assert (record.pk, record.sk) == (pk, sk)
+
+    def test_it_carries_the_work_kind(self, queue: WorkQueue) -> None:
+        assert work_record(queue.refresh()[0], version=0).kind is RecordKind.WORK
+
+    def test_the_status_goes_on_the_record(self, queue: WorkQueue) -> None:
+        """An item written without it leaves the index and vanishes from every queue page."""
+        item = queue.refresh()[0]
+        assert work_record(item, version=0).status == item.status.value
+
+    def test_it_writes_the_version_it_is_given(self, queue: WorkQueue) -> None:
+        """The conditional write reads it, so a wrong value loses every race."""
+        assert work_record(queue.refresh()[0], version=7).version == 7
+
+    def test_the_payload_round_trips(self, queue: WorkQueue) -> None:
+        item = queue.refresh()[0]
+        assert work_record(item, version=0).data["key"] == item.key
 
 
 class TestRefreshingTheQueue:

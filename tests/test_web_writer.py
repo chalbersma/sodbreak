@@ -1,7 +1,7 @@
-"""Cover the maturity decision.
+"""Cover the maturity decision and the requeue.
 
-The web process reads almost everything and writes two things. The answer path belongs to
-:class:`~sodbreak.jira.feedback.FeedbackChannel`, so this module covers the other one.
+The web process reads almost everything and writes three things. The answer path belongs to
+:class:`~sodbreak.jira.feedback.FeedbackChannel`, so this module covers the other two.
 
 Each refusal gets its own test, because each one shows a person a different sentence and a
 form has nowhere else to say why.
@@ -13,11 +13,19 @@ import pytest
 
 from sodbreak.loop.engine import project_record
 from sodbreak.models.score import MaturityMove, ProjectState
+from sodbreak.models.work import WorkItem, WorkItemStatus
 from sodbreak.storage.base import Record, RecordKind
-from sodbreak.storage.keys import project_key
+from sodbreak.storage.keys import project_key, work_key
 from sodbreak.storage.memory import MemoryRecordStore
-from sodbreak.web.writer import REJECTED, ProposalError, StoreWriter
-from test_web_reader import PROJECT_ID, make_state
+from sodbreak.web.writer import REJECTED, ProposalError, RequeueError, StoreWriter
+from test_web_reader import (
+    ISSUE_KEY,
+    PROJECT_ID,
+    SEEDED_NOW,
+    make_state,
+    make_work_item,
+    put_work,
+)
 
 
 @pytest.fixture
@@ -46,6 +54,21 @@ def seed_state(records: MemoryRecordStore, state: ProjectState) -> None:
     :param state: The state to write.
     """
     records.put(project_record(state))
+
+
+def read_work(records: MemoryRecordStore) -> Record:
+    """Read the work record back.
+
+    The test reads the record rather than the item, because the status field on the record
+    is the thing that keeps the item in the status index.
+
+    :param records: The record store.
+    :returns: The stored record.
+    """
+    pk, sk = work_key(ISSUE_KEY)
+    found = records.get(pk, sk)
+    assert found is not None
+    return found
 
 
 def read_state(records: MemoryRecordStore) -> ProjectState:
@@ -298,3 +321,131 @@ class TestTheDefaults:
         held = writer.reject_proposal().proposal
         assert held is not None
         assert held.reason.startswith(f"{REJECTED} web")
+
+
+class TestRequeue:
+    def test_a_failed_item_returns_to_the_queue(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """This is the whole point. A failed item is unclaimable until something moves it."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        assert writer.requeue(ISSUE_KEY).status is WorkItemStatus.QUEUED
+
+    def test_the_record_carries_the_new_status(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The status index reads the record field, so the payload alone is not enough.
+
+        An item written without it leaves ``gsi_status``. It would then vanish from every
+        queue page while still sitting in the table.
+        """
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        writer.requeue(ISSUE_KEY)
+        assert read_work(records).status == WorkItemStatus.QUEUED.value
+
+    def test_it_drops_the_lease(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A cycle that raised mid run can leave a lease behind, and a lease blocks a claim."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=True))
+        assert writer.requeue(ISSUE_KEY).lease is None
+
+    def test_the_worker_can_claim_it_again(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The test asserts the outcome a person wants rather than the fields behind it."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=True))
+        item = WorkItem.model_validate(read_work(records).data)
+        assert not item.is_claimable(SEEDED_NOW)
+        assert writer.requeue(ISSUE_KEY).is_claimable(SEEDED_NOW)
+
+    def test_it_keeps_the_cycle_history(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The failed cycle stays recorded. The worker runs a new one beside it."""
+        held = make_work_item(status=WorkItemStatus.FAILED, leased=False)
+        put_work(records, held)
+        assert writer.requeue(ISSUE_KEY).cycle_ids == held.cycle_ids
+
+    def test_it_bumps_the_version(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The write is conditional, so the next writer needs the version to move."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        before = read_work(records).version
+        writer.requeue(ISSUE_KEY)
+        assert read_work(records).version == before + 1
+
+    def test_a_missing_item_raises(self, writer: StoreWriter) -> None:
+        """A typed issue key reaches here, and the message has to name it."""
+        with pytest.raises(RequeueError, match=ISSUE_KEY):
+            writer.requeue(ISSUE_KEY)
+
+    @pytest.mark.parametrize(
+        "status",
+        [
+            WorkItemStatus.QUEUED,
+            WorkItemStatus.LEASED,
+            WorkItemStatus.RUNNING,
+            WorkItemStatus.BLOCKED,
+            WorkItemStatus.DONE,
+        ],
+    )
+    def test_only_a_failed_item_qualifies(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        status: WorkItemStatus,
+    ) -> None:
+        """A running item belongs to a worker. Clearing it would let a second one claim it."""
+        put_work(records, make_work_item(status=status, leased=False))
+        with pytest.raises(RequeueError, match=status.value):
+            writer.requeue(ISSUE_KEY)
+
+    def test_a_refused_requeue_changes_nothing(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A stale page posts this button, so the refusal has to leave the record alone."""
+        put_work(records, make_work_item(status=WorkItemStatus.RUNNING, leased=True))
+        before = read_work(records)
+        with pytest.raises(RequeueError):
+            writer.requeue(ISSUE_KEY)
+        assert read_work(records) == before
+
+    def test_a_lost_race_raises(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two people pressing the button at once must not both report success."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        monkeypatch.setattr(records, "put_if_unchanged", lambda *_args: False)
+        with pytest.raises(RequeueError, match="Reload"):
+            writer.requeue(ISSUE_KEY)
+
+    def test_the_author_reaches_the_log(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The API and the form both write here, so the log line says which one asked."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        with caplog.at_level("INFO"):
+            writer.requeue(ISSUE_KEY, by="api")
+        assert any(record.by == "api" for record in caplog.records if hasattr(record, "by"))

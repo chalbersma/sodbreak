@@ -19,7 +19,8 @@ cycle survives a restart and the dashboard shows history.
 
 ## The stack
 
-`compose.yaml` at the repository root defines five services and two volumes.
+`compose.yaml` at the repository root defines six services and two volumes. Five of them
+run. The sixth builds an image, and the note below explains it.
 
 ```console
 $ make stack-up      # build the images and start everything
@@ -43,13 +44,34 @@ $ make stack-reset   # stop, and discard the records
   `worker` wait for it to succeed.
 
 `web`
-: The dashboard and the read-only JSON API, under gunicorn, on http://127.0.0.1:8000.
+: The dashboard and the JSON API, under gunicorn, on http://127.0.0.1:8000. The API reads,
+  except for one write. `POST /api/v1/work/<issue_key>/requeue` carries no authentication,
+  so the port binds to `127.0.0.1` on purpose. See [the web UI](web.md).
 
 `worker`
 : The queue poller. It claims a Jira issue and runs one cycle. Read the warning below before
   you start it.
 
 Every published port binds to `127.0.0.1`, so nothing on your network reaches the stack.
+
+### One more image, which runs nothing
+
+`compose.yaml` carries a sixth entry, `sandbox`. It builds an image and defines no running
+container, so a profile keeps it out of `docker compose up`. The worker starts one container
+from that image per Act run and removes it afterward.
+
+```console
+$ make sandbox-build
+```
+
+`make stack-up` runs that target first, so a normal start needs no extra step. The image has
+to exist on the host daemon, because the worker runs `docker run` against the mounted
+socket.
+
+Every command in `act.allowed_commands` has to resolve inside that image. A name that
+resolves nowhere costs a plan step, and the failure is quiet: the agent writes a correct
+change and then reports that it could not run the tests. See
+[the sandbox image](act.md#the-sandbox-image).
 
 ## What it looks like
 
@@ -106,13 +128,93 @@ moved.
 
 ## Secrets
 
-No credential appears in `compose.yaml`. Every one arrives as `${NAME:-}`, which reads your
-shell environment, and direnv exports those values from `.envrc`. git ignores that file, and
-a gitleaks hook scans every staged change.
+No credential appears in `compose.yaml`. Every one reads your shell environment, and direnv
+exports those values from `.envrc`. git ignores that file, and a gitleaks hook scans every
+staged change.
 
-An unset variable becomes an empty string rather than an error. The stores need no model
-credential at all, so the stack starts with nothing set. The worker needs the credentials for
-whatever `[models]` names, and `sodbreak llm check` reports which ones are missing.
+Two forms read the shell, and the difference matters.
+
+| Form | An unset variable sends |
+| --- | --- |
+| `NAME: ${NAME:-}` | an empty string |
+| `NAME:` | nothing at all |
+
+The `web` service uses the first form for its session key, because `web/app.py` treats a blank
+key as absent. The `worker` service uses the second form for every name. An empty string beats
+a mounted configuration file, so the first form there would hide the Jira site that
+`config/sodbreak.local.toml` holds.
+
+The stores need no model credential at all, so the stack starts with nothing set. The worker
+needs the credentials for whatever `[models]` names, and `make list-set-models` reports which
+ones are missing.
+
+## Which model a run uses
+
+A flag beats a variable, and a variable beats every file. So reading `config/sodbreak.toml`
+does not tell you what a run uses. Ask the process.
+
+```console
+$ make list-set-models
+```
+
+That target prints three sections. The first names the configuration files the loader found.
+The second lists every role, the model it reaches, the backend behind that model, and whether
+the backend can start. The third reports the credential state of each backend a role names. It
+prints no credential, only the variable name and its state.
+
+The target exits non-zero when a backend cannot start, so CI can run it as a preflight check.
+
+Two more commands sit behind it. `sodbreak llm list` prints every backend the package ships,
+with the variable behind each credential. `sodbreak llm check --all` widens the credential
+report past the backends a role names.
+
+:::{admonition} The host and a container can disagree
+:class: warning
+
+`make list-set-models` reads your own shell. A container resolves its own values, because
+compose forwards a named list of variables rather than the whole environment. The `web`
+service receives no model credential and the `worker` service receives every one. So the
+dashboard can report every role as unready while your terminal reports every role as ready.
+
+Read the container instead with `make stack-models`. It runs the same role table inside a
+throwaway `worker` container, so the worker does not have to be up.
+:::
+
+## Private values
+
+The Jira site, the project key, the JQL query, and the forge coordinates are private rather
+than secret. This repository is public, so the tracked configuration file leaves each one
+blank. Put yours in a file git ignores.
+
+```console
+$ cp config/sodbreak.local.toml.example config/sodbreak.local.toml
+$ $EDITOR config/sodbreak.local.toml
+$ make stack-up
+```
+
+Both the `web` service and the `worker` service mount `config/` read only, so a container
+reads that file at run time. `.dockerignore` drops every `*.local.toml` from the build
+context, so no image carries a private value. An image can be pushed, and a mount cannot.
+
+A `SODBREAK_` variable beats the file. See [the configuration page](configuration.md) for the
+full key list.
+
+:::{admonition} A variable reaches a container only if its service names it
+:class: warning
+
+Compose forwards nothing by default. A variable your shell holds reaches a container only
+when the service block lists the name. Both services list every private name, so
+`SODBREAK_JIRA_URL` from `.envrc` reaches both.
+
+Two rules follow. Run `make stack-up` from the shell direnv loaded, because compose reads the
+shell that starts it. And restart after you export a new value, because a running container
+keeps the environment it started with.
+
+The web service lists no Jira credential on purpose. `create_app` builds its feedback channel
+with no client, so the dashboard never calls Jira. A human answer lands in the record store,
+and the worker posts it on the next poll. So the Settings page reports `jira_token` as null in
+that container even when your shell holds one.
+:::
 
 :::{admonition} `make stack-config` prints your real tokens
 :class: warning
@@ -138,7 +240,9 @@ it.
 identical path inside the container. The Act sandbox mount is `--volume <root>:/work`, and
 the **host** daemon resolves `<root>`. A path such as `/app/var` means nothing to the host
 daemon, so it would mount an empty directory and the agent would read no code. Binding the
-host path at the same path inside the container makes the two agree.
+host path at the same path inside the container makes the two agree. The `config` mount
+repeats the path for a different reason. The worker runs with `working_dir: ${PWD}`, so it
+resolves a relative path such as `config/sodbreak.toml` against that directory.
 
 ## What is not here
 

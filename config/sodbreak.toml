@@ -10,6 +10,11 @@
 #
 # Secrets must not appear in this file. sodbreak drops a secret key if it finds one here, so a
 # credential written below has no effect. Put secrets in .envrc, which git ignores.
+#
+# A private value must not appear here either. This repository is public, so the Jira site, the
+# JQL query, the project key, and the forge coordinates would leak. Those keys are empty below.
+# Put your values in config/sodbreak.local.toml, which git ignores and which wins over this
+# file. A SODBREAK_ variable beats both, so a deployment needs no file at all.
 
 [project]
 id = "sodbreak"
@@ -63,13 +68,13 @@ model_mix = ["planner.deep", "planner.deep", "planner.contrarian"]
 # The only place a model name appears. Council code names a role and never a model, so one
 # edit here swaps the whole mix. pydantic-ai resolves the prefix itself.
 [models]
-"councilor.fast" = "fireworks:llama-v3p3-70b-instruct"
-"councilor.deep" = "fireworks:deepseek-v3"
-"councilor.contrarian" = "anthropic:claude-sonnet-5"
-"planner.deep" = "anthropic:claude-opus-5-5"
-"planner.contrarian" = "fireworks:deepseek-v3"
-"actor" = "anthropic:claude-opus-5-5"
-"evidence" = "anthropic:claude-sonnet-5"
+"councilor.fast" = "fireworks:nemotron-lightning-3p5-30b-a3b"
+"councilor.deep" = "fireworks:nemotron-lightning-3p5-30b-a3b"
+"councilor.contrarian" = "fireworks:nemotron-lightning-3p5-30b-a3b"
+"planner.deep" = "fireworks:auto"
+"planner.contrarian" = "fireworks:nemotron-lightning-3p5-30b-a3b"
+"actor" = "fireworks:auto"
+"evidence" = "fireworks:nemotron-lightning-3p5-30b-a3b"
 # A self hosted LiteLLM gateway works through the litellm prefix. It talks HTTP to the
 # gateway and needs no Python package.
 # "councilor.alt" = "litellm:my-model"
@@ -108,15 +113,22 @@ model_mix = ["planner.deep", "planner.deep", "planner.contrarian"]
 # base_url = "http://gpu-box.internal:11434/v1"
 # api_key_var = "TEAM_OLLAMA_KEY"
 
+# Every value in this section is private. Set them in config/sodbreak.local.toml, or export
+# SODBREAK_JIRA_URL, SODBREAK_JIRA_PROJECT_KEY, and SODBREAK_JIRA_JQL. An empty url stops the
+# queue with a clear error, so an unconfigured checkout cannot reach anyone's Jira.
 [jira]
 url = ""
-project_key = "SOD"
-jql = "project = SOD AND status = 'Ready for Agent' ORDER BY priority DESC"
+project_key = ""
+jql = ""
 lease_seconds = 3600
 page_size = 50
 comment_on_question = true
 
+# The coordinates below are private too, for the same reason. Set them in
+# config/sodbreak.local.toml, or export SODBREAK_FORGE_ORG and SODBREAK_FORGE_REPO.
 [forge]
+# Two values work: github or bitbucket. Lower case and exact, because nothing normalizes it.
+# bitbucket covers Cloud and Data Center both, and base_url picks between them.
 kind = "github"
 base_url = ""
 org = ""
@@ -137,6 +149,11 @@ worktree_root = "var/worktrees"
 sandbox = "docker"
 # Matches the first token of a command only. An empty list means allow-all in the harness,
 # not deny-all, so sodbreak rejects an empty list at startup.
+#
+# Every name here has to resolve inside container_image below, or the agent writes a correct
+# change and then fails the plan step that asks it to verify one. Adding a name means adding
+# the tool: put it in mise.sandbox.toml, or in the apt line of the sandbox stage when mise
+# packages no copy of it. tests/test_compose.py holds the two lists together.
 allowed_commands = ["git", "python", "uv", "pytest", "ruff", "make"]
 # The harness refuses a command that holds any of these substrings. Without them
 # "git status; curl http://elsewhere" passes the allowlist on the first word. The > entry
@@ -144,7 +161,11 @@ allowed_commands = ["git", "python", "uv", "pytest", "ruff", "make"]
 denied_operators = [";", "&&", "||", "|", "&", "$(", "`", ">", "<"]
 permissions_mode = "auto"
 shell_timeout = 120.0
-container_image = "python:3.14-slim-trixie"
+# The `sandbox` target in docker/Dockerfile. Build it with `make sandbox-build`. mise installs
+# python, uv, and ripgrep into it from mise.toml and mise.sandbox.toml, so the agent runs the
+# same versions the platform does. pytest and ruff come from the target repository through
+# `uv run`, which is what a developer on a uv project does.
+container_image = "sodbreak-sandbox:local"
 working_dir = "/work"
 # A sub agent bypasses Permissions unless SubAgents receives the shared capabilities.
 sub_agents = false

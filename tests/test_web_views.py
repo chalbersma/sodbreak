@@ -5,8 +5,9 @@ template that raises, a ``url_for`` call that names a blueprint nobody registere
 field that no longer exists on a model. None of those show in a return value, and all three
 reach a person as a 500.
 
-Two pages write. The question page answers a question, and the dashboard decides a maturity
-proposal. Both arrive as a form post, and :class:`TestCsrf` proves the token is checked.
+Three pages write. The question page answers a question. The dashboard decides a maturity
+proposal. The work page and the cycle page both return a failed issue to the queue. Each one
+arrives as a form post, and :class:`TestCsrf` proves the token is checked.
 
 The application builder lives in ``tests/test_web_api.py``, so a page and an endpoint read
 one configuration and one seeded store.
@@ -19,8 +20,9 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import time_machine
 
+from sodbreak.models.cycle import CycleStatus
 from sodbreak.models.score import MaturityMove
-from sodbreak.models.work import QuestionStatus
+from sodbreak.models.work import QuestionStatus, WorkItemStatus
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
 from sodbreak.web.reader import StoreReader
 from sodbreak.web.views import VIEW_MODULES
@@ -36,8 +38,12 @@ from test_web_reader import (
     SEEDED_NOW,
     STANDALONE_COUNCIL_ID,
     TARGET_IDS,
+    make_cycle,
     make_registry,
     make_state,
+    make_work_item,
+    put_cycle,
+    put_work,
     seed,
 )
 
@@ -62,7 +68,19 @@ PAGES = (
     f"/work/{ISSUE_KEY}",
     "/questions/",
     f"/questions/{ISSUE_KEY}/{OPEN_QUESTION_ID}",
+    "/settings/",
 )
+
+#: One complete ``[providers]`` entry, used by the settings tests.
+VLLM = {
+    "kind": "openai-compatible",
+    "base_url": "http://vllm.internal:8000/v1",
+    "model": "vllm:qwen3-coder-30b",
+}
+
+#: A value no provider would accept. It stands in for a key, so a test can assert that the
+#: page never carries it.
+FAKE_KEY = "not-a-real-testing-credential"
 
 
 @pytest.fixture(autouse=True)
@@ -445,8 +463,6 @@ class TestWork:
         no_config_file: Any,
     ) -> None:
         """Anyone who can comment on an issue can write into a summary."""
-        from test_web_reader import make_work_item, put_work
-
         seed(records, blobs)
         put_work(
             records,
@@ -459,6 +475,120 @@ class TestWork:
     def test_an_unknown_issue_is_a_404(self, client: FlaskClient) -> None:
         """Jira holds the issue. This store holds only what the loop claimed."""
         assert client.get("/work/SOD-999").status_code == 404
+
+
+class TestRequeue:
+    """Cover the one button that puts a failed issue back in the queue.
+
+    A failed item is unclaimable, so the worker skips it forever. These tests assert the
+    button appears only where it helps, and that the write happens.
+    """
+
+    @staticmethod
+    def fail(records: MemoryRecordStore) -> None:
+        """Make the seeded issue read failed, with no lease.
+
+        :param records: The record store.
+        """
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+
+    def test_a_failed_item_shows_the_button(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person who reads a failure needs the retry on the same page."""
+        self.fail(records)
+        assert "Try this issue again" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_running_item_hides_the_button(self, client: FlaskClient) -> None:
+        """The seeded item is running, and a running item belongs to a worker."""
+        assert "Try this issue again" not in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_the_post_queues_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """The worker claims a queued item on its next poll, which is the whole point."""
+        self.fail(records)
+        response = client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert response.status_code == 302
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.status is WorkItemStatus.QUEUED
+
+    def test_the_post_redirects_back_to_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person stays where they were, and the page then reads queued."""
+        self.fail(records)
+        response = client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert response.headers["Location"].endswith(f"/work/{ISSUE_KEY}")
+
+    def test_it_flashes_what_happens_next(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Nothing visible happens for a minute, so the page has to say why."""
+        self.fail(records)
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert "back in the queue" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_running_item_flashes_the_reason(self, client: FlaskClient) -> None:
+        """A stale page still carries the button, so the refusal reaches a person here."""
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert "A requeue needs failed" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_an_unknown_issue_flashes_the_reason(self, client: FlaskClient) -> None:
+        """A typed URL reaches this route, and a person reads a sentence rather than a 500."""
+        response = client.post("/work/SOD-999/requeue", data={"requeue": "Try again"})
+        assert response.status_code == 302
+        assert "no work item exists" in page(client, "/work/")
+
+    def test_a_failed_cycle_carries_the_button_too(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person who reads a failure reads it on the cycle page, so the retry sits there."""
+        put_cycle(records, make_cycle(status=CycleStatus.FAILED))
+        assert "Try this issue again" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_finished_cycle_hides_the_button(self, client: FlaskClient) -> None:
+        """The seeded cycle is done, and a done cycle needs no retry."""
+        assert "Try this issue again" not in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_scheduled_cycle_hides_the_button(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A cycle with no issue has no queue entry to return anything to."""
+        failed = make_cycle(status=CycleStatus.FAILED).model_copy(update={"work_item_key": None})
+        put_cycle(records, failed)
+        assert "Try this issue again" not in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_the_cycle_button_queues_the_issue(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """The form posts to the work route, because the queue holds the retry."""
+        self.fail(records)
+        put_cycle(records, make_cycle(status=CycleStatus.FAILED))
+        page(client, f"/cycles/{CYCLE_ID}")
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.status is WorkItemStatus.QUEUED
 
 
 class TestQuestions:
@@ -558,6 +688,196 @@ class TestAnswerAQuestion:
         assert "the answer is recorded" in response.text
 
 
+class TestSettings:
+    """Cover the settings page.
+
+    The page reads the resolved configuration and writes nothing. So the tests assert on
+    what it shows, and one test asserts on what it must never show.
+    """
+
+    def test_it_names_every_shipped_backend(self, client: FlaskClient) -> None:
+        """A new registry entry has to appear with no edit to the page."""
+        from sodbreak.llm.providers import PROVIDERS
+
+        body = page(client, "/settings/")
+        for name, spec in PROVIDERS.items():
+            assert name in body
+            assert spec.model in body
+
+    def test_it_never_renders_a_credential(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A key on the page would leak to anyone who opens it.
+
+        The web UI holds no authentication today, so this is the test that matters most.
+        The page states the variable name and the resolved state, and never the value.
+
+        :param records: The record store.
+        :param blobs: The blob store.
+        :param registry: The target library.
+        :param no_config_file: Keeps a developer's own config file out of the test.
+        :param monkeypatch: The pytest environment patcher.
+        """
+        monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_KEY)
+        seed(records, blobs)
+        body = page(make_app(records, blobs, registry).test_client(), "/settings/")
+        assert FAKE_KEY not in body
+        assert "ANTHROPIC_API_KEY" in body
+        assert "secret" in body
+
+    def test_an_unset_credential_reads_unset(self, client: FlaskClient) -> None:
+        """An operator looking at a stuck loop needs the reason, not only the state."""
+        body = page(client, "/settings/")
+        assert "unset" in body
+        assert "ANTHROPIC_API_KEY" in body
+
+    def test_a_configured_backend_appears(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """A ``[providers]`` entry has to show beside the shipped backends.
+
+        :param records: The record store.
+        :param blobs: The blob store.
+        :param registry: The target library.
+        :param no_config_file: Keeps a developer's own config file out of the test.
+        """
+        seed(records, blobs)
+        app = make_app(records, blobs, registry, providers={"vllm": VLLM})
+        body = page(app.test_client(), "/settings/")
+        assert "vllm:qwen3-coder-30b" in body
+        assert "configured, openai-compatible" in body
+        assert "VLLM_BASE_URL" in body
+
+    def test_an_adjusted_backend_says_so(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """An adjusted entry reads the same as the shipped one apart from one value.
+
+        Without the marker an operator cannot tell a setting that took effect from one
+        that did nothing.
+
+        :param records: The record store.
+        :param blobs: The blob store.
+        :param registry: The target library.
+        :param no_config_file: Keeps a developer's own config file out of the test.
+        """
+        seed(records, blobs)
+        app = make_app(
+            records,
+            blobs,
+            registry,
+            providers={"ollama": {"base_url": "http://gpu-box.internal:11434/v1"}},
+        )
+        body = page(app.test_client(), "/settings/")
+        assert "adjusted by [providers.ollama]" in body
+        assert "http://gpu-box.internal:11434/v1" in body
+
+    def test_it_maps_a_role_to_its_backend(self, client: FlaskClient) -> None:
+        """Council code names a role, so the page has to resolve the role to a backend."""
+        body = page(client, "/settings/")
+        assert "councilor.fast" in body
+        assert "fireworks" in body
+
+    def test_a_role_on_an_unknown_prefix_says_so(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """pydantic-ai reads more prefixes than sodbreak declares.
+
+        So the page makes no claim about a prefix the registry does not hold. It reports
+        that rather than raising, because a page that raises reaches a person as a 500.
+
+        :param records: The record store.
+        :param blobs: The blob store.
+        :param registry: The target library.
+        :param no_config_file: Keeps a developer's own config file out of the test.
+        """
+        seed(records, blobs)
+        app = make_app(records, blobs, registry, models={"councilor.fast": "groq:llama"})
+        body = page(app.test_client(), "/settings/")
+        assert "not in the registry" in body
+
+    def test_it_reports_a_missing_configuration_file(self, client: FlaskClient) -> None:
+        """A value that surprises a reader usually comes from a file they forgot."""
+        body = page(client, "/settings/")
+        assert "config/sodbreak.toml" in body
+        assert "missing" in body
+
+    def test_it_reports_a_configuration_file_it_found(
+        self,
+        client: FlaskClient,
+        no_config_file: Any,
+    ) -> None:
+        """The page reads the real filesystem, so a present file has to read as found.
+
+        :param client: The client over the seeded application.
+        :param no_config_file: The temporary working directory the loader searches.
+        """
+        (no_config_file / "sodbreak.toml").write_text("[project]\n", encoding="utf-8")
+        assert "found" in page(client, "/settings/")
+
+    def test_the_configuration_block_masks_a_secret(self, client: FlaskClient) -> None:
+        """``Settings.redacted`` supplies the block, and this test proves it was used."""
+        body = page(client, "/settings/")
+        assert "a key for the tests" not in body
+        assert "**********" in body
+
+    @pytest.mark.parametrize(
+        ("required", "resolved", "state"),
+        [
+            (True, True, "pass"),
+            (True, False, "fail"),
+            (False, False, "none"),
+            (False, True, "pass"),
+        ],
+    )
+    def test_an_unset_optional_value_is_not_a_fault(
+        self,
+        required: bool,
+        resolved: bool,
+        state: str,
+    ) -> None:
+        """The row state has three values, and the middle one carries the point.
+
+        Every backend ships an optional value. A row per unset optional value marked as a
+        failure would outnumber the real failure and bury it.
+
+        :param required: Whether a run needs the value.
+        :param resolved: Whether the check found the value.
+        :param state: The state the row must carry.
+        """
+        from sodbreak.llm.providers import ProviderArg
+        from sodbreak.web.views import settings as settings_view
+
+        arg = ProviderArg(flag="--thing", env_var="THING", required=required)
+        present = ("--thing",) if resolved else ()
+        assert settings_view._argument(arg, present)["state"] == state
+
+    def test_a_secret_renders_no_default(self) -> None:
+        """A default on a secret would mean a credential reached a file this repo tracks."""
+        from sodbreak.llm.providers import ProviderArg
+        from sodbreak.web.views import settings as settings_view
+
+        arg = ProviderArg(flag="--key", env_var="KEY", default="sk-whatever", secret=True)
+        assert settings_view._argument(arg, ())["default"] == ""
+
+
 class TestCsrf:
     @pytest.fixture
     def guarded(
@@ -585,6 +905,7 @@ class TestCsrf:
         [
             ("/project/proposal", {"confirm": "Confirm the change"}),
             (f"/questions/{ISSUE_KEY}/{OPEN_QUESTION_ID}/answer", {"answer": "yes"}),
+            (f"/work/{ISSUE_KEY}/requeue", {"requeue": "Try again"}),
         ],
     )
     def test_a_post_with_no_token_is_refused(
@@ -593,8 +914,27 @@ class TestCsrf:
         path: str,
         data: dict[str, str],
     ) -> None:
-        """This is why both human writes arrive through a form rather than through the API."""
+        """This is why the human writes arrive through a form rather than through the API.
+
+        The requeue page is in this list on purpose. The API route of the same name carries
+        a CSRF exemption, and the HTML route must not inherit it.
+        """
         assert guarded.post(path, data=data).status_code == 400
+
+    def test_the_refusal_says_what_to_do(self, guarded: FlaskClient) -> None:
+        """A bare werkzeug 400 names no cause, and a person reads it on a real failure.
+
+        Two gunicorn workers with no configured secret key produce this on about half of
+        every post. The log line reads ``The CSRF session token is missing``, and the page a
+        person sees has to point at the fix rather than at nothing.
+        """
+        response = guarded.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert "Reload the page" in response.text
+
+    def test_the_refusal_renders_the_site_page(self, guarded: FlaskClient) -> None:
+        """The werkzeug default carries no navigation, so a person has nowhere to go."""
+        response = guarded.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert "Go back to the dashboard" in response.text
 
     def test_the_form_checks_the_token_too(
         self,
@@ -621,6 +961,35 @@ class TestCsrf:
         assert "that form is stale" in response.text
         reader = StoreReader(records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID)
         assert reader.project().maturity == make_state().maturity
+
+    def test_the_requeue_form_checks_the_token_too(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """The API route of this name is exempt, so the inner check carries the HTML route.
+
+        The test exempts the view function rather than the blueprint, which leaves the
+        handler's own token check as the only guard. It must still refuse, and a person must
+        read one sentence rather than a traceback.
+        """
+        seed(records, blobs)
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        app = make_app(records, blobs, registry)
+        app.config.update(WTF_CSRF_ENABLED=True)
+        app.extensions["csrf"].exempt("sodbreak.web.views.work.requeue")
+        response = app.test_client().post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again"},
+            follow_redirects=True,
+        )
+        assert "that form is stale" in response.text
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.status is WorkItemStatus.FAILED
 
     def test_a_form_renders_its_token(self, guarded: FlaskClient) -> None:
         """A form with no token field could never be submitted."""

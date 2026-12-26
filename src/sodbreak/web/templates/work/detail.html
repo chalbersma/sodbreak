@@ -33,6 +33,22 @@
     <dt>Claimable</dt><dd>{{ 'yes' if item.is_claimable(now) else 'no' }}</dd>
   </dl>
 
+  {% if item.status == 'failed' %}
+    <section>
+      <h2>Try again</h2>
+      <p class="note">
+        A failed item never returns to the queue by itself. The worker skips it, because a
+        failed item is not claimable. This button puts the status back to queued and drops
+        the lease. The worker claims it on the next poll and runs a new cycle. The failed
+        cycle above stays as it is.
+      </p>
+      <form method="post" action="{{ url_for('work.requeue', issue_key=item.key) }}">
+        {{ form.hidden_tag() }}
+        {{ form.requeue(class="button primary") }}
+      </form>
+    </section>
+  {% endif %}
+
   <section>
     <h2>Description</h2>
     <p class="note">

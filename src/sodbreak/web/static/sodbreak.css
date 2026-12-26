@@ -130,6 +130,16 @@ h3 {
   white-space: pre-wrap;
 }
 
+/* The status rules below the tables color a cell. A paragraph carries the same meaning on
+   the settings page, so it takes the same color on its own edge. */
+p.status-pass {
+  border-left-color: var(--ok);
+}
+
+p.status-fail {
+  border-left-color: var(--bad);
+}
+
 /* --- messages -------------------------------------------------------------------- */
 
 .flashes {

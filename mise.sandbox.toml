@@ -1,0 +1,26 @@
+# The tools the Act sandbox image carries, on top of mise.toml. Load both with
+# MISE_ENV=sandbox. The Dockerfile's sandbox stage loads both too, so a tool you add here
+# reaches the agent on the next `make sandbox-build`.
+#
+# ## What belongs here, and what does not
+#
+# `act.allowed_commands` in config/sodbreak.toml names every command the agent may run. Each
+# name has to resolve inside the sandbox image. A name that does not resolve costs a plan
+# step: the agent writes the change, fails to verify it, and reports the step as failed.
+# tests/test_compose.py ties the two lists together so this cannot drift again.
+#
+# Four of the six commands come from elsewhere.
+#
+# 1. `python` and `uv` come from mise.toml. The sandbox and the platform then run one version
+#    of each, which is the point of loading both files.
+# 2. `git` and `make` come from apt in the Dockerfile. git has no mise registry entry at all.
+#    make has only a conda backend and an asdf source build, and neither belongs in an image.
+#
+# `pytest` and `ruff` come from the target repository through `uv run`. That is what a
+# developer on a uv project does, and a pinned copy here would shadow the version the target
+# repository locked.
+[tools]
+# The harness runs `rg` inside the workspace for its `grep` and `list_files` tools. Without it
+# both fall back to a POSIX command, which drops the ripgrep file type filter and some ignore
+# file rules. The agent reads code with those two tools, so the fallback costs it accuracy.
+ripgrep = "16.0.0"

@@ -28,7 +28,8 @@ Garbage collection runs in one place
 The token never reaches a command line or a config file
     ``git`` reads it from the environment through a credential helper. A token in a URL
     lands in ``.git/config`` and in ``ps`` output. The helper here echoes the value of
-    :data:`TOKEN_ENV`, so the token travels in the process environment only.
+    :data:`TOKEN_ENV`, so the token travels in the process environment only. The user name
+    beside it comes from :data:`GIT_USERNAMES`, because each forge wants its own.
 
 The agent never pushes
     :meth:`WorkspaceManager.push` is platform code, and it calls
@@ -58,7 +59,14 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field, SecretStr
 
-from sodbreak.forges.base import ForgeError, RepoRef, guard_branch, token_value
+from sodbreak.forges.base import (
+    TOKEN_VARIABLES,
+    ForgeError,
+    RepoRef,
+    bitbucket_cloud,
+    guard_branch,
+    token_value,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from collections.abc import Sequence
@@ -66,6 +74,11 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.config import Settings
 
 __all__ = [
+    "CLONE_HOSTS",
+    "DATA_CENTER_GIT_PREFIX",
+    "DEFAULT_GIT_USERNAME",
+    "GITHUB_API_PREFIX",
+    "GIT_USERNAMES",
     "SCRATCH_DIR",
     "TOKEN_ENV",
     "Commit",
@@ -73,6 +86,7 @@ __all__ = [
     "Workspace",
     "WorkspaceManager",
     "commit_message",
+    "credential_helper",
     "repo_url_for",
     "run_git",
 ]
@@ -84,9 +98,44 @@ SCRATCH_DIR = ".pydantic-ai-harness/"
 #: The variable the credential helper reads. The token never appears in an argument.
 TOKEN_ENV = "SODBREAK_GIT_TOKEN"
 
-#: A git credential helper that reads the token from the environment. The shell function
-#: itself appears in the argument list, and the token does not.
-CREDENTIAL_HELPER = f'!f() {{ echo username=sodbreak; echo "password=${TOKEN_ENV}"; }}; f'
+#: The git user name each forge wants beside a token, keyed by ``forge.kind``. The name is
+#: not a login here. Each forge reads the token from the password field, and it reads this
+#: field to learn which kind of credential arrived. Bitbucket Cloud rejects any other name
+#: with an access token, so a wrong value fails the clone rather than the request.
+GIT_USERNAMES = {
+    "github": "x-access-token",
+    "bitbucket": "x-token-auth",
+}
+
+#: The name for a forge :data:`GIT_USERNAMES` does not name.
+DEFAULT_GIT_USERNAME = "sodbreak"
+
+#: Where each forge serves git when ``forge.base_url`` is empty. This is the site, not the
+#: API root. Bitbucket Cloud serves its API from ``api.bitbucket.org`` and its git from
+#: ``bitbucket.org``, so the two names differ and only this one belongs in a clone URL.
+CLONE_HOSTS = {"github": "https://github.com", "bitbucket": "https://bitbucket.org"}
+
+#: Bitbucket Data Center serves git under this path prefix. GitHub and Bitbucket Cloud both
+#: serve it at the root. A clone with no prefix answers 404 on Data Center, and the message
+#: git prints names authentication rather than the path.
+DATA_CENTER_GIT_PREFIX = "/scm"
+
+#: GitHub Enterprise Server serves its API under this path and its git at the root. So a
+#: correct ``forge.base_url`` carries the path, and a clone URL must drop it again.
+#: :func:`repo_url_for` strips it for the ``github`` kind alone.
+GITHUB_API_PREFIX = "/api/v3"
+
+
+def credential_helper(username: str) -> str:
+    """Build a git credential helper that reads the token from the environment.
+
+    The shell function itself appears in the argument list, and the token does not.
+
+    :param username: The user name to send beside the token.
+    :returns: The helper, for ``git -c credential.helper=``.
+    """
+    return f'!f() {{ echo username={username}; echo "password=${TOKEN_ENV}"; }}; f'
+
 
 #: Separators for ``git log --format``. A newline cannot separate records, because a commit
 #: subject may hold one. These two control characters cannot appear in a commit message.
@@ -153,6 +202,25 @@ class Workspace:
 def repo_url_for(ref: RepoRef, configured: str = "") -> str:
     """Return the URL git should clone.
 
+    Four shapes exist, and ``forge.base_url`` picks between them. That value is the API
+    root, and a self hosted install serves git from the same host, so it is also what
+    says the repository is not on the hosted site.
+
+    ==================== ==================================================
+    Where                What git clones
+    ==================== ==================================================
+    GitHub, hosted       ``https://github.com/<org>/<repo>.git``
+    GitHub Enterprise    ``<base_url minus /api/v3>/<org>/<repo>.git``
+    Bitbucket Cloud      ``https://bitbucket.org/<org>/<repo>.git``
+    Bitbucket Data Cen.  ``<base_url>/scm/<project>/<repo>.git``
+    ==================== ==================================================
+
+    Three of those lines are the reason this function exists. Bitbucket Data Center serves
+    git under ``/scm``, and nothing else does. Bitbucket Cloud serves its API from
+    ``api.bitbucket.org`` and its git from ``bitbucket.org``, so a Cloud base URL must not
+    reach this URL at all. GitHub Enterprise Server serves its API under ``/api/v3`` and
+    its git at the root, so a correct base URL carries a path that a clone URL must drop.
+
     :param ref: The repository.
     :param configured: ``forge.repo_url``. A value here wins, so a test can point at a
         scratch repository on disk and reach no network.
@@ -161,13 +229,18 @@ def repo_url_for(ref: RepoRef, configured: str = "") -> str:
     """
     if configured:
         return configured
-    hosts = {"github": "https://github.com", "bitbucket": "https://bitbucket.org"}
-    host = hosts.get(ref.kind)
-    if host is None:
+    if ref.kind not in CLONE_HOSTS:
         raise GitError(
             f"forge.kind is {ref.kind!r}, which has no hosted default. Set forge.repo_url."
         )
-    return f"{host}/{ref.org}/{ref.repo}.git"
+    self_hosted = bool(ref.base_url) and not (
+        ref.kind == "bitbucket" and bitbucket_cloud(ref.base_url)
+    )
+    host = ref.base_url.rstrip("/") if self_hosted else CLONE_HOSTS[ref.kind]
+    if ref.kind == "github":
+        host = host.removesuffix(GITHUB_API_PREFIX)
+    prefix = DATA_CENTER_GIT_PREFIX if ref.kind == "bitbucket" and self_hosted else ""
+    return f"{host}{prefix}/{ref.org}/{ref.repo}.git"
 
 
 def commit_message(
@@ -267,6 +340,7 @@ class WorkspaceManager:
     :ivar mirror_root: Where the bare mirrors live.
     :ivar worktree_root: Where the per issue working trees live.
     :ivar token: The forge credential. ``None`` suits a public repository and a local path.
+    :ivar git_username: The user name git sends beside the token. See :data:`GIT_USERNAMES`.
     :ivar committer_name: Who the commits name as the author.
     :ivar committer_email: The address the commits carry. The identity passes through ``git
         -c``, so no global or repository git configuration changes.
@@ -277,6 +351,7 @@ class WorkspaceManager:
     mirror_root: Path = field(default_factory=lambda: Path("var/mirrors"))
     worktree_root: Path = field(default_factory=lambda: Path("var/worktrees"))
     token: SecretStr | None = None
+    git_username: str = DEFAULT_GIT_USERNAME
     committer_name: str = "sodbreak"
     committer_email: str = "sodbreak@sodbreak.invalid"
 
@@ -308,6 +383,7 @@ class WorkspaceManager:
             mirror_root=forge.mirror_root,
             worktree_root=forge.worktree_root,
             token=token,
+            git_username=forge.git_username or GIT_USERNAMES.get(forge.kind, DEFAULT_GIT_USERNAME),
             committer_name=forge.committer_name,
             committer_email=forge.committer_email,
         )
@@ -340,11 +416,16 @@ class WorkspaceManager:
     def _git_env(self) -> dict[str, str]:
         """Build the extra environment one git command needs.
 
+        The error names the variable that matches ``forge.kind``. A git failure here reads
+        as a bad token, and the real cause is often a token in the other forge's variable.
+
+        :raises ForgeAuthError: The configured token is empty.
         :returns: The token under :data:`TOKEN_ENV`, or an empty mapping.
         """
         if not self._needs_credentials():
             return {}
-        return {TOKEN_ENV: token_value(self.token)}
+        variable = TOKEN_VARIABLES.get(self.ref.kind, "")
+        return {TOKEN_ENV: token_value(self.token, variable=variable)}
 
     def _auth_arguments(self) -> list[str]:
         """Build the ``-c`` arguments that wire the credential helper.
@@ -353,7 +434,7 @@ class WorkspaceManager:
         """
         if not self._needs_credentials():
             return []
-        return ["-c", f"credential.helper={CREDENTIAL_HELPER}"]
+        return ["-c", f"credential.helper={credential_helper(self.git_username)}"]
 
     def _git(self, *arguments: str, cwd: Path | None = None) -> str:
         """Run one git command against the mirror or a worktree.

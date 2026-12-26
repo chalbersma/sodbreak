@@ -16,10 +16,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from flask import Flask
+from flask_smorest import Api
 
 from sodbreak.config import Settings
+from sodbreak.models.work import WorkItemStatus
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
-from sodbreak.web.api import API_NAME_PREFIX, BLUEPRINT_MODULES
+from sodbreak.web.api import API_NAME_PREFIX, BLUEPRINT_MODULES, CSRF_EXEMPT, register_api
 from sodbreak.web.app import create_app
 from test_web_reader import (
     ANSWERED_QUESTION_ID,
@@ -32,11 +35,12 @@ from test_web_reader import (
     STANDALONE_COUNCIL_ID,
     TARGET_IDS,
     make_registry,
+    make_work_item,
+    put_work,
     seed,
 )
 
 if TYPE_CHECKING:
-    from flask import Flask
     from flask.testing import FlaskClient
 
     from sodbreak.targets.registry import TargetRegistry
@@ -514,6 +518,136 @@ class TestWork:
         }
 
 
+class TestWorkRequeue:
+    """Cover the one write in the API.
+
+    A failed item is unclaimable, so the worker skips it forever. This endpoint moves the
+    status back to queued and drops the lease. It starts no cycle. The worker claims the
+    item on its next poll and runs a new one.
+    """
+
+    @staticmethod
+    def fail(records: MemoryRecordStore) -> None:
+        """Make the seeded issue read failed, with no lease.
+
+        :param records: The record store.
+        """
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+
+    def test_a_failed_item_returns_to_the_queue(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """This is the whole endpoint. Everything else is a refusal."""
+        self.fail(records)
+        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["status"] == "queued"
+
+    def test_the_listing_then_shows_it_as_queued(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The status index reads the record field, so a bad write hides the item."""
+        self.fail(records)
+        client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        assert [item["key"] for item in get(client, "/work", status="queued")] == [ISSUE_KEY]
+
+    def test_the_response_drops_the_lease(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A lease blocks a claim, and a cycle that raised can leave one behind."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=True))
+        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        assert response.get_json()["lease"] is None
+
+    def test_an_unknown_issue_is_a_404(self, client: FlaskClient) -> None:
+        """The request names an item that does not exist, so nothing can act on it."""
+        assert client.post(f"{PREFIX}/work/SOD-999/requeue").status_code == 404
+
+    def test_an_item_that_is_not_failed_is_a_409(self, client: FlaskClient) -> None:
+        """The seeded item is running. It names a real item and asks for an illegal change."""
+        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        assert response.status_code == 409
+        assert "requeue needs failed" in response.get_json()["message"]
+
+    def test_a_get_is_not_allowed(self, client: FlaskClient) -> None:
+        """A write behind a GET would run from a link, and this one spends money."""
+        assert status(client, f"/work/{ISSUE_KEY}/requeue") == 405
+
+    def test_the_endpoint_appears_in_the_document(self, client: FlaskClient) -> None:
+        """A write nobody documents is a write nobody audits."""
+        paths = get(client, "/openapi.json")["paths"]
+        assert "post" in paths[f"{PREFIX}/work/{{issue_key}}/requeue"]
+
+    def test_the_document_says_the_api_is_not_read_only(self, client: FlaskClient) -> None:
+        """The description claimed every endpoint was a read. One is not."""
+        assert "requeue" in get(client, "/openapi.json")["info"]["description"]
+
+
+class TestTheCsrfExemption:
+    """Cover the exemption the requeue endpoint needs, and its blast radius.
+
+    :class:`flask_wtf.CSRFProtect` covers every blueprint, and an API client carries no
+    token. So the work blueprint takes an explicit exemption. These tests hold that
+    exemption to one blueprint. They do not make it safe. ``possible_todo.md`` records the
+    authentication the route still needs.
+    """
+
+    @pytest.fixture
+    def guarded(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> FlaskClient:
+        """Return a client over an application with CSRF checking on.
+
+        :param records: The record store.
+        :param blobs: The blob store.
+        :param registry: The target library.
+        :param no_config_file: Keeps a developer's own config file out of the test.
+        :returns: The client.
+        """
+        seed(records, blobs)
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        app = make_app(records, blobs, registry)
+        app.config.update(WTF_CSRF_ENABLED=True)
+        return app.test_client()
+
+    def test_the_requeue_endpoint_takes_a_post_with_no_token(
+        self,
+        guarded: FlaskClient,
+    ) -> None:
+        """Without the exemption this answers 400, and no client could ever reach it."""
+        assert guarded.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue").status_code == 200
+
+    def test_every_exempt_name_is_a_registered_blueprint(self) -> None:
+        """A typo here would leave the route unreachable rather than fail loudly."""
+        assert set(CSRF_EXEMPT) <= set(BLUEPRINT_MODULES)
+
+    def test_the_exemption_covers_one_blueprint(self) -> None:
+        """Each name is a route a person reaches with no token, so the list stays short."""
+        assert CSRF_EXEMPT == ("work",)
+
+    def test_the_extension_is_optional(self) -> None:
+        """``register_api`` takes the extension as an argument, so it has to work without one.
+
+        A caller that passes nothing gets an API with no exemption. Every read still
+        answers, and the one write then refuses every client. That is the safe default for
+        an embedder that wires its own protection.
+        """
+        app = Flask(__name__)
+        app.config.update(API_TITLE="test", API_VERSION="1", OPENAPI_VERSION="3.1.0")
+        register_api(Api(app), prefix=PREFIX)
+        assert f"{API_NAME_PREFIX}work" in app.blueprints
+
+
 class TestQuestions:
     def test_the_queue_holds_both_questions(self, client: FlaskClient) -> None:
         """One queue, whatever raised the question."""
@@ -549,7 +683,17 @@ class TestQuestions:
         assert "nope" in response.get_json()["message"]
 
 
-class TestTheApiIsReadOnly:
+class TestTheApiWrites:
+    """Hold the API to one write.
+
+    The API was read only until the requeue endpoint landed. One write is a decision rather
+    than an accident, so this class names it and refuses every other one. A missed
+    :class:`flask.views.MethodView` method would otherwise open a write path in silence.
+    """
+
+    #: Every route the API may answer with something other than a read.
+    WRITES = (f"{PREFIX}/work/<issue_key>/requeue",)
+
     @pytest.mark.parametrize(
         "path",
         [
@@ -562,17 +706,17 @@ class TestTheApiIsReadOnly:
         ],
     )
     def test_a_post_is_refused(self, client: FlaskClient, path: str) -> None:
-        """Every write goes through the loop, the worker, or an HTML form."""
+        """Every other write goes through the loop, the worker, or an HTML form."""
         assert client.post(f"{PREFIX}{path}").status_code == 405
 
-    def test_every_route_answers_get_alone(self, app: Flask) -> None:
+    def test_no_other_route_answers_a_write(self, app: Flask) -> None:
         """One missed MethodView method would open a write path by accident."""
         wrote = [
             str(rule)
             for rule in app.url_map.iter_rules()
             if str(rule).startswith(PREFIX) and (rule.methods or set()) - {"GET", "HEAD", "OPTIONS"}
         ]
-        assert wrote == []
+        assert sorted(wrote) == sorted(self.WRITES)
 
 
 class TestTheOpenApiDocument:

@@ -427,6 +427,41 @@ class TestTheUsageErrors:
         assert code == EXIT_USAGE
         assert "work item error: SOD-7 is not visible" in err
 
+    def test_a_failure_inside_the_run_is_reported_rather_than_raised(
+        self,
+        library: Path,
+        tree: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The setup builds the clients and reaches nothing, so a 401 lands in the run.
+
+        It printed a bare traceback and exited 1, which named ``requests`` rather than the
+        setting an operator has to change.
+        """
+
+        async def explode(**_kwargs: Any) -> None:
+            raise JiraError("A Jira search failed with HTTP 401. Set jira.cloud = true")
+
+        monkeypatch.setattr(cycle_cmd.CycleEngine, "run", lambda _self, **kw: explode(**kw))
+        code, _, err = run(
+            capsys,
+            "run",
+            "--library",
+            str(library),
+            "--root",
+            str(tree),
+            "--models",
+            "test",
+            "--dry-run",
+            "--no-git",
+        )
+        assert code == EXIT_USAGE
+        assert "cycle error" in err
+        assert "jira.cloud = true" in err
+        assert "Traceback" not in err
+
 
 class TestOneCycleRun:
     """One whole cycle against a scratch tree, with no key and no network."""

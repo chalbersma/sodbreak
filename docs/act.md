@@ -128,6 +128,79 @@ path. The two paths differ, so `sandbox_capability` returns the one `FileSystem`
 `DockerContainer` exposes no mount parameter, so the bind mount goes through `docker_args`.
 That is the documented route.
 
+## The sandbox image
+
+`act.container_image` names the image a sandbox container runs. The default is
+`sodbreak-sandbox:local`, which is the `sandbox` target in `docker/Dockerfile`. Build it
+with `make sandbox-build`.
+
+```console
+$ make sandbox-build
+```
+
+`make stack-up` runs that target first, so a normal local start needs no extra step. The
+image has to exist on the host daemon rather than inside the worker. The worker runs
+`docker run` against the mounted socket, so the host is where the daemon looks.
+
+### Every allowed command has to resolve inside it
+
+This is the one rule the image exists to satisfy, and breaking it costs a cycle with no
+clear error. `act.allowed_commands` names six commands. A name that resolves nowhere in the
+image does not stop the run. The agent still writes the change. It then fails every
+acceptance criterion that asks it to run the tests, and the stage reports `FAILED` beside a
+real pull request.
+
+That happened. The default used to be `python:3.14-slim-trixie`, which supplies one of the
+six. Cycle `cy-20261226T115923-26d7c1` is that failure on the record.
+
+Three sources fill the list, and each one is deliberate.
+
+| Command | Source | Why |
+| --- | --- | --- |
+| `python`, `uv` | `mise.toml` | the platform runs the same versions |
+| `git`, `make` | apt, in the `tools` stage | mise packages neither |
+| `pytest`, `ruff` | the target repository, through `uv run` | see below |
+
+`pytest` and `ruff` stay out of the image on purpose. A developer on a uv project runs
+`uv run pytest`, and a pinned copy in the image would shadow the version the target
+repository locked. So the agent runs the target repository's own copy.
+
+`tests/test_compose.py` holds the allowlist and the image together. Adding a name to
+`act.allowed_commands` without adding the tool fails that test.
+
+### What else the image carries
+
+The image installs `ripgrep` from `mise.sandbox.toml`. The harness runs `rg` inside the
+workspace for its `grep` and `list_files` tools. Without it both fall back to a POSIX
+command, which drops the ripgrep file type filter and some ignore file rules. The agent
+reads code with those two tools, so the fallback costs it accuracy. `rg` needs no entry in
+`allowed_commands`, because `FileSystem` runs it directly rather than through `Shell`.
+
+It also sets `safe.directory` for every path. git refuses a repository owned by another
+uid, and it reports `detected dubious ownership`. The mounted worktree belongs to the host
+user whenever the worker runs on the host. The agent runs `git status` and
+`git diff --check`, so the refusal would cost it a plan step.
+
+The container runs as root. The worker mounts the worktree with `--volume <root>:/work`,
+and that tree belongs to whichever user the worker runs as. A second uid inside the sandbox
+could not write the files it was started to change. Root buys nothing extra here, because
+the agent already owns the whole container, and the container is the boundary.
+
+### Why it is not the worker image
+
+Two reasons, and the second is the one that matters.
+
+The worker image puts `/app/.venv/bin` first on PATH. So `uv run pytest` inside another
+repository could resolve sodbreak's own pytest against that repository's code.
+
+And the container is the boundary the harness documentation asks for. An image holding the
+platform's code is the wrong thing to hand an agent that reads Jira text.
+
+The sandbox image also lets the target repository pick its own interpreter, which the other
+images must not do. A repository pinned to 3.12 would fail every `uv run` otherwise. So the
+`sandbox` stage clears `UV_PYTHON` and sets `UV_PYTHON_DOWNLOADS=automatic`, and no other
+stage does either.
+
 ## The limits, with their option names
 
 The harness answers most of this, so sodbreak writes almost no limit logic.

@@ -29,6 +29,10 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = REPO_ROOT / ".gitleaks.toml"
 
+#: The config the working tree pass reads. It extends :data:`CONFIG_PATH` and exempts one more
+#: path. See :class:`TestTheWorkingTreeSplit`.
+DIR_CONFIG_PATH = REPO_ROOT / ".gitleaks.dir.toml"
+
 #: The key is split so that no key shaped string sits in this file. gitleaks scans this file
 #: too, and a tracked literal would either trip the hook or need an allowlist entry.
 FAKE_KEY_ID = "AKIA" + "454ML6LG4TJFCZ4K"
@@ -147,7 +151,7 @@ requires_gitleaks = pytest.mark.skipif(
 )
 
 
-def run_gitleaks(arguments: list[str], cwd: Path) -> int:
+def run_gitleaks(arguments: list[str], cwd: Path, config: str = str(CONFIG_PATH)) -> int:
     """Run one gitleaks command and return its verdict.
 
     A toolchain error also exits 1, which reads as a finding and so turns a broken run into a
@@ -156,9 +160,11 @@ def run_gitleaks(arguments: list[str], cwd: Path) -> int:
 
     :param arguments: The gitleaks arguments, with no binary name and no shared flags.
     :param cwd: The working directory. An allowlist path rule resolves against it.
+    :param config: The configuration file. The default is the base file every pass reads.
+        :class:`TestTheWorkingTreeSplit` passes the working tree file instead.
     :returns: The exit code. 0 means clean and 1 means a finding.
     """
-    command = [GITLEAKS, *arguments, "--config", str(CONFIG_PATH), "--redact", "--no-banner"]
+    command = [GITLEAKS, *arguments, "--config", config, "--redact", "--no-banner"]
     result = subprocess.run(command, cwd=cwd, capture_output=True, text=True)
     output = result.stdout + result.stderr
     verdicts = ("leaks found", "no leaks found")
@@ -235,6 +241,27 @@ class TestTheScanner:
         line = "SODBREAK_JIRA_TOKEN=" + "s3cr3t-value-here"
         assert scan(scratch_repo, "config/local.sh", f"{line}\n") == 1
 
+    def test_two_blank_exports_in_a_row_are_clean(self, scratch_repo: Path) -> None:
+        """The false positive the wide spacing class caused.
+
+        ``.envrc.example`` is a column of blank exports. The rule used a whitespace class
+        that matches a newline, so the gap after the equals sign crossed the blank
+        assignment and the value class matched the start of the next line. A path allowlist
+        hid it for the example file itself, and the same two lines in a documentation page
+        failed the commit.
+
+        The name and the equals sign join at run time, for the reason :data:`FAKE_KEY_ID`
+        states. gitleaks scans this file too, and the joined form is a real finding here.
+        """
+        names = ["SODBREAK_GITHUB_TOKEN", "SODBREAK_BITBUCKET_TOKEN"]
+        text = "".join(f"export {name}" + "=\n" for name in names)
+        assert scan(scratch_repo, "docs/guide.md", text) == 0
+
+    def test_a_value_after_a_tab_is_still_a_finding(self, scratch_repo: Path) -> None:
+        """The narrower spacing class must still reach a value a tab pushed away."""
+        line = "SODBREAK_WEB_SECRET_KEY\t=\t" + "s3cr3t-value-here"
+        assert scan(scratch_repo, "config/local.sh", f"{line}\n") == 1
+
     def test_a_provider_key_is_a_finding(self, scratch_repo: Path) -> None:
         """The sodbreak-provider-key rule covers the four model providers."""
         line = "ANTHROPIC_API_KEY=" + "sk-ant-not-telling-you"
@@ -265,3 +292,151 @@ class TestTheScanner:
     def test_the_same_key_in_the_source_file_is_still_a_finding(self, scratch_repo: Path) -> None:
         """The bytecode entry is a path rule, so it must not reach the source tree."""
         assert scan(scratch_repo, "tests/test_thing.py", f"key_id = {FAKE_KEY_ID}\n") == 1
+
+
+class TestTheWorkingTreeSplit:
+    """Hold the two configuration files apart.
+
+    `make secrets` runs two passes and they read two files. `gitleaks git` reads
+    `.gitleaks.toml`. `gitleaks dir` reads `.gitleaks.dir.toml`, which extends the base file
+    and exempts `.envrc`.
+
+    The split exists because one file cannot serve both. `.envrc` holds the real credentials,
+    `.gitignore` covers it, and gitleaks offers no flag that skips a git ignored path. So the
+    working tree pass reported nine findings on a clean tree and `make secrets` exited 1 every
+    time. A check that always fails teaches a person to stop reading it.
+
+    An allowlist in the base file would fix that and reach the pre-commit hook as well. The
+    hook runs `gitleaks protect --staged`, which is the one check that catches
+    `git add -f .envrc`. That command is the only way `.envrc` reaches a commit.
+
+    So this class asserts the split in both directions. Moving the allowlist into the base file
+    would look like tidying, and it would remove the check quietly.
+    """
+
+    @pytest.fixture
+    def dir_config(self) -> dict:
+        """Parse the working tree configuration.
+
+        :returns: The parsed TOML document.
+        """
+        return tomllib.loads(DIR_CONFIG_PATH.read_text(encoding="utf-8"))
+
+    @pytest.fixture
+    def makefile(self) -> str:
+        """Read the Makefile.
+
+        :returns: The whole text.
+        """
+        return (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+
+    def test_the_working_tree_config_extends_the_base(self, dir_config: dict) -> None:
+        """A standalone file would carry none of the custom rules.
+
+        The three sodbreak rules and the `var/` exemption all live in the base file. A copy
+        here would drift, and the drift would read as a clean working tree.
+        """
+        assert dir_config["extend"]["path"] == ".gitleaks.toml"
+
+    def test_the_base_config_never_exempts_the_env_file(self, allowlists: list[dict]) -> None:
+        """This is the assertion the whole class exists for.
+
+        An entry for `.envrc` in the base file reaches `gitleaks protect --staged`, which backs
+        the pre-commit hook. The hook is what stops a forced `git add -f .envrc`.
+        """
+        for entry in allowlists:
+            for path in entry.get("paths", []):
+                assert "envrc" not in path or "example" in path, (
+                    f"the base config exempts {path!r}. Only `.envrc.example` may appear "
+                    "here. Put an `.envrc` exemption in .gitleaks.dir.toml, because the "
+                    "pre-commit hook reads this file"
+                )
+
+    def test_the_working_tree_config_exempts_the_env_file(self, dir_config: dict) -> None:
+        """Without it `make secrets` exits 1 on every clean tree."""
+        paths = [path for entry in dir_config["allowlists"] for path in entry.get("paths", [])]
+        assert paths == [r"^\.envrc$"], (
+            "this file holds the one exemption that must not reach the hook. Add anything "
+            "else to .gitleaks.toml"
+        )
+
+    def test_the_history_pass_reads_the_base_config(self, makefile: str) -> None:
+        """A commit is the thing that matters, so that pass takes no exemption."""
+        assert "gitleaks git --config .gitleaks.toml" in makefile
+
+    def test_the_working_tree_pass_reads_the_other_config(self, makefile: str) -> None:
+        """The two passes must not share a file, or the split does nothing."""
+        assert "gitleaks dir --config .gitleaks.dir.toml" in makefile
+
+    def test_the_hook_reads_the_base_config(self) -> None:
+        """The hook is the last check before a secret reaches the history.
+
+        A hook pointed at the working tree config would accept `git add -f .envrc` and the
+        credentials would land in a commit. Nothing removes them from the history after that.
+        """
+        hooks = (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        assert "gitleaks protect --staged --config .gitleaks.toml" in hooks
+
+
+@requires_gitleaks
+@pytest.mark.slow
+class TestTheEnvFileExemption:
+    """Run the binary to prove the split does what the file says.
+
+    A static read of both files cannot show that gitleaks merges an extended allowlist, and it
+    cannot show that the anchor holds. These three cases do.
+    """
+
+    @pytest.fixture
+    def repo_with_configs(self, scratch_repo: Path) -> Path:
+        """Copy both configuration files into the scratch repository.
+
+        gitleaks resolves ``extend.path`` against the current directory rather than against the
+        file that holds it. So a run from anywhere but the repository root reports `failed to
+        load extended config`. Copying both files makes the scratch repository a valid root.
+
+        :param scratch_repo: The empty git repository.
+        :returns: The repository root, now holding both configuration files.
+        """
+        for source in (CONFIG_PATH, DIR_CONFIG_PATH):
+            (scratch_repo / source.name).write_text(
+                source.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+        return scratch_repo
+
+    def test_the_hook_still_blocks_a_forced_add(self, repo_with_configs: Path) -> None:
+        """The check the exemption had to keep.
+
+        `.gitignore` covers `.envrc`, so reaching a commit needs `git add -f`. This asserts
+        that the base config still calls that a finding.
+        """
+        target = repo_with_configs / ".envrc"
+        target.write_text(f"export AWS_ACCESS_KEY_ID={FAKE_KEY_ID}\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "add", "-f", ".envrc"], cwd=repo_with_configs, check=True, capture_output=True
+        )
+        assert run_gitleaks(["protect", "--staged"], cwd=repo_with_configs) == 1
+
+    def test_the_working_tree_pass_lets_it_through(self, repo_with_configs: Path) -> None:
+        """The exemption itself, and proof that gitleaks merges an extended allowlist."""
+        target = repo_with_configs / ".envrc"
+        target.write_text(f"export AWS_ACCESS_KEY_ID={FAKE_KEY_ID}\n", encoding="utf-8")
+        verdict = run_gitleaks(
+            ["dir", ".envrc"], cwd=repo_with_configs, config=".gitleaks.dir.toml"
+        )
+        assert verdict == 0
+
+    def test_the_exemption_covers_one_path_alone(self, repo_with_configs: Path) -> None:
+        """The pattern is anchored, so a nested file of the same name stays a finding.
+
+        The worker clones a target repository under `var/`, and that repository may carry its
+        own `.envrc`. The `var/` entry in the base config already exempts that path, so this
+        uses another directory to test the anchor rather than the directory.
+        """
+        target = repo_with_configs / "deploy" / ".envrc"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"export AWS_ACCESS_KEY_ID={FAKE_KEY_ID}\n", encoding="utf-8")
+        verdict = run_gitleaks(
+            ["dir", "deploy/.envrc"], cwd=repo_with_configs, config=".gitleaks.dir.toml"
+        )
+        assert verdict == 1

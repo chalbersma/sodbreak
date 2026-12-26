@@ -149,6 +149,15 @@ activemq-data/
 # SageMath parsed files
 *.sage.py
 
+# A private configuration value, such as the Jira site, the JQL query, or the forge
+# organization. This repository is public, so those stay out of the tracked file. The loader
+# reads both of these after the tracked file, so either one wins. The pattern covers any
+# other location too, because a private value in a stray file leaks the same way.
+# See config/sodbreak.local.toml.example.
+config/sodbreak.local.toml
+sodbreak.local.toml
+*.local.toml
+
 # Environments
 .env
 .envrc

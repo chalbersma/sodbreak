@@ -91,6 +91,30 @@ The hook blocks a commit, and `tests/test_gitleaks_config.py` proves it. Three l
   `--no-verify` skips it. The CI job catches it on the next push, which is after the fact. A
   forge side push rule is the only control that cannot be skipped, and it waits on phase 7.
 
+## Private configuration values
+
+The Jira site, the project key, the JQL query, and the forge coordinates stay out of the
+tracked configuration file. `config/sodbreak.local.toml` holds them, git ignores that name, and
+`tests/test_config.py` fails if a value lands in the tracked file. Four limits remain.
+
+- The guard test reads `config/sodbreak.toml` alone. A private value in another tracked file
+  leaks the same way. A docs page, a target example, or a test fixture would all pass. gitleaks
+  does not look for a Jira hostname either, because a hostname is not a credential. A custom
+  rule for `atlassian.net`, with this repository's own `your-site` example allowlisted, would
+  close that gap. Measure the false positive rate first.
+- `sodbreak config show` prints every private value in full. That is correct, because the
+  command exists to answer what the process resolved, and these are not secrets. It does mean
+  the output is not safe to paste into an issue. The command masks a secret and says so. It
+  does not mark a private value, and a `--redact-private` flag would.
+- The Settings page renders the resolved configuration, so it shows the Jira site and the forge
+  coordinates. The page carries no authentication, and `sodbreak serve` binds the loopback
+  address by default. A deployment that publishes the dashboard publishes those values. The
+  `api-authn-authz` target scores the authentication work, and that work covers this page too.
+- The two `local` paths read after the two tracked paths, and nothing stops a person from
+  putting a private value in `sodbreak.toml` at the repository root. That file is tracked and it
+  is not in the guard test, because the repository does not ship one. Add it to the test on the
+  day someone creates it.
+
 ## Targets and the golden set
 
 Two honest limits in the phase 3 work. Both are worth fixing, and neither blocks a council.
@@ -236,17 +260,42 @@ later reader does not read it as an oversight.
 
 Work worth doing, then notes from the phase 6 build.
 
-- Add a write path to the API, behind a token. Every endpoint is a `GET` today, and the two
-  writes arrive as a CSRF guarded form instead. A form needs a session, and a session needs a
-  browser, so a script cannot confirm a maturity proposal. A token authenticated `POST` would
-  fix that, and it needs an authentication design first. The `api-authn-authz` target scores
-  that work, so the target is the specification.
-- Add a Settings page that reads the resolved configuration. The `[providers]` section lands
-  the configuration half of that work. A page would show which backends a process resolved,
-  which variables are set, and what `sodbreak llm check` reports, without a shell. It reads
-  and writes nothing, because a write path needs the token authentication above. A write path
-  also needs a decision this project has not made: a configuration file in git is the record,
-  so a page that edits one has to either write the file or hold a second source of truth.
+- **Put the API write behind authentication.** This is the open security gap in the build, and
+  it is deliberate. `POST /work/<key>/requeue` ships with no credential and no CSRF token.
+  `register_api` exempts the work blueprint, because `CSRFProtect` covers every blueprint and
+  an API client carries no token. So anyone who reaches the port can return a failed issue to
+  the queue, and the worker then runs a cycle that spends money on model calls. Three things
+  bound the risk today, and each one is temporary.
+
+  1. `compose.yaml` binds the web port to `127.0.0.1`, so the write is local. An Ingress ends
+     that, and the deferred Helm chart builds an Ingress.
+  2. The write is small. It moves one status from `failed` to `queued` and drops a lease. It
+     starts no cycle itself, reaches no forge, and posts no Jira comment.
+  3. One person runs this project. The accepted scope is a single user, single project proof
+     of concept, so there is no account to separate yet.
+
+  The repair needs a design decision before any code. A shared bearer token is the cheap
+  answer and it does not survive more than one user. Real accounts need a session store, a
+  login page, and a per project authorization rule, and that is the multi-user work below. The
+  `api-authn-authz` target scores this at maturity 4, and `owasp-a01-access-control` scores it
+  too. So the councils will raise this against sodbreak itself, which is the correct outcome.
+
+  Confirm the posture before any deployment leaves the loopback. A read-only API on a private
+  port is defensible. A write API on a public port with no credential is not.
+- Make the platform multi-user and multi-project. `project.id` is one value in one settings
+  object today, and every record key carries it, so the data model already separates projects.
+  Nothing else does. The web process serves one project, `StoreWriter` holds one `project_id`,
+  and no record names who acted. The accepted scope is a single user proof of concept, so this
+  is a deliberate hold rather than an oversight. Doing it properly needs four things: accounts,
+  a per project authorization rule, an actor field on every write, and a project selector in
+  the UI. The API authentication entry above is the first step of it, not a separate task.
+- Add a write path to the Settings page. The page reads the resolved configuration today at
+  `/settings/`, and it writes nothing. A write needs the token authentication above. It also
+  needs a decision this project has not made: a configuration file in git is the record, so
+  a page that edits one has to either write that file or hold a second source of truth.
+- Record the path that `sodbreak serve --config PATH` read. The flag resolves the settings
+  before `create_app` runs, and nothing keeps the path. So the Settings page lists the
+  default candidates and says it cannot see the flag. One field on `Settings` would fix it.
 - Vendor htmx, or name a URL and a hash. `web.htmx_url` and `web.htmx_integrity` default to
   empty, so no page loads a script and the council transcript does not refresh itself. A
   deployment sets `SODBREAK_WEB_HTMX_URL` and `SODBREAK_WEB_HTMX_INTEGRITY`, or it drops the
@@ -309,6 +358,10 @@ Work worth doing, then notes from the phase 6 build.
 - Give `BitbucketForge` basic authentication for Bitbucket Cloud. It sends a bearer token
   today, and a Cloud app password needs `Authorization: Basic` with the account name. A Data
   Center personal access token does work as a bearer token, so the two paths differ.
+- Make `forge.kind` a `StrEnum` rather than a plain string. A typo loads without a complaint
+  today, and `forge_for` raises much later. An enum would refuse it at load time, which is
+  where a configuration error belongs. `sodbreak.forges.workspace.GIT_USERNAMES` and the
+  `forge_for` dispatch table would then key on one type rather than on two string literals.
 - Move the Jira search to `/rest/api/3/search/jql`. Jira Cloud has deprecated the offset based
   `/search` endpoint, and `atlassian-python-api` still calls it. The Data Center paging path
   sodbreak uses has the longer life of the two, so this is not urgent.
@@ -380,3 +433,96 @@ Work worth doing, then notes from the phase 6 build.
   fix freezes the clock at `SEEDED_NOW` for that module. A fixed future date in any other
   fixture holds the same trap, and it fails on a date rather than on a change. Add a CI job
   that runs the suite under a clock set a year ahead, so the next one shows up early.
+- Probe `/rest/api/2/serverInfo` once, and cache the answer. `looks_like_cloud` reads the
+  host against four Atlassian domains, and that is a guess. Atlassian Cloud also serves a
+  site from a domain the customer owns, so the guess fails on a real deployment and
+  `jira.cloud` is the repair. `GET /rest/api/2/serverInfo` reports `deploymentType` and needs
+  no credential, so it is the authoritative answer. The client makes no request today,
+  because a probe inside `ensure_api` would put one network round trip in front of every
+  command. Two shapes work. Probe only after a 401 or a 403, and name the real product in the
+  error. Or add `sodbreak config check-jira`, which probes on demand and prints the setting
+  to write.
+- Price a Fireworks run. `genai-prices` knows the `fireworks` provider and holds no model
+  entry for it, so `price_for` returns `None` for every Fireworks model. A caller reads
+  `None` as zero. The shipped `[models]` table names Fireworks for all seven roles, so
+  `budget.max_cycle_usd` guards nothing today and a cost report reads zero. Three fixes
+  exist. Send the model entries upstream to `genai-prices`. Or add a `[prices]` table that
+  supplies a rate per model and falls back to it. Or refuse at preflight when a configured
+  model carries no price and `max_cycle_usd` is set, which turns a silent zero into a
+  message. A router model such as `fireworks:auto` cannot be priced at all, because the
+  route changes per turn, so the third fix has to allow an opt out.
+- Prove the Jira identity before the first poll. `GET /rest/api/3/search/jql` answers an
+  anonymous caller with `200 {"issues":[],"isLast":true}` rather than with a 401. So a wrong
+  credential and an empty queue look identical. `sodbreak worker --once` then reports
+  `stopped on idle`, prints `1 polls, of which 1 claimed nothing`, and exits 0. That is the
+  worst failure shape, because nothing in the output says the worker reached Jira as nobody.
+  Confirmed on a real site, and the cause was a scoped API token. A scoped token
+  authenticates against `api.atlassian.com/ex/jira/<cloudId>` alone, so the site host read
+  every request as anonymous. Basic authentication and no authentication returned byte
+  identical answers on three endpoints. Finding that took five probes, and one preflight
+  would have named it in one line. `raise_for_status` cannot catch this, because no
+  status above 400 ever arrives. The repair is one request. Call `/rest/api/3/myself` once
+  in `ensure_api`, or once per worker start, and fail loudly when it is not 200. That
+  endpoint needs authentication and no project permission, so a 200 proves the credential
+  and a 401 proves it is wrong. It also separates a credential fault from a permission
+  fault, because a valid credential with no browse right still answers 200 there. One round
+  trip per process is a fair price for that. Note the related entry above: `serverInfo`
+  answers the product question and needs no credential, so one preflight can answer both.
+- Catch a broken TOML file at the dispatcher. A duplicate table raises
+  `tomllib.TOMLDecodeError` inside `pydantic_settings`, and 40 lines of stack reach the
+  terminal. The message at the bottom is good: `Cannot declare ('models',) twice (at line
+  218, column 8)`. It names no file, and a person who sees the stack does not read that far.
+  Four TOML files load, so the file name matters. The open entry above covers a pydantic
+  `ValidationError` at the same seam. Widen it to `TOMLDecodeError`, and name the file the
+  loader was reading.
+- Reach each model endpoint once before the first council. `sodbreak llm check` reads a
+  variable and builds a client. It makes no call, so it cannot see a backend that refuses
+  this account. Confirmed on a real run. Fireworks returned `403 region not allowed: your
+  account has US data residency, so send requests to https://us.api.fireworks.ai instead`.
+  Every member of every council failed at once, and the cycle raised `AgentBuildError:
+  every member of council ... failed`. The key was valid and the model existed, so every
+  check reported `ready`. A region mismatch is not the only fault of this shape. A revoked
+  key, a model a plan does not include, and a rate limit all pass the current check too. The
+  repair is one request per distinct endpoint, not one per role. Call `GET /v1/models`, or
+  the smallest documented endpoint each provider offers, and fail loudly with the body. Cache
+  the result per endpoint, because seven roles behind two providers need two calls. Add
+  `--probe` to `sodbreak llm check` rather than making it the default, because the current
+  check reads no network and several tests rely on that.
+- Test the sandbox image against the allowlist, rather than reading the Dockerfile.
+  `tests/test_compose.py` asserts that every name in `act.allowed_commands` has a declared
+  source: mise, the apt line, or the target repository through `uv run`. That is a static
+  read, which the suite rule requires, because `make test` needs no network and no container.
+  So it catches a name nobody wired and misses a tool that fails to install. The real check
+  is one command: start a container from `act.container_image` and run `command -v` per
+  allowed name. That needs a daemon and a built image, so it belongs behind a marker such as
+  `-m container`, out of the default run and in CI next to the image build.
+- Pin the Debian release the apt tools come from. `git` and `make` arrive through apt in the
+  `tools` stage, because mise packages neither. git has no registry entry at all, and make
+  has only a conda backend and an asdf source build. So those two versions follow
+  `debian:trixie-slim` rather than `mise.lock`, and a Debian point release moves them without
+  a visible change here. Three fixes exist. Pin each apt package to an exact version, which
+  breaks when the Debian mirror drops it. Or pin the base image by digest, which pins every
+  apt package at once and needs a renovation tool to bump. Or send a git entry to the mise
+  registry, which fixes it for everyone and leaves make alone.
+- Build the sandbox image for both architectures, or state that it is local only. The image
+  is built on the machine that runs the worker, so the architecture matches by accident
+  today. A cluster worker on amd64 would start a container from an arm64 image, and the
+  failure arrives as an exec format error at the first Act run. `docker buildx` with
+  `--platform linux/amd64,linux/arm64` covers it, and it needs a registry to push to, which
+  the deferred CloudFormation work creates.
+- Let a target repository declare the tools its sandbox needs. `act.allowed_commands` and
+  `mise.sandbox.toml` are both sodbreak's own configuration, so one sandbox image serves
+  every repository the worker clones. A repository that runs `tox`, `npm`, or `cargo` needs
+  an image sodbreak does not build. The multi-project work covers this, and the POC does not
+  need it. Note the shape it probably wants: read the tool list from the target repository,
+  not from sodbreak, so a new repository needs no sodbreak change.
+- Scan a git ignored path on purpose, rather than exempting it by name. `.gitleaks.dir.toml`
+  exempts `.envrc` from the working tree pass alone, because `.envrc` holds the real
+  credentials and the pass reported nine findings on a clean tree. The exemption names one
+  path, so a second git ignored secrets file needs a second entry and nobody will remember to
+  add one. The shape this probably wants: build the file list in the Makefile from
+  `git ls-files -co --exclude-standard` and pass those paths to `gitleaks dir`. gitleaks would
+  then read what a commit can carry and nothing else, and the second config file would go away.
+  The POC does not need it. Nothing here lets a secret reach a commit either way, because the
+  pre-commit hook and the history pass both read `.gitleaks.toml`, which carries no `.envrc`
+  exemption.

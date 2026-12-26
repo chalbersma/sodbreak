@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from sodbreak.forges.base import (
+    TOKEN_VARIABLES,
     PullRequest,
     PullRequestRequest,
     RepoRef,
@@ -62,13 +63,19 @@ class GitHubForge:
     client: httpx.AsyncClient | None = None
 
     def __post_init__(self) -> None:
-        """Build the JSON client with the authorization header in place."""
+        """Build the JSON client with the authorization header in place.
+
+        :raises ForgeAuthError: No GitHub token is configured, or the configured one is
+            empty. The message names :data:`~sodbreak.forges.base.TOKEN_VARIABLES`, because
+            a Bitbucket token in the environment produces the identical symptom.
+        """
+        token = token_value(self.token, variable=TOKEN_VARIABLES[self.kind])
         self.http = JsonClient(
             base_url=self.ref.base_url or API_ROOT,
             headers={
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": API_VERSION,
-                "Authorization": f"Bearer {token_value(self.token)}",
+                "Authorization": f"Bearer {token}",
             },
             client=self.client,
         )

@@ -1,7 +1,11 @@
-# The tools `make docs` needs to render diagrams, on top of mise.toml: MISE_ENV=docs loads both, and the
-# Dockerfile's docs stage loads this file alone. mise.docs.lock records each download's checksum; regenerate it
-# with `make tools-lock` after a change here. Graphviz (for PlantUML's class and component diagrams) isn't
-# packaged for mise: brew install graphviz, or apt in the Dockerfile.
+# The tools `make docs` needs to render a diagram, on top of mise.toml. Load both with
+# MISE_ENV=docs. No Docker image loads this file, because no image builds the documentation.
+#
+# mise.docs.lock records the exact version and checksum of each tool below. Regenerate it with
+# `make tools-lock` after you change a version here, and commit it.
+#
+# mise packages no graphviz, which PlantUML needs for a class diagram and a component diagram.
+# Install it with your own package manager. See docs/development.md.
 [tools]
 java = "temurin-21.0.13+9.0.LTS" # runs PlantUML
 # The jar, not the native builds: those skip macos-x64. docs/conf.py runs it with `java -jar`.

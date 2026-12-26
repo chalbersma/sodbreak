@@ -4,10 +4,15 @@ flask-smorest builds the OpenAPI document from the marshmallow schemas the bluep
 declare. So a documented API costs no separate specification file, and a schema change
 cannot drift from the document.
 
-Every endpoint here is a read. The loop and the worker own every write, and the two human
-decisions, answering a question and confirming a maturity change, go through the HTML forms
-in :mod:`sodbreak.web.views`. flask-wtf protects those with a CSRF token, which an API
-client cannot carry.
+Almost every endpoint here is a read. The loop and the worker own the writes that matter,
+and the two human decisions, answering a question and confirming a maturity change, go
+through the HTML forms in :mod:`sodbreak.web.views`. flask-wtf protects those with a CSRF
+token, which an API client cannot carry.
+
+One write is the exception. ``POST /work/<issue_key>/requeue`` returns a failed issue to
+the queue, and :func:`register_api` exempts the work blueprint from CSRF so an API client
+can reach it. :mod:`sodbreak.web.api.work` states what that exemption costs and what bounds
+it today. The route needs authentication, and ``possible_todo.md`` records the work.
 
 :func:`register_api` registers each blueprint under the configured prefix. The blueprints
 carry no prefix of their own, so ``web.api_prefix`` stays one setting rather than a string
@@ -29,8 +34,9 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from flask_smorest import Api
+    from flask_wtf import CSRFProtect
 
-__all__ = ["API_NAME_PREFIX", "BLUEPRINT_MODULES", "register_api"]
+__all__ = ["API_NAME_PREFIX", "BLUEPRINT_MODULES", "CSRF_EXEMPT", "register_api"]
 
 #: What :func:`register_api` puts in front of each blueprint name. It also becomes the
 #: OpenAPI tag, so a reader of the document sees which half of the application answers.
@@ -46,8 +52,13 @@ BLUEPRINT_MODULES: tuple[str, ...] = (
     "questions",
 )
 
+#: The modules that hold a write, and that therefore need a CSRF exemption. Keep this
+#: tuple as short as the API allows. Every name here is a route a person reaches with no
+#: token, so a reader of this file can count the open writes in one line.
+CSRF_EXEMPT: tuple[str, ...] = ("work",)
 
-def register_api(api: Api, *, prefix: str = "/api/v1") -> None:
+
+def register_api(api: Api, *, prefix: str = "/api/v1", csrf: CSRFProtect | None = None) -> None:
     """Register every API blueprint.
 
     The import is lazy, by name, so the blueprint modules import after
@@ -55,9 +66,14 @@ def register_api(api: Api, *, prefix: str = "/api/v1") -> None:
 
     :param api: The flask-smorest API, already bound to an application.
     :param prefix: The URL prefix every endpoint sits under.
+    :param csrf: The CSRF extension. Each name in :data:`CSRF_EXEMPT` is exempted from it.
+        ``None`` skips the exemption, which leaves the write routes unreachable. Pass it
+        whenever the application protects its forms.
     """
     for name in BLUEPRINT_MODULES:
         module = import_module(f"sodbreak.web.api.{name}")
+        if csrf is not None and name in CSRF_EXEMPT:
+            csrf.exempt(module.blp)
         api.register_blueprint(
             module.blp,
             url_prefix=prefix,

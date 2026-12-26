@@ -1,0 +1,48 @@
+# gitleaks rules for the working tree pass alone. `make secrets` reads this file for its
+# `gitleaks dir` pass, and it reads `.gitleaks.toml` for its `gitleaks git` pass.
+#
+# ## Why two files
+#
+# This file exempts `.envrc`, and that is the only difference between the two. `.envrc` holds
+# the real credentials, which is the documented place for them, and `.gitignore` covers it. So
+# `gitleaks dir` reported nine findings on a clean tree and `make secrets` exited 1 every time.
+# A check that always fails teaches a person to stop reading it.
+#
+# One config file cannot fix that, because gitleaks offers no flag that skips a git ignored
+# path. An allowlist in `.gitleaks.toml` would reach every pass, including the pre-commit
+# hook. The hook runs `gitleaks protect --staged`, which is the one check that catches
+# `git add -f .envrc`. That command is the only way `.envrc` reaches a commit, so the check has
+# to stay.
+#
+# Splitting the config keeps both. The working tree pass ignores `.envrc` and the commit path
+# does not. `tests/test_gitleaks_config.py` asserts that split in both directions, because a
+# later edit that moves this allowlist into the base file would look like tidying.
+#
+# Add a rule or an allowlist to `.gitleaks.toml` rather than to this file. Every pass needs
+# them. This file holds the one entry that must not reach the hook.
+
+title = "sodbreak working tree"
+
+[extend]
+# Every rule and every allowlist from the base file, then the one entry below. gitleaks merges
+# both lists, so the custom rules and the `var/` exemption all still apply here.
+#
+# This path resolves against the current directory rather than against this file. So a
+# gitleaks run from anywhere but the repository root reports `failed to load extended config`
+# and exits 2. `make secrets` runs from the root, and make guarantees that. A run by hand from
+# a subdirectory needs `--config` with an absolute path, or a `cd` to the root first.
+path = ".gitleaks.toml"
+
+[[allowlists]]
+description = """
+The local secrets file. direnv reads it, `.gitignore` covers it, and `.envrc.example`
+documents its variable names with no values.
+
+This entry belongs to the working tree pass alone. Read the header of this file before you
+move it into `.gitleaks.toml`. The pre-commit hook reads that file, and the hook is what
+stops `git add -f .envrc`.
+
+The path is anchored, so a file such as `docs/.envrc` or `var/repo/.envrc` stays a finding.
+Only the one file at the repository root gets out.
+"""
+paths = ['''^\.envrc$''']
