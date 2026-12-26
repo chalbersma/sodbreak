@@ -71,6 +71,33 @@ record on its next poll. A deployment that serves the dashboard and runs no work
 Jira token at all.
 :::
 
+## The settings page answers one question
+
+`/settings/` answers whether this process can reach the models the configuration names. A
+shell answers the same question with four commands. `sodbreak llm list` names the backends,
+`sodbreak llm roles` maps a council seat to a backend, `sodbreak llm check` reports whether a
+run can start, and `sodbreak config show` prints the resolved values. A person who watches a
+stuck loop in a browser has no shell, so the page gathers all four.
+
+The page reads and writes nothing. A change goes in `config/sodbreak.toml` or in the
+environment, and the process restarts. See [Configuration](configuration.md) for the
+`[providers]` section the page reports on.
+
+Two rules keep a credential off the page.
+
+No value of a secret renders
+: `ProviderCheck` reports an argument by name alone. So the page prints the variable name and
+  whether the value resolved. A default renders only for an argument that is not a secret.
+
+The configuration block comes from `Settings.redacted`
+: A set secret renders as a mask, and an unset one renders as null. That is the same payload
+  `sodbreak config show` prints.
+
+One thing the page does expose is deployment topology. It names every endpoint and every
+variable the configuration reaches for. The whole web UI holds no authentication today, so
+this matches what the work queue and the council transcripts already show. It is still one
+more reason the `api-authn-authz` target matters.
+
 ## htmx is not configured, and the pages still work
 
 The pages load no JavaScript bundle. No bundler enters the repository, and no build step runs.

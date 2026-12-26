@@ -46,6 +46,20 @@ CREDENTIALS = (
     "SODBREAK_WEB_SECRET_KEY",
 )
 
+#: Every private value the stack forwards from the shell. Each one is an ordinary string that
+#: the application prints, so no secret field covers it. Both the web process and the worker
+#: read every name, because the Settings page reports what the stack resolved.
+PRIVATE_NAMES = (
+    "SODBREAK_JIRA_URL",
+    "SODBREAK_JIRA_PROJECT_KEY",
+    "SODBREAK_JIRA_JQL",
+    "SODBREAK_FORGE_KIND",
+    "SODBREAK_FORGE_ORG",
+    "SODBREAK_FORGE_REPO",
+    "SODBREAK_FORGE_BASE_URL",
+    "SODBREAK_FORGE_REPO_URL",
+)
+
 
 @pytest.fixture(scope="module")
 def compose() -> dict[str, Any]:
@@ -235,18 +249,25 @@ class TestTheSecrets:
         git ignores that file. A literal here would reach git, and the gitleaks hook would be
         the last line of defense rather than the second one.
 
+        Two forms pass. ``${NAME:-}`` reads the shell and sends an empty string when the
+        shell holds nothing. A bare ``NAME:`` reads the shell and sends nothing at all. The
+        worker uses the second form, because an empty string beats the mounted configuration
+        file and an unset variable does not.
+
         :param compose: The parsed compose file.
         :param name: The environment name.
         """
         found = [
-            value
-            for service in compose["services"].values()
+            (service_name, value)
+            for service_name, service in compose["services"].items()
             for key, value in (service.get("environment") or {}).items()
             if key == name
         ]
         assert found, f"{name} reaches no service"
-        for value in found:
-            assert value.startswith("${"), f"{name} carries a literal value"
+        for service_name, value in found:
+            assert value is None or value.startswith("${"), (
+                f"{name} carries a literal value in {service_name}"
+            )
 
     def test_every_published_port_binds_to_loopback(self, compose: dict[str, Any]) -> None:
         """A bare "8000:8000" answers every host on your network.
@@ -315,24 +336,98 @@ class TestTheImageTargets:
         assert "git" in dockerfile.split("AS runtime\n")[-1]
 
 
+class TestThePrivateValues:
+    """Carry the Jira site and the forge coordinates without baking them into an image.
+
+    These values are private rather than secret. The tracked configuration file leaves each
+    one blank, because this repository is public. `config/sodbreak.local.toml` holds them,
+    git ignores that file, and `.dockerignore` keeps it out of every image. So the stack
+    reaches it through a read only mount at run time.
+    """
+
+    @pytest.mark.parametrize("service", ("web", "worker"))
+    def test_the_service_mounts_the_configuration_directory(
+        self, compose: dict[str, Any], service: str
+    ) -> None:
+        """A container with no mount reads no file and runs on the model defaults alone.
+
+        The worker is the one that bit. It runs with ``working_dir: ${PWD}``, so a relative
+        path such as ``config/sodbreak.toml`` resolved against a directory holding nothing.
+
+        :param compose: The parsed compose file.
+        :param service: The service name.
+        """
+        mounts = compose["services"][service].get("volumes") or []
+        found = [mount for mount in mounts if mount.endswith("/config:ro")]
+        assert found, f"{service} mounts no config directory"
+
+    def test_the_worker_mount_matches_its_working_directory(self, compose: dict[str, Any]) -> None:
+        """A relative path resolves against the working directory, so the two must agree."""
+        worker = compose["services"]["worker"]
+        root = worker["working_dir"]
+        assert f"{root}/config:{root}/config:ro" in worker["volumes"]
+
+    def test_the_image_never_carries_the_ignored_file(self) -> None:
+        """An image can be pushed, so a private value baked into one leaks the same way."""
+        ignored = (ROOT / ".dockerignore").read_text(encoding="utf-8").split()
+        assert "*.local.toml" in ignored
+
+    @pytest.mark.parametrize("service", ("web", "worker"))
+    @pytest.mark.parametrize("name", PRIVATE_NAMES)
+    def test_the_service_passes_the_name_through_unset(
+        self, compose: dict[str, Any], service: str, name: str
+    ) -> None:
+        """This is the rule a one line edit undoes with no visible failure.
+
+        A service that names no variable receives none, whatever the developer's shell holds.
+        That is the defect the Settings page reported: it read the mounted file and printed an
+        empty Jira site, because the `web` service forwarded nothing.
+
+        The form matters too. ``${NAME:-}`` sends an empty string rather than nothing, and an
+        empty string beats the mounted configuration file. A Jira site in
+        `config/sodbreak.local.toml` would then lose to a variable nobody set, and the worker
+        would refuse to start for a reason no file explains.
+
+        :param compose: The parsed compose file.
+        :param service: The service name.
+        :param name: The environment name.
+        """
+        environment = compose["services"][service]["environment"]
+        assert name in environment, f"{service} does not forward {name}"
+        assert environment[name] is None, f"{service} sends an empty string for {name}"
+
+    def test_the_dashboard_holds_no_jira_credential(self, compose: dict[str, Any]) -> None:
+        """A process gets the credentials it uses, and the dashboard uses none.
+
+        ``create_app`` builds its :class:`~sodbreak.jira.feedback.FeedbackChannel` with no
+        client, so the web process never calls Jira. A human answer lands in the record store
+        and the worker posts it on the next poll. So the Settings page reports ``jira_token``
+        as null in that container, and that reading is correct rather than a defect.
+        """
+        environment = compose["services"]["web"]["environment"]
+        assert "SODBREAK_JIRA_TOKEN" not in environment
+        assert "SODBREAK_JIRA_USER" not in environment
+
+
 class TestTheVariableNames:
     """Keep the names in the compose file and the example file spelled the same way."""
 
     def test_every_shell_name_appears_in_the_example(self, compose: dict[str, Any]) -> None:
         """A name the stack reads from the shell must be a name the example file teaches.
 
-        This is a real defect, not a tidiness rule. The right side of
-        ``SODBREAK_JIRA_URL: ${SODBREAK_JIRA_URL:-}`` reads the developer's own shell, which
-        direnv fills from `.envrc`. A rename on one side alone sends an empty string, and
-        `extra="ignore"` then drops it without a word. The worker refuses to start and the
-        reason points at Jira rather than at a misspelled name.
+        This is a real defect, not a tidiness rule. A bare ``SODBREAK_JIRA_URL:`` reads the
+        developer's own shell, which direnv fills from `.envrc`. So does
+        ``SODBREAK_WEB_SECRET_KEY: ${SODBREAK_WEB_SECRET_KEY:-}``. A rename on one side alone
+        sends nothing, and `extra="ignore"` then drops it without a word. The worker refuses
+        to start and the reason points at Jira rather than at a misspelled name.
         """
         example = (ROOT / ".envrc.example").read_text(encoding="utf-8")
         read_from_shell = {
             name
             for service in compose["services"].values()
             for name, value in (service.get("environment") or {}).items()
-            if isinstance(value, str) and value.startswith("${SODBREAK_")
+            if name.startswith("SODBREAK_")
+            and (value is None or (isinstance(value, str) and value.startswith("${SODBREAK_")))
         }
         assert read_from_shell, "no service reads a SODBREAK_ name from the shell"
         for name in sorted(read_from_shell):

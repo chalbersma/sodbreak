@@ -41,6 +41,7 @@ VIEW_MODULES: tuple[str, ...] = (
     "councils",
     "work",
     "questions",
+    "settings",
 )
 
 

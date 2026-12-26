@@ -19,6 +19,19 @@ $ sodbreak config paths
 The order lets the Helm chart set everything through a ConfigMap and a Secret. It also lets a
 test override one field without a file.
 
+The third source is four files rather than one. Each one reads in turn, and a later file wins.
+
+| File | git | Holds |
+| --- | --- | --- |
+| `config/sodbreak.toml` | tracked | The shipped defaults. No private value. |
+| `sodbreak.toml` | tracked | A project override, at the repository root. |
+| `config/sodbreak.local.toml` | ignored | Your private values. |
+| `sodbreak.local.toml` | ignored | The same, at the repository root. |
+
+The files merge key by key. A `[jira]` table in the last file replaces only the keys it names,
+so the other keys keep the value an earlier file set. `sodbreak config paths` prints the list
+and marks which files exist.
+
 ## Environment variable names
 
 Every variable carries the `SODBREAK_` prefix. A nested key joins its parts with one
@@ -96,6 +109,206 @@ Model provider keys carry no prefix, because pydantic-ai reads them itself. Set
 `sodbreak config show` masks every secret. A set secret renders as `**********` and an unset
 one renders as `null`, so an operator can tell them apart without seeing either.
 
+## Private values
+
+A private value is not a credential, and it still must stay out of a public repository. The
+Jira site names an employer. The JQL query names a board and a workflow. The forge
+coordinates name a repository. None of these is a secret, and all of them leak.
+
+So seven keys stay empty in the tracked file.
+
+| Key | Variable |
+| --- | --- |
+| `jira.url` | `SODBREAK_JIRA_URL` |
+| `jira.project_key` | `SODBREAK_JIRA_PROJECT_KEY` |
+| `jira.jql` | `SODBREAK_JIRA_JQL` |
+| `forge.base_url` | `SODBREAK_FORGE_BASE_URL` |
+| `forge.org` | `SODBREAK_FORGE_ORG` |
+| `forge.repo` | `SODBREAK_FORGE_REPO` |
+| `forge.repo_url` | `SODBREAK_FORGE_REPO_URL` |
+
+Set them in a file git ignores.
+
+```console
+$ cp config/sodbreak.local.toml.example config/sodbreak.local.toml
+$ $EDITOR config/sodbreak.local.toml
+```
+
+A variable beats that file, so a deployment needs no file at all. Prefer the file for the JQL
+query, because a long query with quotes and spaces reads better there than in a shell export.
+
+:::{note}
+The settings denylist cannot cover these keys. `jira.url` is an ordinary string that the
+application prints, renders, and sends to Jira. A secret field reads from the environment
+only, and these fields have to read from a file too. So the guard is a test instead.
+`tests/test_config.py` asserts that the tracked file holds no value for any key above, and
+that git ignores every `local` path the loader reads.
+:::
+
+An empty `jira.url` stops the queue before any request. An empty `jira.jql` does the same, and
+that refusal matters: an empty query matches every issue in the instance. Both messages name
+the file and the variable that fix them.
+
+### What to put in `jira.jql`
+
+The query is the whole gate on what the agent touches. `WorkQueue.refresh` writes every issue
+the query matches into the store, and `next_item` claims the first one with no live lease.
+Nothing filters a second time. So a broad query hands the agent your whole board.
+
+Write it against a state a person sets on purpose.
+
+```toml
+[jira]
+jql = "project = ABC AND status = 'Ready for Agent' ORDER BY priority DESC, created ASC"
+```
+
+Three rules keep it safe.
+
+1. Name one project. `project = ABC` bounds the blast radius to one board.
+2. Name a deliberate state. A status, a label such as `agent-ready`, or an assignee all work.
+   Use one a human has to set. A query over `status = Open` claims everything.
+3. Order it. The queue takes the first free match, so `ORDER BY` is the priority rule.
+
+Start the query narrower than you think you want. One label on one issue proves the loop
+before the board does.
+
+### What to put in `jira.project_key`
+
+Your Jira project key, which is the prefix on the issue keys. `ABC` for `ABC-412`.
+
+:::{warning}
+Nothing reads this value today. It reaches `JiraClient.project_key` and stops there. The JQL
+query selects the work, so the query is the setting that matters. Set the key for the day it
+gets a reader, or leave it blank. It changes no behavior either way.
+:::
+
+### What to put in `jira.cloud`
+
+Leave it out. `looks_like_cloud` reads the host and decides.
+
+| Value | What sodbreak sends |
+| --- | --- |
+| `true` | `SODBREAK_JIRA_USER` and `SODBREAK_JIRA_TOKEN`, as basic authentication. |
+| `false` | `SODBREAK_JIRA_TOKEN`, as a bearer token. |
+| absent | Whatever the host says. |
+
+The guess checks four Atlassian domains: `atlassian.net`, `jira.com`, `jira-dev.com`, and
+`atlassian.com`. It matches a whole label, so `atlassian.net.example.invalid` stays Data
+Center.
+
+Set the value when the guess is wrong. Atlassian Cloud also serves a site from a domain the
+customer owns, and no host test can recognize one. A wrong guess sends the wrong scheme, and
+Cloud answers a bearer token with `403 Failed to parse Connect Session Auth Token`. So every
+401 and 403 from Jira carries one sentence that names the scheme sodbreak sent and this
+setting.
+
+```console
+$ curl -s https://your-site.example.com/rest/api/2/serverInfo | grep deploymentType
+```
+
+That endpoint needs no credential, and `deploymentType` is the authoritative answer. The
+client does not call it, because a probe would put one network round trip in front of every
+command.
+
+Cloud takes an API token from
+[id.atlassian.com](https://id.atlassian.com/manage-profile/security/api-tokens). A classic
+token starts `ATATT`, and a scoped token starts `ATCTT`. Both reach the site host. Only a
+scoped token reaches `api.atlassian.com/ex/jira/<cloudId>/`, which sodbreak never calls.
+
+## The forge
+
+### What to put in `forge.kind`
+
+Two values work, and the spelling is lower case and exact.
+
+| Value | Covers |
+| --- | --- |
+| `github` | github.com and GitHub Enterprise Server, through `forge.base_url`. |
+| `bitbucket` | Bitbucket Cloud and Bitbucket Data Center, through `forge.base_url`. |
+
+`bitbucket` is one value for two products on purpose. `BitbucketForge.cloud` reads
+`forge.base_url` and picks the dialect. An empty base URL means Cloud, because Data Center
+always has a host name of its own. The paths, the request body, and the response field names
+differ between the two, and nothing else does.
+
+:::{warning}
+`forge.kind` is a plain string rather than an enum, so a typo loads without a complaint. The
+failure arrives later, when `forge_for` raises `forge.kind is 'githib'. Known kinds:
+bitbucket, github`. Run `sodbreak config show` to read back what the process resolved.
+
+`.envrc.example` keeps the `SODBREAK_FORGE_KIND` line commented out for the same reason. The
+field defaults to `github`, and an empty export beats a default, so a blank line there would
+reach `forge_for` as `''`.
+:::
+
+### What to put in `forge.base_url` and `forge.org`
+
+`forge.org` carries a different thing on each Bitbucket product. Two layers read it, and a
+wrong value fails at the clone rather than at the API call.
+
+| Setting | Bitbucket Cloud | Bitbucket Data Center |
+| --- | --- | --- |
+| `forge.base_url` | Leave it empty. | The site, such as `https://git.example.com`. |
+| `forge.org` | The workspace id, from the URL. | The project key, normally upper case. |
+| API root | `https://api.bitbucket.org` | `<base_url>/rest/api/1.0` |
+| Clone URL | `https://bitbucket.org/<org>/<repo>.git` | `<base_url>/scm/<org>/<repo>.git` |
+
+Cloud serves two host names. `api.bitbucket.org` serves the API, and `bitbucket.org` serves
+git and the web site. So a Cloud `forge.base_url` is a site name rather than an API root, and
+`BitbucketForge` ignores it. Either spelling means Cloud, and both reach the API root above.
+
+Data Center serves git under `/scm/<project>/<repo>.git`. GitHub and Bitbucket Cloud both
+serve it at the root. `repo_url_for` adds the prefix for Data Center alone.
+
+:::{tip}
+Set `forge.repo_url` to override the whole clone URL. An SSH URL and a local path both work,
+and neither takes a credential helper. This is the escape hatch for a forge with a path
+layout the table above does not cover.
+:::
+
+GitHub Enterprise Server needs one setting too. Set `forge.base_url` to the API root, which
+is `https://<host>/api/v3`. That product serves git at the root instead, so `repo_url_for`
+drops the `/api/v3` path again and clones `https://<host>/<org>/<repo>.git`.
+
+### How to add a forge token
+
+Both tokens are secrets, so both read from the environment only.
+
+```bash
+export SODBREAK_GITHUB_TOKEN=
+export SODBREAK_BITBUCKET_TOKEN=
+```
+
+Put the value in `.envrc` and run `direnv allow`. Set the one that matches `forge.kind`.
+`WorkspaceManager.from_settings` reads `bitbucket_token` when the kind is `bitbucket`, and
+`github_token` otherwise. The `worker` service in `compose.yaml` forwards both names, so a
+restart picks up a new value. The `web` service forwards neither, because the dashboard
+opens no pull request.
+
+The token needs rights to push a branch and to open a pull request. It must not need merge
+rights. A human reviews and merges every pull request sodbreak opens.
+
+Three kinds of Bitbucket credential exist, and two work.
+
+| Credential | Works | Note |
+| --- | --- | --- |
+| Data Center HTTP access token | yes | Create it on the repository or the project. |
+| Bitbucket Cloud API token | yes | Replaces the app password. |
+| Bitbucket Cloud app password | no | It needs basic authentication, which this sends no path for. |
+
+`BitbucketForge` sends `Authorization: Bearer <token>`, which is why an app password fails.
+`possible_todo.md` records that gap.
+
+:::{note}
+A token reaches git a second way, and it needs no extra setting. `WorkspaceManager` clones
+and pushes over HTTPS through a credential helper, which reads the token from the process
+environment. The token never enters a URL, an argument, or `.git/config`.
+
+The user name beside it comes from `forge.kind`. Bitbucket wants `x-token-auth` and GitHub
+wants `x-access-token`, and Bitbucket Cloud refuses an access token under any other name. So
+leave `forge.git_username` empty. Set it only for a forge sodbreak never heard of.
+:::
+
 ## Models
 
 One table holds every model name. Council code names a role and never a model, so one edit
@@ -114,11 +327,30 @@ pydantic-ai resolves the prefix itself. `anthropic:` reaches Claude. `fireworks:
 Fireworks AI. `litellm:` reaches a self hosted LiteLLM gateway over HTTP, and it needs no
 Python package. A test uses `test`, which selects `TestModel` and makes no network call.
 
+A variable overrides one role for one run. The name is `SODBREAK_MODELS__` plus the role, such
+as `SODBREAK_MODELS__actor=test`. Five role names hold a dot, and bash refuses to export a
+variable name with a dot in it. Use `env` for those.
+
+```console
+$ env 'SODBREAK_MODELS__councilor.fast=test' sodbreak llm roles
+```
+
+Read back what the process resolved with one command.
+
+```console
+$ make list-set-models
+```
+
+It prints the files the loader found, every role with the model and the backend it reaches,
+and the credential state of each backend. It exits non-zero when a backend cannot start.
+[The running locally page](running-locally.md) covers the container, which resolves its own
+values.
+
 ## Providers
 
 `sodbreak` ships five backends. Run `sodbreak llm list` to read them, along with the variable
 behind each credential. The `[providers]` table reaches a sixth. It is optional, and it is
-empty by default.
+empty by default. [The settings page](web.md) shows the same table in a browser.
 
 Two kinds exist, and `kind` picks between them.
 

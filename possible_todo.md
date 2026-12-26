@@ -91,6 +91,30 @@ The hook blocks a commit, and `tests/test_gitleaks_config.py` proves it. Three l
   `--no-verify` skips it. The CI job catches it on the next push, which is after the fact. A
   forge side push rule is the only control that cannot be skipped, and it waits on phase 7.
 
+## Private configuration values
+
+The Jira site, the project key, the JQL query, and the forge coordinates stay out of the
+tracked configuration file. `config/sodbreak.local.toml` holds them, git ignores that name, and
+`tests/test_config.py` fails if a value lands in the tracked file. Four limits remain.
+
+- The guard test reads `config/sodbreak.toml` alone. A private value in another tracked file
+  leaks the same way. A docs page, a target example, or a test fixture would all pass. gitleaks
+  does not look for a Jira hostname either, because a hostname is not a credential. A custom
+  rule for `atlassian.net`, with this repository's own `your-site` example allowlisted, would
+  close that gap. Measure the false positive rate first.
+- `sodbreak config show` prints every private value in full. That is correct, because the
+  command exists to answer what the process resolved, and these are not secrets. It does mean
+  the output is not safe to paste into an issue. The command masks a secret and says so. It
+  does not mark a private value, and a `--redact-private` flag would.
+- The Settings page renders the resolved configuration, so it shows the Jira site and the forge
+  coordinates. The page carries no authentication, and `sodbreak serve` binds the loopback
+  address by default. A deployment that publishes the dashboard publishes those values. The
+  `api-authn-authz` target scores the authentication work, and that work covers this page too.
+- The two `local` paths read after the two tracked paths, and nothing stops a person from
+  putting a private value in `sodbreak.toml` at the repository root. That file is tracked and it
+  is not in the guard test, because the repository does not ship one. Add it to the test on the
+  day someone creates it.
+
 ## Targets and the golden set
 
 Two honest limits in the phase 3 work. Both are worth fixing, and neither blocks a council.
@@ -241,12 +265,13 @@ Work worth doing, then notes from the phase 6 build.
   browser, so a script cannot confirm a maturity proposal. A token authenticated `POST` would
   fix that, and it needs an authentication design first. The `api-authn-authz` target scores
   that work, so the target is the specification.
-- Add a Settings page that reads the resolved configuration. The `[providers]` section lands
-  the configuration half of that work. A page would show which backends a process resolved,
-  which variables are set, and what `sodbreak llm check` reports, without a shell. It reads
-  and writes nothing, because a write path needs the token authentication above. A write path
-  also needs a decision this project has not made: a configuration file in git is the record,
-  so a page that edits one has to either write the file or hold a second source of truth.
+- Add a write path to the Settings page. The page reads the resolved configuration today at
+  `/settings/`, and it writes nothing. A write needs the token authentication above. It also
+  needs a decision this project has not made: a configuration file in git is the record, so
+  a page that edits one has to either write that file or hold a second source of truth.
+- Record the path that `sodbreak serve --config PATH` read. The flag resolves the settings
+  before `create_app` runs, and nothing keeps the path. So the Settings page lists the
+  default candidates and says it cannot see the flag. One field on `Settings` would fix it.
 - Vendor htmx, or name a URL and a hash. `web.htmx_url` and `web.htmx_integrity` default to
   empty, so no page loads a script and the council transcript does not refresh itself. A
   deployment sets `SODBREAK_WEB_HTMX_URL` and `SODBREAK_WEB_HTMX_INTEGRITY`, or it drops the
@@ -309,6 +334,10 @@ Work worth doing, then notes from the phase 6 build.
 - Give `BitbucketForge` basic authentication for Bitbucket Cloud. It sends a bearer token
   today, and a Cloud app password needs `Authorization: Basic` with the account name. A Data
   Center personal access token does work as a bearer token, so the two paths differ.
+- Make `forge.kind` a `StrEnum` rather than a plain string. A typo loads without a complaint
+  today, and `forge_for` raises much later. An enum would refuse it at load time, which is
+  where a configuration error belongs. `sodbreak.forges.workspace.GIT_USERNAMES` and the
+  `forge_for` dispatch table would then key on one type rather than on two string literals.
 - Move the Jira search to `/rest/api/3/search/jql`. Jira Cloud has deprecated the offset based
   `/search` endpoint, and `atlassian-python-api` still calls it. The Data Center paging path
   sodbreak uses has the longer life of the two, so this is not urgent.
@@ -380,3 +409,28 @@ Work worth doing, then notes from the phase 6 build.
   fix freezes the clock at `SEEDED_NOW` for that module. A fixed future date in any other
   fixture holds the same trap, and it fails on a date rather than on a change. Add a CI job
   that runs the suite under a clock set a year ahead, so the next one shows up early.
+- Probe `/rest/api/2/serverInfo` once, and cache the answer. `looks_like_cloud` reads the
+  host against four Atlassian domains, and that is a guess. Atlassian Cloud also serves a
+  site from a domain the customer owns, so the guess fails on a real deployment and
+  `jira.cloud` is the repair. `GET /rest/api/2/serverInfo` reports `deploymentType` and needs
+  no credential, so it is the authoritative answer. The client makes no request today,
+  because a probe inside `ensure_api` would put one network round trip in front of every
+  command. Two shapes work. Probe only after a 401 or a 403, and name the real product in the
+  error. Or add `sodbreak config check-jira`, which probes on demand and prints the setting
+  to write.
+- Price a Fireworks run. `genai-prices` knows the `fireworks` provider and holds no model
+  entry for it, so `price_for` returns `None` for every Fireworks model. A caller reads
+  `None` as zero. The shipped `[models]` table names Fireworks for all seven roles, so
+  `budget.max_cycle_usd` guards nothing today and a cost report reads zero. Three fixes
+  exist. Send the model entries upstream to `genai-prices`. Or add a `[prices]` table that
+  supplies a rate per model and falls back to it. Or refuse at preflight when a configured
+  model carries no price and `max_cycle_usd` is set, which turns a silent zero into a
+  message. A router model such as `fireworks:auto` cannot be priced at all, because the
+  route changes per turn, so the third fix has to allow an opt out.
+- Catch a broken TOML file at the dispatcher. A duplicate table raises
+  `tomllib.TOMLDecodeError` inside `pydantic_settings`, and 40 lines of stack reach the
+  terminal. The message at the bottom is good: `Cannot declare ('models',) twice (at line
+  218, column 8)`. It names no file, and a person who sees the stack does not read that far.
+  Four TOML files load, so the file name matters. The open entry above covers a pydantic
+  `ValidationError` at the same seam. Widen it to `TOMLDecodeError`, and name the file the
+  loader was reading.

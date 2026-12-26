@@ -167,8 +167,33 @@ services:
       # Set it in `.envrc` to keep a session across a restart. Note that `:-` sends an empty
       # string rather than nothing, so `web/app.py` treats a blank value as absent.
       SODBREAK_WEB_SECRET_KEY: ${SODBREAK_WEB_SECRET_KEY:-}
+      # The private values, so the Settings page reports what the stack resolved. Each name
+      # carries no value, which passes the variable through when your shell sets it. See the
+      # note on the worker for why `${NAME:-}` would be wrong here.
+      #
+      # No Jira credential appears below, and that is deliberate. `create_app` builds its
+      # `FeedbackChannel` with no client, so the web process never calls Jira. A human answer
+      # lands in the record store, and the worker posts it on its next poll. So the dashboard
+      # needs the site to display it and needs no token to use it. The Settings page therefore
+      # reports `jira_token` as null here even when your shell holds one.
+      SODBREAK_JIRA_URL:
+      SODBREAK_JIRA_PROJECT_KEY:
+      SODBREAK_JIRA_JQL:
+      SODBREAK_FORGE_KIND:
+      SODBREAK_FORGE_ORG:
+      SODBREAK_FORGE_REPO:
+      SODBREAK_FORGE_BASE_URL:
+      SODBREAK_FORGE_REPO_URL:
     ports:
       - "127.0.0.1:8000:8000"
+    volumes:
+      # The image bakes `config/` at build time, so an edit used to need a rebuild. This
+      # mount makes the running container read the files on disk instead.
+      #
+      # It also carries `config/sodbreak.local.toml`, which holds the Jira site and the forge
+      # coordinates. `.dockerignore` keeps that file out of every image, because an image can
+      # be pushed. A read only mount reaches the container and nothing else.
+      - ./config:/app/config:ro
     restart: unless-stopped
 
   # -------------------------------------------------------------------------------------
@@ -212,24 +237,44 @@ services:
       # read the same way. See the note above.
       SODBREAK_FORGE_MIRROR_ROOT: ${PWD}/var/mirrors
       SODBREAK_FORGE_WORKTREE_ROOT: ${PWD}/var/worktrees
-      # Every credential below comes from your shell, which direnv fills from .envrc.
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      FIREWORKS_API_KEY: ${FIREWORKS_API_KEY:-}
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
-      OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}
-      LITELLM_API_BASE: ${LITELLM_API_BASE:-}
-      LITELLM_API_KEY: ${LITELLM_API_KEY:-}
-      SODBREAK_JIRA_URL: ${SODBREAK_JIRA_URL:-}
-      SODBREAK_JIRA_USER: ${SODBREAK_JIRA_USER:-}
-      SODBREAK_JIRA_TOKEN: ${SODBREAK_JIRA_TOKEN:-}
-      SODBREAK_FORGE_KIND: ${SODBREAK_FORGE_KIND:-github}
-      SODBREAK_FORGE_ORG: ${SODBREAK_FORGE_ORG:-}
-      SODBREAK_FORGE_REPO: ${SODBREAK_FORGE_REPO:-}
-      SODBREAK_FORGE_REPO_URL: ${SODBREAK_FORGE_REPO_URL:-}
-      SODBREAK_GITHUB_TOKEN: ${SODBREAK_GITHUB_TOKEN:-}
-      SODBREAK_BITBUCKET_TOKEN: ${SODBREAK_BITBUCKET_TOKEN:-}
+      # Every name below reads your shell, which direnv fills from .envrc. Each one carries
+      # no value on purpose. That form passes the variable through when your shell sets it,
+      # and leaves it unset in the container when your shell does not.
+      #
+      # The `${NAME:-}` form would be wrong here. It sends an empty string rather than
+      # nothing, and an empty string beats the mounted configuration file. A Jira site in
+      # config/sodbreak.local.toml would then lose to a variable you never set, and the
+      # worker would refuse to start for a reason no file explains.
+      ANTHROPIC_API_KEY:
+      FIREWORKS_API_KEY:
+      OLLAMA_BASE_URL:
+      OLLAMA_API_KEY:
+      LITELLM_API_BASE:
+      LITELLM_API_KEY:
+      # The site, the project key, and the query are private rather than secret. The tracked
+      # configuration file leaves all three blank, because this repository is public. Set
+      # them in config/sodbreak.local.toml, which the mount below carries. Export one to
+      # override that file for a single run.
+      SODBREAK_JIRA_URL:
+      SODBREAK_JIRA_PROJECT_KEY:
+      SODBREAK_JIRA_JQL:
+      SODBREAK_JIRA_USER:
+      SODBREAK_JIRA_TOKEN:
+      SODBREAK_FORGE_KIND:
+      SODBREAK_FORGE_ORG:
+      SODBREAK_FORGE_REPO:
+      # Bitbucket Data Center needs its base URL. Cloud and GitHub derive one from the kind.
+      SODBREAK_FORGE_BASE_URL:
+      SODBREAK_FORGE_REPO_URL:
+      SODBREAK_GITHUB_TOKEN:
+      SODBREAK_BITBUCKET_TOKEN:
     volumes:
       - ${PWD}/var:${PWD}/var
+      # The worker runs with `working_dir: ${PWD}`, so it reads a relative configuration path
+      # against that directory rather than against /app. Without this mount the worker found
+      # no file at all and ran on the model defaults alone. The mount is read only, and it
+      # carries config/sodbreak.local.toml to the container without baking it into an image.
+      - ${PWD}/config:${PWD}/config:ro
       - /var/run/docker.sock:/var/run/docker.sock
     # Three tries, then stop. `unless-stopped` here produces a log loop, because a worker
     # with no Jira site refuses to start and exits 2. That refusal is correct, and the stack

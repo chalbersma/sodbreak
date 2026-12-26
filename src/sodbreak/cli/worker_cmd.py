@@ -238,14 +238,21 @@ def run(args: argparse.Namespace) -> int:
         worker.poll_seconds = args.poll_seconds
 
     max_cycles = args.max_cycles if args.max_cycles is not None else settings.worker.max_cycles
-    report = asyncio.run(
-        worker.run(
-            max_cycles=max_cycles,
-            max_polls=args.max_polls,
-            stop_when_idle=args.once,
-            jql=args.jql,
+    try:
+        report = asyncio.run(
+            worker.run(
+                max_cycles=max_cycles,
+                max_polls=args.max_polls,
+                stop_when_idle=args.once,
+                jql=args.jql,
+            )
         )
-    )
+    except (ForgeError, GitError, JiraError) as exc:
+        # The first poll reaches Jira, and a wrong credential or a wrong product guess fails
+        # there rather than in the setup above. That is a configuration problem, so it prints
+        # one line and exits 2. A traceback would name requests rather than the setting.
+        print(f"worker error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
     _print_report(report)
     if report.failed:
         return EXIT_POLICY

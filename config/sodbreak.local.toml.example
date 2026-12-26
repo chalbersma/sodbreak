@@ -1,0 +1,92 @@
+# A private configuration value belongs here. Copy this file to config/sodbreak.local.toml
+# and fill it in. git ignores that name, so nothing below reaches a public repository.
+#
+#     cp config/sodbreak.local.toml.example config/sodbreak.local.toml
+#
+# Four files supply defaults, in increasing order of precedence.
+#
+#     config/sodbreak.toml          tracked, public, holds no private value
+#     sodbreak.toml                 tracked
+#     config/sodbreak.local.toml    git ignored, this file
+#     sodbreak.local.toml           git ignored
+#
+# A SODBREAK_ variable beats every file, so a deployment needs no file at all. The files
+# merge key by key, so a section below replaces only the keys it names.
+#
+# A credential must not appear here. sodbreak drops a secret key from any TOML file, so one
+# written below has no effect. Put a credential in .envrc, which direnv reads. See
+# .envrc.example for the list.
+#
+# Private is not the same as secret. The two values differ in who must not read them, not in
+# how sodbreak loads them. A JQL query is a long string with quotes and spaces, so a file
+# holds it better than a shell export does.
+
+[jira]
+# The site. sodbreak reads the product from the host, and it checks four Atlassian domains:
+# atlassian.net, jira.com, jira-dev.com, and atlassian.com.
+url = "https://your-site.atlassian.net"
+
+# Which product the site serves. Leave it out to let the host decide.
+#
+# Set it when the guess is wrong. Atlassian Cloud also serves a site from a domain the
+# customer owns, and no host test can recognize one. A wrong guess sends the wrong scheme,
+# and the 401 or the 403 then reads like a bad credential.
+#
+#   true    Cloud. sodbreak sends SODBREAK_JIRA_USER and SODBREAK_JIRA_TOKEN as basic
+#           authentication. The token comes from id.atlassian.com, and a classic token
+#           starts ATATT.
+#   false   Data Center. sodbreak sends SODBREAK_JIRA_TOKEN as a bearer token.
+#
+# cloud = true
+
+# Your Jira project key, which is the prefix on the issue keys. SOD for SOD-412.
+#
+# Nothing reads this value today. It reaches JiraClient.project_key and stops there. The
+# query below selects the work. So this key changes no behavior, and it is here for the day
+# it gets a reader.
+project_key = "SOD"
+
+# The work queue. This is the whole gate on what the agent touches. WorkQueue.refresh writes
+# every matched issue into the store, and next_item claims the first one with no live lease.
+# Nothing filters a second time, so a broad query hands the agent your whole board.
+#
+# Three rules keep it safe.
+#
+#   1. Name one project. That bounds the blast radius to one board.
+#   2. Name a state a person sets on purpose. A status, a label, or an assignee all work.
+#      A query over `status = Open` claims everything.
+#   3. Order it. The queue takes the first free match, so ORDER BY is the priority rule.
+#
+# Start narrower than you think you want. One label on one issue proves the loop.
+jql = "project = SOD AND status = 'Ready for Agent' ORDER BY priority DESC, created ASC"
+
+[forge]
+# Two values work: github or bitbucket. The spelling is lower case and exact, because
+# nothing normalizes it. A typo loads fine here and raises later in forge_for.
+#
+# bitbucket covers Cloud and Data Center both. The base URL below picks between them.
+kind = "github"
+
+# The API root. Empty reaches github.com or Bitbucket Cloud, which is the common case.
+#
+#   github, Enterprise Server     https://git.example.com/api/v3
+#   bitbucket, Data Center        https://git.example.com
+#   bitbucket, Cloud              leave it empty
+#
+# Leave it empty for Bitbucket Cloud even though bitbucket.org exists. Cloud serves its API
+# from api.bitbucket.org and its git from bitbucket.org, so one value cannot name both.
+# sodbreak reads either spelling as Cloud and ignores the host.
+base_url = ""
+
+# The owner. This field carries a different thing on each Bitbucket product.
+#
+#   github                        the owner, a user or an organization
+#   bitbucket, Cloud              the workspace id, as the web URL spells it
+#   bitbucket, Data Center        the project key, normally upper case
+#
+# Data Center then serves git from /scm/<project>/<repo>.git, and sodbreak adds that prefix.
+org = "your-org"
+repo = "your-repo"
+# What git clones. Empty derives an HTTPS URL from the kind, the org, and the repo. A test
+# points this at a scratch repository on disk.
+repo_url = ""

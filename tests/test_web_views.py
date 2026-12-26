@@ -62,7 +62,19 @@ PAGES = (
     f"/work/{ISSUE_KEY}",
     "/questions/",
     f"/questions/{ISSUE_KEY}/{OPEN_QUESTION_ID}",
+    "/settings/",
 )
+
+#: One complete ``[providers]`` entry, used by the settings tests.
+VLLM = {
+    "kind": "openai-compatible",
+    "base_url": "http://vllm.internal:8000/v1",
+    "model": "vllm:qwen3-coder-30b",
+}
+
+#: A value no provider would accept. It stands in for a key, so a test can assert that the
+#: page never carries it.
+FAKE_KEY = "not-a-real-testing-credential"
 
 
 @pytest.fixture(autouse=True)
@@ -556,6 +568,196 @@ class TestAnswerAQuestion:
             follow_redirects=True,
         )
         assert "the answer is recorded" in response.text
+
+
+class TestSettings:
+    """Cover the settings page.
+
+    The page reads the resolved configuration and writes nothing. So the tests assert on
+    what it shows, and one test asserts on what it must never show.
+    """
+
+    def test_it_names_every_shipped_backend(self, client: FlaskClient) -> None:
+        """A new registry entry has to appear with no edit to the page."""
+        from sodbreak.llm.providers import PROVIDERS
+
+        body = page(client, "/settings/")
+        for name, spec in PROVIDERS.items():
+            assert name in body
+            assert spec.model in body
+
+    def test_it_never_renders_a_credential(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A key on the page would leak to anyone who opens it.
+
+        The web UI holds no authentication today, so this is the test that matters most.
+        The page states the variable name and the resolved state, and never the value.
+
+        :param records: The record store.
+        :param blobs: The blob store.
+        :param registry: The target library.
+        :param no_config_file: Keeps a developer's own config file out of the test.
+        :param monkeypatch: The pytest environment patcher.
+        """
+        monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_KEY)
+        seed(records, blobs)
+        body = page(make_app(records, blobs, registry).test_client(), "/settings/")
+        assert FAKE_KEY not in body
+        assert "ANTHROPIC_API_KEY" in body
+        assert "secret" in body
+
+    def test_an_unset_credential_reads_unset(self, client: FlaskClient) -> None:
+        """An operator looking at a stuck loop needs the reason, not only the state."""
+        body = page(client, "/settings/")
+        assert "unset" in body
+        assert "ANTHROPIC_API_KEY" in body
+
+    def test_a_configured_backend_appears(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """A ``[providers]`` entry has to show beside the shipped backends.
+
+        :param records: The record store.
+        :param blobs: The blob store.
+        :param registry: The target library.
+        :param no_config_file: Keeps a developer's own config file out of the test.
+        """
+        seed(records, blobs)
+        app = make_app(records, blobs, registry, providers={"vllm": VLLM})
+        body = page(app.test_client(), "/settings/")
+        assert "vllm:qwen3-coder-30b" in body
+        assert "configured, openai-compatible" in body
+        assert "VLLM_BASE_URL" in body
+
+    def test_an_adjusted_backend_says_so(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """An adjusted entry reads the same as the shipped one apart from one value.
+
+        Without the marker an operator cannot tell a setting that took effect from one
+        that did nothing.
+
+        :param records: The record store.
+        :param blobs: The blob store.
+        :param registry: The target library.
+        :param no_config_file: Keeps a developer's own config file out of the test.
+        """
+        seed(records, blobs)
+        app = make_app(
+            records,
+            blobs,
+            registry,
+            providers={"ollama": {"base_url": "http://gpu-box.internal:11434/v1"}},
+        )
+        body = page(app.test_client(), "/settings/")
+        assert "adjusted by [providers.ollama]" in body
+        assert "http://gpu-box.internal:11434/v1" in body
+
+    def test_it_maps_a_role_to_its_backend(self, client: FlaskClient) -> None:
+        """Council code names a role, so the page has to resolve the role to a backend."""
+        body = page(client, "/settings/")
+        assert "councilor.fast" in body
+        assert "fireworks" in body
+
+    def test_a_role_on_an_unknown_prefix_says_so(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """pydantic-ai reads more prefixes than sodbreak declares.
+
+        So the page makes no claim about a prefix the registry does not hold. It reports
+        that rather than raising, because a page that raises reaches a person as a 500.
+
+        :param records: The record store.
+        :param blobs: The blob store.
+        :param registry: The target library.
+        :param no_config_file: Keeps a developer's own config file out of the test.
+        """
+        seed(records, blobs)
+        app = make_app(records, blobs, registry, models={"councilor.fast": "groq:llama"})
+        body = page(app.test_client(), "/settings/")
+        assert "not in the registry" in body
+
+    def test_it_reports_a_missing_configuration_file(self, client: FlaskClient) -> None:
+        """A value that surprises a reader usually comes from a file they forgot."""
+        body = page(client, "/settings/")
+        assert "config/sodbreak.toml" in body
+        assert "missing" in body
+
+    def test_it_reports_a_configuration_file_it_found(
+        self,
+        client: FlaskClient,
+        no_config_file: Any,
+    ) -> None:
+        """The page reads the real filesystem, so a present file has to read as found.
+
+        :param client: The client over the seeded application.
+        :param no_config_file: The temporary working directory the loader searches.
+        """
+        (no_config_file / "sodbreak.toml").write_text("[project]\n", encoding="utf-8")
+        assert "found" in page(client, "/settings/")
+
+    def test_the_configuration_block_masks_a_secret(self, client: FlaskClient) -> None:
+        """``Settings.redacted`` supplies the block, and this test proves it was used."""
+        body = page(client, "/settings/")
+        assert "a key for the tests" not in body
+        assert "**********" in body
+
+    @pytest.mark.parametrize(
+        ("required", "resolved", "state"),
+        [
+            (True, True, "pass"),
+            (True, False, "fail"),
+            (False, False, "none"),
+            (False, True, "pass"),
+        ],
+    )
+    def test_an_unset_optional_value_is_not_a_fault(
+        self,
+        required: bool,
+        resolved: bool,
+        state: str,
+    ) -> None:
+        """The row state has three values, and the middle one carries the point.
+
+        Every backend ships an optional value. A row per unset optional value marked as a
+        failure would outnumber the real failure and bury it.
+
+        :param required: Whether a run needs the value.
+        :param resolved: Whether the check found the value.
+        :param state: The state the row must carry.
+        """
+        from sodbreak.llm.providers import ProviderArg
+        from sodbreak.web.views import settings as settings_view
+
+        arg = ProviderArg(flag="--thing", env_var="THING", required=required)
+        present = ("--thing",) if resolved else ()
+        assert settings_view._argument(arg, present)["state"] == state
+
+    def test_a_secret_renders_no_default(self) -> None:
+        """A default on a secret would mean a credential reached a file this repo tracks."""
+        from sodbreak.llm.providers import ProviderArg
+        from sodbreak.web.views import settings as settings_view
+
+        arg = ProviderArg(flag="--key", env_var="KEY", default="sk-whatever", secret=True)
+        assert settings_view._argument(arg, ())["default"] == ""
 
 
 class TestCsrf:

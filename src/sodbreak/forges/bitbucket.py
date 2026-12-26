@@ -12,9 +12,17 @@ does.
 | Body field | ``description`` | ``description`` |
 | Comment body | ``content.raw`` | ``text`` |
 | Web URL | ``links.html.href`` | ``links.self[0].href`` |
+| Draft | not supported | ``draft`` in the body |
 
-:attr:`BitbucketForge.cloud` picks the dialect. An empty ``forge.base_url`` means Cloud,
-because Data Center always has a host name of its own.
+:attr:`BitbucketForge.cloud` picks the dialect, through
+:func:`~sodbreak.forges.base.bitbucket_cloud`. An empty ``forge.base_url`` means Cloud,
+because Data Center always has a host name of its own. A base URL naming ``bitbucket.org``
+means Cloud too. That name serves git and the web site rather than the API, so this module
+sends every Cloud request to :data:`CLOUD_ROOT` and ignores the configured host.
+
+``forge.org`` carries a different thing on each product. Cloud wants the workspace id, and
+Data Center wants the project key. :func:`~sodbreak.forges.workspace.repo_url_for` reads
+the same field, and Data Center serves git from ``/scm/<project>``.
 
 One note on the credential. This module sends a bearer token, which suits a Data Center
 HTTP access token and a Bitbucket Cloud API token. A Cloud app password needs basic
@@ -29,9 +37,11 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from sodbreak.forges.base import (
+    TOKEN_VARIABLES,
     PullRequest,
     PullRequestRequest,
     RepoRef,
+    bitbucket_cloud,
     guard_branch,
     token_value,
 )
@@ -66,12 +76,23 @@ class BitbucketForge:
     client: httpx.AsyncClient | None = None
 
     def __post_init__(self) -> None:
-        """Build the JSON client with the authorization header in place."""
+        """Build the JSON client with the authorization header in place.
+
+        Cloud always talks to :data:`CLOUD_ROOT`, even when ``forge.base_url`` names
+        ``bitbucket.org``. That name serves git and the web site, and it serves no API. So
+        a configured Cloud host is a site name rather than an API root, and honoring it
+        would send every ``/2.0/`` path to a web server.
+
+        :raises ForgeAuthError: No Bitbucket token is configured, or the configured one is
+            empty. The message names :data:`~sodbreak.forges.base.TOKEN_VARIABLES`, because
+            a GitHub token in the environment produces the identical symptom.
+        """
+        token = token_value(self.token, variable=TOKEN_VARIABLES[self.kind])
         self.http = JsonClient(
-            base_url=self.ref.base_url or CLOUD_ROOT,
+            base_url=CLOUD_ROOT if self.cloud else self.ref.base_url,
             headers={
                 "Accept": "application/json",
-                "Authorization": f"Bearer {token_value(self.token)}",
+                "Authorization": f"Bearer {token}",
             },
             client=self.client,
         )
@@ -104,7 +125,7 @@ class BitbucketForge:
 
         :returns: True for Bitbucket Cloud. False for Data Center.
         """
-        return not self.ref.base_url or CLOUD_ROOT in self.ref.base_url
+        return bitbucket_cloud(self.ref.base_url)
 
     def _pull_requests_path(self, suffix: str = "") -> str:
         """Build the pull request collection path for this product.
@@ -144,6 +165,7 @@ class BitbucketForge:
             state=state,
             source_branch=(payload.get("fromRef") or {}).get("displayId", ""),
             target_branch=(payload.get("toRef") or {}).get("displayId", ""),
+            draft=bool(payload.get("draft", False)),
         )
 
     def _open_payload(self, request: PullRequestRequest) -> dict[str, Any]:
@@ -162,6 +184,7 @@ class BitbucketForge:
         return {
             "title": request.title,
             "description": request.body,
+            "draft": request.draft,
             "fromRef": {"id": f"refs/heads/{request.source_branch}"},
             "toRef": {"id": f"refs/heads/{request.target_branch}"},
         }

@@ -10,6 +10,11 @@
 *.pem
 *.key
 
+# A private configuration value, such as the Jira site or the forge organization. The image
+# must not carry one, because an image can be pushed. The compose file mounts `config/` read
+# only instead, so the container reads the file at run time and nothing is baked in.
+*.local.toml
+
 # Runtime state. The compose file mounts these instead.
 var/
 data/
