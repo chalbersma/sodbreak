@@ -97,12 +97,18 @@ test run, and `make secrets` fails on a clean tree.
 
 Excluding bytecode loses no coverage. `.gitignore` covers `__pycache__/`, so a `.pyc` cannot
 reach a commit, and the `gitleaks git` pass in `make secrets` reads the history anyway.
+
+`var/` belongs here for the same reason, and it is the loudest of the group. The worker clones
+a target repository into `var/mirrors` and `var/worktrees`, so that tree holds somebody else's
+code and somebody else's findings. One worker run produced 70 of them, which buried every real
+result in the output. `.gitignore` covers `var/`, so nothing under it can reach a commit.
 """
 paths = [
   '''uv\.lock$''',
-  '''mise\..*\.lock$''',
+  '''mise.*\.lock$''',
   '''docs/_build/''',
   '''\.venv/''',
   '''__pycache__/''',
   '''\.pyc$''',
+  '''^var/''',
 ]

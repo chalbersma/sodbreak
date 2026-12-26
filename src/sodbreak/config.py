@@ -375,7 +375,16 @@ class ActSettings(BaseModel):
     )
     permissions_mode: PermissionsMode = PermissionsMode.AUTO
     shell_timeout: float = Field(default=120.0, gt=0.0)
-    container_image: str = "python:3.14-slim-trixie"
+    container_image: str = Field(
+        default="sodbreak-sandbox:local",
+        description=(
+            "The image the Act sandbox runs. Build it with `make sandbox-build`, which is "
+            "the `sandbox` target in docker/Dockerfile. Every name in allowed_commands has "
+            "to resolve inside it. A stock image such as python:3.14-slim-trixie provides "
+            "python alone, and the agent then fails every plan step that asks it to run the "
+            "tests."
+        ),
+    )
     working_dir: str = "/work"
     sub_agents: bool = Field(
         default=False,

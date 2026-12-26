@@ -12,6 +12,8 @@ written as a literal would reach git, which is the one failure the project refus
 
 from __future__ import annotations
 
+import re
+import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +21,7 @@ import pytest
 import yaml
 
 from sodbreak.config import Settings, single_underscore_aliases
+from sodbreak.llm.providers import PROVIDERS
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -26,8 +29,14 @@ if TYPE_CHECKING:
 #: The repository root. The compose file and the Dockerfile both sit against it.
 ROOT = Path(__file__).resolve().parent.parent
 
-#: Every service the stack runs.
-SERVICES = ("dynamodb", "seaweedfs", "storage-init", "web", "worker")
+#: Every service the stack runs. ``sandbox`` is the odd one: it builds an image and runs
+#: nothing, because the worker starts a container from that image per Act run.
+SERVICES = ("dynamodb", "seaweedfs", "storage-init", "web", "worker", "sandbox")
+
+#: The two commands the Act allowlist names that no image installs. The target repository
+#: supplies both through ``uv run``, which is what a developer on a uv project does. A pinned
+#: copy in the sandbox image would shadow the version the target repository locked.
+FROM_TARGET_REPO = frozenset({"pytest", "ruff"})
 
 #: The services that reach the stores through boto3.
 CLIENTS = ("storage-init", "web", "worker")
@@ -40,6 +49,7 @@ CREDENTIALS = (
     "FIREWORKS_API_KEY",
     "OLLAMA_API_KEY",
     "LITELLM_API_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK",
     "SODBREAK_JIRA_TOKEN",
     "SODBREAK_GITHUB_TOKEN",
     "SODBREAK_BITBUCKET_TOKEN",
@@ -60,6 +70,11 @@ PRIVATE_NAMES = (
     "SODBREAK_FORGE_REPO_URL",
 )
 
+#: Every environment name a model provider reads. ``llm/providers.py`` is the source, so a
+#: new provider arrives here with no edit to this file. The worker has to name every one of
+#: them, because the worker is the process that calls a model.
+MODEL_NAMES = tuple(sorted({arg.env_var for spec in PROVIDERS.values() for arg in spec.args}))
+
 
 @pytest.fixture(scope="module")
 def compose() -> dict[str, Any]:
@@ -77,6 +92,38 @@ def dockerfile() -> str:
     :returns: The whole text.
     """
     return (ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def mise_tools() -> set[str]:
+    """Read every tool name mise installs into the sandbox image.
+
+    The sandbox stage loads `mise.toml` and `mise.sandbox.toml` together, so this reads both.
+    A registry short name is the binary name for every entry the project uses, except
+    ``ripgrep``, whose binary is ``rg``.
+
+    :returns: The tool names, as binaries.
+    """
+    names: set[str] = set()
+    for name in ("mise.toml", "mise.sandbox.toml"):
+        parsed = tomllib.loads((ROOT / name).read_text(encoding="utf-8"))
+        names.update(parsed.get("tools", {}))
+    if "ripgrep" in names:
+        names.remove("ripgrep")
+        names.add("rg")
+    return names
+
+
+def stage(dockerfile: str, name: str) -> str:
+    """Cut one build stage out of the Dockerfile.
+
+    :param dockerfile: The whole text.
+    :param name: The stage name, as written after ``AS``.
+    :returns: The text from that stage to the next one, or to the end.
+    """
+    after = dockerfile.split(f"AS {name}\n")[-1]
+    head, _, _ = after.partition("\nFROM ")
+    return head
 
 
 def ports(service: dict[str, Any]) -> Iterator[str]:
@@ -289,7 +336,10 @@ class TestTheSecrets:
 class TestTheImageTargets:
     """Hold the compose file and the Dockerfile together."""
 
-    @pytest.mark.parametrize(("service", "target"), [("web", "web"), ("worker", "worker")])
+    @pytest.mark.parametrize(
+        ("service", "target"),
+        [("web", "web"), ("worker", "worker"), ("sandbox", "sandbox")],
+    )
     def test_the_target_exists(
         self, compose: dict[str, Any], dockerfile: str, service: str, target: str
     ) -> None:
@@ -304,9 +354,14 @@ class TestTheImageTargets:
         assert f"AS {target}\n" in dockerfile
 
     def test_only_the_worker_carries_the_docker_client(self, dockerfile: str) -> None:
-        """The web image has no reason to hold it, and a smaller surface is the point."""
-        worker_stage = dockerfile.split("AS worker\n")[-1]
-        assert "dockercli" in worker_stage
+        """The web image has no reason to hold it, and a smaller surface is the point.
+
+        The sandbox image must not hold it either. A client inside the sandbox would reach
+        the socket the worker mounts, and the agent would then start a container of its own.
+        """
+        assert "dockercli" in stage(dockerfile, "worker")
+        for name in ("web", "sandbox", "tools"):
+            assert "dockercli" not in stage(dockerfile, name), f"{name} carries a docker client"
 
     def test_the_project_installs_as_a_wheel(self, dockerfile: str) -> None:
         """An editable install points at /app/src, which the runtime stage never copies.
@@ -327,13 +382,217 @@ class TestTheImageTargets:
         for name in ("pyproject.toml", "uv.lock", "README.md", "LICENSE"):
             assert name in builder, f"the builder never copies {name}"
 
-    def test_the_runtime_carries_git(self, dockerfile: str) -> None:
+    def test_the_tool_base_carries_git(self, dockerfile: str) -> None:
         """Install git in the image, because it is a runtime dependency.
 
         `forges.workspace` runs git from platform code. The plan keeps the push out of the
         agent's shell, so the platform process needs the binary itself.
         """
-        assert "git" in dockerfile.split("AS runtime\n")[-1]
+        assert "git" in stage(dockerfile, "tools")
+
+    def test_more_than_one_gunicorn_worker_needs_preload(self, dockerfile: str) -> None:
+        """Two workers with no `--preload` break every form, and the failure looks random.
+
+        Each worker imports `sodbreak.web.wsgi` itself without it, so each one generates its
+        own Flask secret key when SODBREAK_WEB_SECRET_KEY is unset. Worker A signs the
+        session cookie and worker B cannot read it, so flask-wtf reports `The CSRF session
+        token is missing` and the button answers 400. The stack found this. Dropping the flag
+        or raising the worker count alone brings it straight back.
+        """
+        web_stage = dockerfile.split("AS web\n")[-1].split("AS worker\n")[0]
+        assert '"--workers", "2"' in web_stage, "the worker count moved, so recheck this rule"
+        assert '"--preload"' in web_stage
+
+
+class TestMiseOwnsEveryToolVersion:
+    """Keep one tool list behind a laptop and every image.
+
+    `mise.toml` pins python, uv, and gitleaks. The Dockerfile's `tools` stage installs from it,
+    and every other stage builds on that one. So a version bump is one edit in one file, and a
+    developer cannot run a different python from the one a container runs.
+    """
+
+    def test_every_run_target_builds_on_the_tool_base(self, dockerfile: str) -> None:
+        """A run target that starts from its own base image holds its own tool versions.
+
+        That is the drift this whole arrangement exists to stop. A stage may sit several
+        levels above `tools`, so this follows each FROM line to the bottom. `mise` and
+        `dockercli` are excluded, because nothing runs them. They exist to be copied out of.
+        """
+        parents = {name: source for source, name in re.findall(r"FROM (\S+) AS (\S+)", dockerfile)}
+        for target in ("web", "worker", "sandbox"):
+            name = target
+            while name in parents and name != "tools":
+                name = parents[name]
+            assert name == "tools", f"{target} builds on {name} rather than on the tool base"
+
+    def test_the_mise_version_matches_the_config(self, dockerfile: str) -> None:
+        """Pin mise in two places, because mise installs tools and is not one itself.
+
+        The Dockerfile names an image tag. `mise.toml` names a `min_version`, which makes an
+        older local mise refuse the file rather than resolve a different version of something.
+        Nothing holds the two together except this test.
+        """
+        found = re.search(r"^FROM ghcr\.io/jdx/mise:(\S+) AS mise$", dockerfile, re.MULTILINE)
+        assert found, "the Dockerfile names no pinned mise image"
+        parsed = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
+        assert parsed["min_version"] == found.group(1)
+
+    @pytest.mark.parametrize("name", ["mise.lock", "mise.sandbox.lock"])
+    def test_the_lock_file_is_committed(self, name: str) -> None:
+        """A loose pin plus no lock file means the image and the laptop drift by a patch.
+
+        `python = "3.14"` is a floor. `mise install` resolves it to whatever patch is newest on
+        the day it runs, so a container built today differs from a laptop set up last month.
+        This already happened once: the first build of the `tools` stage installed 3.14.11
+        against a host holding 3.14.10.
+
+        :param name: The lock file name.
+        """
+        assert (ROOT / name).is_file(), f"{name} is missing, so run `make tools-lock`"
+
+    def test_the_lock_file_is_recorded(self) -> None:
+        """Ask for the lock file, because mise writes none without the setting."""
+        parsed = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
+        assert parsed["settings"]["lockfile"] is True
+
+    @pytest.mark.parametrize("name", ["mise.toml", "mise.lock"])
+    def test_the_build_copies_it(self, dockerfile: str, name: str) -> None:
+        """A build that copies the config and not the lock file resolves versions afresh.
+
+        :param dockerfile: The Dockerfile text.
+        :param name: The file name.
+        """
+        assert name in stage(dockerfile, "tools")
+
+    def test_the_mise_binary_leaves_no_layer(self, dockerfile: str) -> None:
+        """The binary weighs 174 MB and it is needed while one command runs.
+
+        A `COPY --from=mise` would add that weight to every image below, because a layer is
+        additive and a later delete does not shrink it. A bind mount leaves nothing behind.
+        """
+        assert "COPY --from=mise" not in dockerfile
+        assert "--mount=type=bind,from=mise" in dockerfile
+
+    def test_the_images_use_no_shim(self, dockerfile: str) -> None:
+        """A shim resolves its version by walking up from the current directory.
+
+        Two images run somewhere else. `compose.yaml` gives the worker `working_dir: ${PWD}`,
+        and the sandbox runs in /work, which holds somebody else's repository. The shim then
+        reports `no version is set for shim: python` and exits 1, from an image whose
+        `mise install` succeeded. A symlink to the real binary carries no lookup.
+        """
+        assert "/mise/shims" not in stage(dockerfile, "tools")
+        assert 'PATH="/opt/bin:$PATH"' in stage(dockerfile, "tools")
+
+
+class TestTheActSandbox:
+    """Hold the command allowlist and the sandbox image together.
+
+    This is the defect the class exists for, and it already cost a cycle. `allowed_commands`
+    named six commands and `container_image` was `python:3.14-slim-trixie`, which provided one.
+    The agent wrote a correct change, could not run `pytest`, `ruff`, or `git diff --check`,
+    and reported two of three plan steps as failed. The pull request was real and the Act stage
+    said FAILED. Cycle cy-20261226T115923-26d7c1 is that run.
+    """
+
+    @pytest.fixture
+    def allowed(self) -> list[str]:
+        """Read the command allowlist from the shipped configuration.
+
+        :returns: Every allowed command.
+        """
+        return list(Settings().act.allowed_commands)
+
+    def test_the_default_image_is_the_built_one(self) -> None:
+        """A stock image cannot satisfy the allowlist, so the default must not name one."""
+        assert Settings().act.container_image == "sodbreak-sandbox:local"
+
+    def test_the_compose_file_builds_that_image(self, compose: dict[str, Any]) -> None:
+        """A default naming an image nothing builds fails at the first Act run."""
+        assert compose["services"]["sandbox"]["image"] == Settings().act.container_image
+
+    def test_the_sandbox_builds_but_never_runs(self, compose: dict[str, Any]) -> None:
+        """The worker starts a container per Act run, so a service would hold an idle one.
+
+        A profile keeps it out of `docker compose up` and still lets `make sandbox-build`
+        name it. The entry stays in this file so one build definition serves every image.
+        """
+        sandbox = compose["services"]["sandbox"]
+        assert sandbox["profiles"] == ["sandbox"]
+        assert "command" not in sandbox
+        assert "depends_on" not in sandbox
+
+    def test_the_sandbox_image_exists_before_the_stack_starts(self) -> None:
+        """The worker runs `docker run` against the host daemon, so the host needs the image.
+
+        An image built only inside the worker would not be there. `stack-up` therefore depends
+        on `sandbox-build`, and dropping that makes the first Act run fail on a missing image.
+        """
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        assert "stack-up: sandbox-build" in makefile
+
+    def test_every_allowed_command_has_a_source(
+        self, dockerfile: str, mise_tools: set[str], allowed: list[str]
+    ) -> None:
+        """A command with no source in the image costs a plan step, silently.
+
+        The agent still writes the change. It then fails the acceptance criteria that ask it
+        to run the tests, and the stage reports FAILED next to a real pull request. Nothing in
+        a log names the missing binary, because the agent reports it in prose.
+
+        Three sources are legitimate. mise installs some, apt installs what mise does not
+        package, and the target repository supplies the rest through `uv run`.
+        """
+        sandbox = stage(dockerfile, "sandbox") + stage(dockerfile, "tools")
+        apt = re.search(r"apt-get install[^&]*", sandbox)
+        assert apt, "the tool base installs nothing through apt"
+        for command in allowed:
+            sources = {
+                "mise": command in mise_tools,
+                "apt": command in apt.group(0).split(),
+                "target repo": command in FROM_TARGET_REPO,
+            }
+            assert any(sources.values()), (
+                f"the allowlist names {command!r} and no image installs it. Add it to "
+                f"mise.sandbox.toml, or to the apt line, or to FROM_TARGET_REPO"
+            )
+
+    def test_the_sandbox_loads_the_overlay(self, dockerfile: str) -> None:
+        """Without MISE_ENV the sandbox installs mise.toml alone, so ripgrep never arrives."""
+        assert "MISE_ENV=sandbox mise install" in stage(dockerfile, "sandbox")
+
+    def test_the_sandbox_clears_the_pinned_interpreter(self, dockerfile: str) -> None:
+        """The target repository picks its own python, and it is not this project.
+
+        `tools` sets UV_PYTHON to the interpreter mise.toml pins. uv reads that as an override
+        that beats the target repository's own `.python-version`, so a repository pinned to
+        3.12 would run its tests on 3.14 and report a failure that is not its own.
+        """
+        sandbox = stage(dockerfile, "sandbox")
+        assert "UV_PYTHON=" in sandbox
+        assert "UV_PYTHON_DOWNLOADS=automatic" in sandbox
+
+    def test_the_sandbox_accepts_a_foreign_owner(self, dockerfile: str) -> None:
+        """Trust the mounted tree, because git refuses a repository owned by another uid.
+
+        The mounted worktree belongs to the host user whenever the worker runs on the host
+        rather than in a container. git then reports `detected dubious ownership` and the
+        agent loses `git status` and `git diff --check`.
+        """
+        assert "safe.directory" in stage(dockerfile, "sandbox")
+
+    def test_the_sandbox_carries_no_application_code(self, dockerfile: str) -> None:
+        """Two reasons, and the second is the one that matters.
+
+        The worker image puts `/app/.venv/bin` first on PATH, so `uv run pytest` inside another
+        repository could resolve this project's own pytest against that repository's code. And
+        the container is the boundary the harness documentation asks for, so an image holding
+        the platform's code is the wrong thing to hand an agent that reads Jira text.
+        """
+        sandbox = stage(dockerfile, "sandbox")
+        assert ".venv" not in sandbox
+        assert "COPY src/" not in sandbox
 
 
 class TestThePrivateValues:
@@ -447,3 +706,35 @@ class TestTheVariableNames:
                 if not name.startswith("SODBREAK_") or name.startswith("SODBREAK_COUNCIL__"):
                     continue
                 assert name in known, f"{name} matches no setting"
+
+
+class TestTheModelVariables:
+    """Keep every provider variable reaching the worker, which is the process that calls."""
+
+    @pytest.mark.parametrize("name", MODEL_NAMES)
+    def test_the_worker_reads_it(self, compose: dict[str, Any], name: str) -> None:
+        """A provider variable the worker never sees cannot change a single call.
+
+        This is the defect the test exists for, and it already happened once.
+        ``FIREWORKS_BASE_URL`` reached ``providers.py`` and reached `.envrc`, and the worker
+        block did not name it. A Fireworks account with US data residency then failed with
+        403 on every member of every council, and the host shell looked correctly set.
+
+        Both forms pass. A bare name passes the shell value through. A literal value is fine
+        too, because the anchor pins ``AWS_REGION`` for the local store.
+
+        :param compose: The parsed compose file.
+        :param name: The environment name.
+        """
+        assert name in (compose["services"]["worker"].get("environment") or {}), (
+            f"{name} reaches no model call in the worker"
+        )
+
+    @pytest.mark.parametrize("name", MODEL_NAMES)
+    def test_the_example_file_teaches_it(self, name: str) -> None:
+        """A variable with no entry in the example file is a variable nobody sets.
+
+        :param name: The environment name.
+        """
+        example = (ROOT / ".envrc.example").read_text(encoding="utf-8")
+        assert f"export {name}=" in example, f"{name} is missing from .envrc.example"

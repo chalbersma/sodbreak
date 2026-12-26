@@ -30,6 +30,12 @@
 export ANTHROPIC_API_KEY=
 export FIREWORKS_API_KEY=
 
+# The Fireworks endpoint. Leave it unset for an account with no data residency. An account
+# with US data residency answers the default endpoint with 403 'region not allowed', and the
+# body names the host to use. The key and the model are both fine in that case.
+#   export FIREWORKS_BASE_URL=https://us.api.fireworks.ai/inference/v1
+export FIREWORKS_BASE_URL=
+
 # A self hosted Ollama server, for the `ollama:` model prefix. The URL has no default, so
 # the provider raises without it. The key is optional, because a local server needs none.
 export OLLAMA_BASE_URL=

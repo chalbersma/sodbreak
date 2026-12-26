@@ -35,6 +35,21 @@ tools-docs: ## Install the diagram renderers from mise.docs.toml (java, plantuml
 tools-deploy: ## Install the cluster tools from mise.deploy.toml (helm, kubectl, k3d)
 	MISE_ENV=deploy mise install
 
+.PHONY: tools-sandbox
+tools-sandbox: ## Install the Act sandbox tools from mise.sandbox.toml (ripgrep)
+	MISE_ENV=sandbox mise install
+
+.PHONY: tools-lock
+tools-lock: ## Record the exact version of every tool in mise.lock and its siblings
+	# The pins in mise.toml are loose. `python = "3.14"` resolves to whatever patch is newest
+	# on the day somebody runs `mise install`, so a container built today and a laptop set up
+	# last month differ by a patch. The lock file closes that, and docker/Dockerfile copies it
+	# into the image. Run this after you change a version, and commit the result.
+	mise install
+	MISE_ENV=sandbox mise install
+	MISE_ENV=docs mise install
+	MISE_ENV=deploy mise install
+
 .PHONY: install
 install: ## Create the virtual environment and install every dependency group
 	$(UV) sync --all-groups
@@ -73,8 +88,13 @@ secrets: ## Scan the git history and the working tree for secrets
 	# Two passes, because neither one covers the other. `git` reads the commit history and
 	# sees no uncommitted file. `dir` reads the files on disk, including an untracked one,
 	# which `pre-commit run --all-files` skips.
+	#
+	# Each pass reads its own config, and the two differ by one allowlist. `.gitleaks.dir.toml`
+	# extends `.gitleaks.toml` and exempts `.envrc`, which holds the real credentials. Without
+	# that split this target exits 1 on every clean tree. The pre-commit hook keeps reading the
+	# base file, so `git add -f .envrc` still fails. See the header of `.gitleaks.dir.toml`.
 	gitleaks git --config .gitleaks.toml --redact --verbose
-	gitleaks dir --config .gitleaks.toml --redact --verbose
+	gitleaks dir --config .gitleaks.dir.toml --redact --verbose
 
 .PHONY: precommit
 precommit: ## Run every pre-commit hook against every file
@@ -118,8 +138,22 @@ dev-check: ## Build the web application, print every route as JSON, and exit
 
 COMPOSE ?= docker compose
 
+# The Act sandbox image. The worker starts a container from this per Act run, through the host
+# daemon, so the image has to exist on the host rather than inside the worker.
+SANDBOX_IMAGE ?= sodbreak-sandbox:local
+
+.PHONY: sandbox-build
+sandbox-build: ## Build the Act sandbox image the worker starts for each Act run
+	# `act.container_image` names this image. Every name in `act.allowed_commands` has to
+	# resolve inside it. A stock python image provides python alone, and the agent then writes
+	# a correct change, fails to run the tests, and reports the plan step as failed.
+	#
+	# This is not a compose service. Nothing runs it as a long lived container. The worker
+	# starts one from it per Act run and removes it afterward.
+	$(COMPOSE) --profile sandbox build sandbox
+
 .PHONY: stack-up
-stack-up: ## Build the images and start the local stack on port 8000
+stack-up: sandbox-build ## Build the images and start the local stack on port 8000
 	$(COMPOSE) up -d --build
 	@echo
 	@echo "  dashboard      http://127.0.0.1:8000"

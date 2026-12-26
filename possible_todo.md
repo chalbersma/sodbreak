@@ -260,11 +260,35 @@ later reader does not read it as an oversight.
 
 Work worth doing, then notes from the phase 6 build.
 
-- Add a write path to the API, behind a token. Every endpoint is a `GET` today, and the two
-  writes arrive as a CSRF guarded form instead. A form needs a session, and a session needs a
-  browser, so a script cannot confirm a maturity proposal. A token authenticated `POST` would
-  fix that, and it needs an authentication design first. The `api-authn-authz` target scores
-  that work, so the target is the specification.
+- **Put the API write behind authentication.** This is the open security gap in the build, and
+  it is deliberate. `POST /work/<key>/requeue` ships with no credential and no CSRF token.
+  `register_api` exempts the work blueprint, because `CSRFProtect` covers every blueprint and
+  an API client carries no token. So anyone who reaches the port can return a failed issue to
+  the queue, and the worker then runs a cycle that spends money on model calls. Three things
+  bound the risk today, and each one is temporary.
+
+  1. `compose.yaml` binds the web port to `127.0.0.1`, so the write is local. An Ingress ends
+     that, and the deferred Helm chart builds an Ingress.
+  2. The write is small. It moves one status from `failed` to `queued` and drops a lease. It
+     starts no cycle itself, reaches no forge, and posts no Jira comment.
+  3. One person runs this project. The accepted scope is a single user, single project proof
+     of concept, so there is no account to separate yet.
+
+  The repair needs a design decision before any code. A shared bearer token is the cheap
+  answer and it does not survive more than one user. Real accounts need a session store, a
+  login page, and a per project authorization rule, and that is the multi-user work below. The
+  `api-authn-authz` target scores this at maturity 4, and `owasp-a01-access-control` scores it
+  too. So the councils will raise this against sodbreak itself, which is the correct outcome.
+
+  Confirm the posture before any deployment leaves the loopback. A read-only API on a private
+  port is defensible. A write API on a public port with no credential is not.
+- Make the platform multi-user and multi-project. `project.id` is one value in one settings
+  object today, and every record key carries it, so the data model already separates projects.
+  Nothing else does. The web process serves one project, `StoreWriter` holds one `project_id`,
+  and no record names who acted. The accepted scope is a single user proof of concept, so this
+  is a deliberate hold rather than an oversight. Doing it properly needs four things: accounts,
+  a per project authorization rule, an actor field on every write, and a project selector in
+  the UI. The API authentication entry above is the first step of it, not a separate task.
 - Add a write path to the Settings page. The page reads the resolved configuration today at
   `/settings/`, and it writes nothing. A write needs the token authentication above. It also
   needs a decision this project has not made: a configuration file in git is the record, so
@@ -451,3 +475,54 @@ Work worth doing, then notes from the phase 6 build.
   Four TOML files load, so the file name matters. The open entry above covers a pydantic
   `ValidationError` at the same seam. Widen it to `TOMLDecodeError`, and name the file the
   loader was reading.
+- Reach each model endpoint once before the first council. `sodbreak llm check` reads a
+  variable and builds a client. It makes no call, so it cannot see a backend that refuses
+  this account. Confirmed on a real run. Fireworks returned `403 region not allowed: your
+  account has US data residency, so send requests to https://us.api.fireworks.ai instead`.
+  Every member of every council failed at once, and the cycle raised `AgentBuildError:
+  every member of council ... failed`. The key was valid and the model existed, so every
+  check reported `ready`. A region mismatch is not the only fault of this shape. A revoked
+  key, a model a plan does not include, and a rate limit all pass the current check too. The
+  repair is one request per distinct endpoint, not one per role. Call `GET /v1/models`, or
+  the smallest documented endpoint each provider offers, and fail loudly with the body. Cache
+  the result per endpoint, because seven roles behind two providers need two calls. Add
+  `--probe` to `sodbreak llm check` rather than making it the default, because the current
+  check reads no network and several tests rely on that.
+- Test the sandbox image against the allowlist, rather than reading the Dockerfile.
+  `tests/test_compose.py` asserts that every name in `act.allowed_commands` has a declared
+  source: mise, the apt line, or the target repository through `uv run`. That is a static
+  read, which the suite rule requires, because `make test` needs no network and no container.
+  So it catches a name nobody wired and misses a tool that fails to install. The real check
+  is one command: start a container from `act.container_image` and run `command -v` per
+  allowed name. That needs a daemon and a built image, so it belongs behind a marker such as
+  `-m container`, out of the default run and in CI next to the image build.
+- Pin the Debian release the apt tools come from. `git` and `make` arrive through apt in the
+  `tools` stage, because mise packages neither. git has no registry entry at all, and make
+  has only a conda backend and an asdf source build. So those two versions follow
+  `debian:trixie-slim` rather than `mise.lock`, and a Debian point release moves them without
+  a visible change here. Three fixes exist. Pin each apt package to an exact version, which
+  breaks when the Debian mirror drops it. Or pin the base image by digest, which pins every
+  apt package at once and needs a renovation tool to bump. Or send a git entry to the mise
+  registry, which fixes it for everyone and leaves make alone.
+- Build the sandbox image for both architectures, or state that it is local only. The image
+  is built on the machine that runs the worker, so the architecture matches by accident
+  today. A cluster worker on amd64 would start a container from an arm64 image, and the
+  failure arrives as an exec format error at the first Act run. `docker buildx` with
+  `--platform linux/amd64,linux/arm64` covers it, and it needs a registry to push to, which
+  the deferred CloudFormation work creates.
+- Let a target repository declare the tools its sandbox needs. `act.allowed_commands` and
+  `mise.sandbox.toml` are both sodbreak's own configuration, so one sandbox image serves
+  every repository the worker clones. A repository that runs `tox`, `npm`, or `cargo` needs
+  an image sodbreak does not build. The multi-project work covers this, and the POC does not
+  need it. Note the shape it probably wants: read the tool list from the target repository,
+  not from sodbreak, so a new repository needs no sodbreak change.
+- Scan a git ignored path on purpose, rather than exempting it by name. `.gitleaks.dir.toml`
+  exempts `.envrc` from the working tree pass alone, because `.envrc` holds the real
+  credentials and the pass reported nine findings on a clean tree. The exemption names one
+  path, so a second git ignored secrets file needs a second entry and nobody will remember to
+  add one. The shape this probably wants: build the file list in the Makefile from
+  `git ls-files -co --exclude-standard` and pass those paths to `gitleaks dir`. gitleaks would
+  then read what a commit can carry and nothing else, and the second config file would go away.
+  The POC does not need it. Nothing here lets a secret reach a commit either way, because the
+  pre-commit hook and the history pass both read `.gitleaks.toml`, which carries no `.envrc`
+  exemption.

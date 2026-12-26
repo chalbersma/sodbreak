@@ -435,11 +435,43 @@ base_url = "http://gpu-box.internal:11434/v1"
 api_key_var = "TEAM_OLLAMA_KEY"
 ```
 
-An entry that would do nothing raises rather than passing in silence. A `base_url` on a
-hosted backend raises, because `anthropic:` reaches an address pydantic-ai owns. An
+An entry that would do nothing raises rather than passing in silence. A `base_url` on
+`anthropic` or `bedrock` raises, because each reaches an address pydantic-ai owns. An
 `api_key_var` on `anthropic`, `fireworks`, or `bedrock` raises too, because pydantic-ai reads
 those variables itself under the name it chose. A rename would move the preflight and leave
 the run where it was.
+
+### The Fireworks endpoint
+
+`fireworks` does take a `base_url`, and one kind of account needs it. Fireworks serves
+inference from more than one region. An account with data residency answers only on its own
+regional host, and the default host refuses it.
+
+```toml
+[providers.fireworks]
+base_url = "https://us.api.fireworks.ai/inference/v1"
+```
+
+`FIREWORKS_BASE_URL` sets the same value, and the variable beats the file.
+
+:::{warning}
+This failure does not read like an endpoint problem. Every member of every council fails at
+once, and the body names the region rather than the key.
+
+```text
+status_code: 403, body: {'message': 'region not allowed: your account has US data
+residency, so send requests to https://us.api.fireworks.ai instead.'}
+```
+
+The key is valid, the model exists, and `make list-set-models` reports `ready`. So the
+preflight cannot catch this. It reads no endpoint and makes no call. Take the host out of the
+message body, add `/inference/v1`, and set it.
+:::
+
+The stack reads this variable in the worker container. `compose.yaml` names it in the worker
+`environment:` block, next to `FIREWORKS_API_KEY`. So a shell that exports it reaches the
+worker. Restart the stack after you set it, because a running container keeps the environment
+it started with. Run `make stack-up` again to pick the new value up.
 
 ### Two limits worth knowing
 

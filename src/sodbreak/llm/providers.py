@@ -224,6 +224,23 @@ PROVIDERS: dict[str, ProviderSpec] = {
                 required=True,
                 help="The Fireworks AI API key.",
             ),
+            ProviderArg(
+                flag="--fireworks-url",
+                env_var="FIREWORKS_BASE_URL",
+                key="base_url",
+                help=(
+                    "The regional endpoint, such as "
+                    "https://us.api.fireworks.ai/inference/v1. Leave it unset for an "
+                    "account with no data residency."
+                ),
+            ),
+        ),
+        url_key="base_url",
+        notes=(
+            "An account with data residency does not answer on the default endpoint. It "
+            "returns 403 with 'region not allowed' and names the endpoint to use instead. "
+            "The key and the model are both fine in that case, so the failure reads like "
+            "neither. Set FIREWORKS_BASE_URL to the named host plus /inference/v1."
         ),
     ),
     "ollama": ProviderSpec(

@@ -32,6 +32,22 @@
     </dd>
   </dl>
 
+  {% if cycle.status == 'failed' and cycle.work_item_key %}
+    <section>
+      <h2>Try again</h2>
+      <p class="note">
+        This cycle failed, and the issue stays out of the queue until something moves it.
+        The button puts the issue back in the queue. The worker claims it on the next poll
+        and runs a new cycle. This record stays as it is, so the failure and the retry read
+        beside each other.
+      </p>
+      <form method="post" action="{{ url_for('work.requeue', issue_key=cycle.work_item_key) }}">
+        {{ form.hidden_tag() }}
+        {{ form.requeue(class="button primary") }}
+      </form>
+    </section>
+  {% endif %}
+
   <section>
     <h2>Stages</h2>
     <table>

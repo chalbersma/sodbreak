@@ -19,7 +19,8 @@ cycle survives a restart and the dashboard shows history.
 
 ## The stack
 
-`compose.yaml` at the repository root defines five services and two volumes.
+`compose.yaml` at the repository root defines six services and two volumes. Five of them
+run. The sixth builds an image, and the note below explains it.
 
 ```console
 $ make stack-up      # build the images and start everything
@@ -43,13 +44,34 @@ $ make stack-reset   # stop, and discard the records
   `worker` wait for it to succeed.
 
 `web`
-: The dashboard and the read-only JSON API, under gunicorn, on http://127.0.0.1:8000.
+: The dashboard and the JSON API, under gunicorn, on http://127.0.0.1:8000. The API reads,
+  except for one write. `POST /api/v1/work/<issue_key>/requeue` carries no authentication,
+  so the port binds to `127.0.0.1` on purpose. See [the web UI](web.md).
 
 `worker`
 : The queue poller. It claims a Jira issue and runs one cycle. Read the warning below before
   you start it.
 
 Every published port binds to `127.0.0.1`, so nothing on your network reaches the stack.
+
+### One more image, which runs nothing
+
+`compose.yaml` carries a sixth entry, `sandbox`. It builds an image and defines no running
+container, so a profile keeps it out of `docker compose up`. The worker starts one container
+from that image per Act run and removes it afterward.
+
+```console
+$ make sandbox-build
+```
+
+`make stack-up` runs that target first, so a normal start needs no extra step. The image has
+to exist on the host daemon, because the worker runs `docker run` against the mounted
+socket.
+
+Every command in `act.allowed_commands` has to resolve inside that image. A name that
+resolves nowhere costs a plan step, and the failure is quiet: the agent writes a correct
+change and then reports that it could not run the tests. See
+[the sandbox image](act.md#the-sandbox-image).
 
 ## What it looks like
 

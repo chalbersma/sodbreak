@@ -35,7 +35,36 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.jira.client import JiraClient
     from sodbreak.storage.base import RecordStore
 
-__all__ = ["WorkQueue", "worker_id"]
+__all__ = ["WorkQueue", "work_record", "worker_id"]
+
+
+def work_record(item: WorkItem, *, version: int) -> Record:
+    """Build the record that holds one work item.
+
+    The status goes on the record as well as in the payload, which puts the item in the
+    status index. The queue views and the dashboard read that index rather than scanning
+    the table.
+
+    This is a module function rather than a method, because two writers build this record.
+    The worker writes it through :class:`WorkQueue`, and the web process writes it through
+    :class:`~sodbreak.web.writer.StoreWriter` when a person requeues a failed item. Two
+    copies of the shape would drift, and the status field is the one that would hurt. An
+    item written without it leaves the index, so it would vanish from every queue page
+    while still sitting in the table.
+
+    :param item: The work item.
+    :param version: The version to write.
+    :returns: The record.
+    """
+    pk, sk = work_key(item.key)
+    return Record(
+        pk=pk,
+        sk=sk,
+        kind=RecordKind.WORK,
+        data=item.model_dump(mode="json"),
+        status=item.status.value,
+        version=version,
+    )
 
 
 def worker_id() -> str:
@@ -107,27 +136,6 @@ class WorkQueue:
             branch_prefix=settings.forge.branch_prefix,
         )
 
-    def _record(self, item: WorkItem, *, version: int) -> Record:
-        """Build the record that holds one work item.
-
-        The status goes on the record as well as in the payload, which puts the item in
-        the status index. The queue views and the dashboard read that index rather than
-        scanning the table.
-
-        :param item: The work item.
-        :param version: The version to write.
-        :returns: The record.
-        """
-        pk, sk = work_key(item.key)
-        return Record(
-            pk=pk,
-            sk=sk,
-            kind=RecordKind.WORK,
-            data=item.model_dump(mode="json"),
-            status=item.status.value,
-            version=version,
-        )
-
     def stored(self, issue_key: str) -> tuple[WorkItem, int] | None:
         """Read what the store holds for one issue.
 
@@ -152,7 +160,7 @@ class WorkQueue:
         next_version = 0 if expected_version is None else expected_version + 1
         updated = item.model_copy(update={"updated_at": _now()})
         return self.records.put_if_unchanged(
-            self._record(updated, version=next_version), expected_version
+            work_record(updated, version=next_version), expected_version
         )
 
     def refresh(self, jql: str | None = None, *, max_issues: int | None = None) -> list[WorkItem]:

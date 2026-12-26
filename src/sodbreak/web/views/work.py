@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import datetime as dt
 
-from flask import Blueprint, abort, render_template, request
+from flask import Blueprint, abort, flash, redirect, render_template, request, url_for
+from werkzeug.wrappers import Response
 
 from sodbreak.models.work import WorkItemStatus
 from sodbreak.web.context import context
+from sodbreak.web.forms import RequeueForm
+from sodbreak.web.writer import RequeueError
 
 __all__ = ["bp"]
 
@@ -56,4 +59,28 @@ def detail(issue_key: str) -> str:
         item=item,
         questions=ctx.reader.questions(issue_key=issue_key),
         now=dt.datetime.now(tz=dt.UTC),
+        form=RequeueForm(),
     )
+
+
+@bp.route("/<issue_key>/requeue", methods=["POST"])
+def requeue(issue_key: str) -> Response:
+    """Return one failed work item to the queue.
+
+    The page shows this button on a failed item alone. The write still checks the status,
+    because a stale page shows the button after a worker has already claimed the item.
+
+    :param issue_key: The Jira issue key.
+    :returns: A redirect back to the item.
+    """
+    form = RequeueForm()
+    if not form.validate_on_submit():
+        flash("that form is stale. Reload the page and try again.", "error")
+        return redirect(url_for("work.detail", issue_key=issue_key))
+    try:
+        context().writer.requeue(issue_key)
+    except RequeueError as exc:
+        flash(str(exc), "error")
+    else:
+        flash(f"{issue_key} is back in the queue. The worker takes it on the next poll.", "ok")
+    return redirect(url_for("work.detail", issue_key=issue_key))

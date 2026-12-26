@@ -42,12 +42,10 @@ is the truth.
 
 See [the cycle loop](loop.md) for the promotion rule the bands feed.
 
-## Two writes, and both arrive as a form
+## Three writes a person makes
 
-The API is a read. Every endpoint is a `GET`, and a `POST` to any of them answers 405. The
-loop and the worker own every write to the store.
-
-Two decisions belong to a person, and neither can be made by the loop.
+The loop and the worker own almost every write to the store. Three decisions belong to a
+person, and the loop cannot make any of them.
 
 A maturity change
 : The loop proposes a promotion or a demotion. `project.promote_confirm` makes it a proposal
@@ -59,8 +57,53 @@ An answer to a question
 : A blocked cycle clears only when a person answers. The question page lists the open
   questions, and the header carries the count.
 
-Both writes arrive as a form post with a CSRF token. That is the reason they are forms rather
-than endpoints. A token belongs to a session, and a session belongs to a browser.
+A requeue
+: A cycle that raises leaves its issue in `failed`. A failed item is not claimable, so the
+  worker skips it forever. The work detail page carries a button that puts the status back to
+  `queued` and drops the lease.
+
+The first two arrive as a form post alone. A form carries a CSRF token, a token belongs to a
+session, and a session belongs to a browser. The API has no way to carry one. A `POST` to any
+read endpoint answers 405.
+
+## The requeue, and the one open write
+
+A requeue is the third write, and it is the only one the API accepts. The reason is the
+shape of the decision rather than convenience. A promotion has no undo that matters. A
+requeue has one, because a second failure returns the item to the same place.
+
+```console
+$ curl -X POST http://127.0.0.1:8080/api/v1/work/SOD-412/requeue
+```
+
+The write is deliberately small. It moves one status and drops one lease. It starts no cycle,
+because a web request answers in milliseconds and a cycle runs for minutes. The worker claims
+the item on its next poll and runs a **new** cycle. The failed cycle stays recorded, so the
+item carries both runs in its history. A reader then sees the failure and the retry beside
+each other, which is the record a repeated failure needs.
+
+The endpoint refuses an item that is not failed, and the status code says which refusal it
+is. A missing item answers 404. An item in any other status answers 409, because the request
+names a real item and asks for a change the item cannot take. A lost race answers 409 too. A
+leased item is the case that matters: clearing its status would let a second worker claim it
+while the first one still writes.
+
+:::{danger}
+This endpoint carries no authentication, and that is the open security gap in the build.
+
+`CSRFProtect` covers every blueprint, so `register_api` exempts the work blueprint by name.
+`CSRF_EXEMPT` holds that one name. The exemption means anyone who reaches the port can
+requeue an issue, and the worker then spends money on model calls.
+
+Three things bound the risk today, and each one is temporary. `compose.yaml` binds the web
+port to `127.0.0.1`, so the write is local. The write itself starts no cycle, reaches no
+forge, and posts no Jira comment. One person runs this project, so there is no account to
+separate yet.
+
+`possible_todo.md` records the repair in full. Read it before any deployment leaves the
+loopback address. A read-only API on a private port is defensible. A write API on a public
+port with no credential is not.
+:::
 
 :::{admonition} The web process needs no Jira credential
 :class: note
@@ -195,5 +238,20 @@ command line argument, so every value comes from the environment and from the TO
 [configuration](configuration.md).
 
 Set `SODBREAK_WEB_SECRET_KEY` for any deployment. A process with no key generates one and logs
-a warning. A generated key breaks a session across a restart, and two gunicorn workers then
-hold two different keys.
+a warning. A generated key breaks a session across a restart, so a form a browser already
+holds reports itself stale after the restart.
+
+:::{warning}
+Two processes that each generate a key break every form, not only the forms open across a
+restart. Flask signs the session cookie with that key, and the CSRF token lives in the
+session. Worker A renders the page and worker B receives the post, so worker B reads a cookie
+it cannot decode. flask-wtf logs `The CSRF session token is missing` and answers 400. The
+failure follows whichever worker answers, so it looks random.
+
+The image passes `--preload` to gunicorn for this reason. The master builds the application
+once and forks, so every worker inherits one key. The flag is a correctness fix here rather
+than a speed option, and `tests/test_compose.py` guards it against a later edit.
+
+A 400 from a stale form renders a page that says to reload. A bare werkzeug 400 named no
+cause, and a person pressing a retry button read it on a real failure.
+:::

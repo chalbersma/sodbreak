@@ -5,8 +5,9 @@ template that raises, a ``url_for`` call that names a blueprint nobody registere
 field that no longer exists on a model. None of those show in a return value, and all three
 reach a person as a 500.
 
-Two pages write. The question page answers a question, and the dashboard decides a maturity
-proposal. Both arrive as a form post, and :class:`TestCsrf` proves the token is checked.
+Three pages write. The question page answers a question. The dashboard decides a maturity
+proposal. The work page and the cycle page both return a failed issue to the queue. Each one
+arrives as a form post, and :class:`TestCsrf` proves the token is checked.
 
 The application builder lives in ``tests/test_web_api.py``, so a page and an endpoint read
 one configuration and one seeded store.
@@ -19,8 +20,9 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import time_machine
 
+from sodbreak.models.cycle import CycleStatus
 from sodbreak.models.score import MaturityMove
-from sodbreak.models.work import QuestionStatus
+from sodbreak.models.work import QuestionStatus, WorkItemStatus
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
 from sodbreak.web.reader import StoreReader
 from sodbreak.web.views import VIEW_MODULES
@@ -36,8 +38,12 @@ from test_web_reader import (
     SEEDED_NOW,
     STANDALONE_COUNCIL_ID,
     TARGET_IDS,
+    make_cycle,
     make_registry,
     make_state,
+    make_work_item,
+    put_cycle,
+    put_work,
     seed,
 )
 
@@ -457,8 +463,6 @@ class TestWork:
         no_config_file: Any,
     ) -> None:
         """Anyone who can comment on an issue can write into a summary."""
-        from test_web_reader import make_work_item, put_work
-
         seed(records, blobs)
         put_work(
             records,
@@ -471,6 +475,120 @@ class TestWork:
     def test_an_unknown_issue_is_a_404(self, client: FlaskClient) -> None:
         """Jira holds the issue. This store holds only what the loop claimed."""
         assert client.get("/work/SOD-999").status_code == 404
+
+
+class TestRequeue:
+    """Cover the one button that puts a failed issue back in the queue.
+
+    A failed item is unclaimable, so the worker skips it forever. These tests assert the
+    button appears only where it helps, and that the write happens.
+    """
+
+    @staticmethod
+    def fail(records: MemoryRecordStore) -> None:
+        """Make the seeded issue read failed, with no lease.
+
+        :param records: The record store.
+        """
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+
+    def test_a_failed_item_shows_the_button(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person who reads a failure needs the retry on the same page."""
+        self.fail(records)
+        assert "Try this issue again" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_running_item_hides_the_button(self, client: FlaskClient) -> None:
+        """The seeded item is running, and a running item belongs to a worker."""
+        assert "Try this issue again" not in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_the_post_queues_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """The worker claims a queued item on its next poll, which is the whole point."""
+        self.fail(records)
+        response = client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert response.status_code == 302
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.status is WorkItemStatus.QUEUED
+
+    def test_the_post_redirects_back_to_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person stays where they were, and the page then reads queued."""
+        self.fail(records)
+        response = client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert response.headers["Location"].endswith(f"/work/{ISSUE_KEY}")
+
+    def test_it_flashes_what_happens_next(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Nothing visible happens for a minute, so the page has to say why."""
+        self.fail(records)
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert "back in the queue" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_running_item_flashes_the_reason(self, client: FlaskClient) -> None:
+        """A stale page still carries the button, so the refusal reaches a person here."""
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert "A requeue needs failed" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_an_unknown_issue_flashes_the_reason(self, client: FlaskClient) -> None:
+        """A typed URL reaches this route, and a person reads a sentence rather than a 500."""
+        response = client.post("/work/SOD-999/requeue", data={"requeue": "Try again"})
+        assert response.status_code == 302
+        assert "no work item exists" in page(client, "/work/")
+
+    def test_a_failed_cycle_carries_the_button_too(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person who reads a failure reads it on the cycle page, so the retry sits there."""
+        put_cycle(records, make_cycle(status=CycleStatus.FAILED))
+        assert "Try this issue again" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_finished_cycle_hides_the_button(self, client: FlaskClient) -> None:
+        """The seeded cycle is done, and a done cycle needs no retry."""
+        assert "Try this issue again" not in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_scheduled_cycle_hides_the_button(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A cycle with no issue has no queue entry to return anything to."""
+        failed = make_cycle(status=CycleStatus.FAILED).model_copy(update={"work_item_key": None})
+        put_cycle(records, failed)
+        assert "Try this issue again" not in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_the_cycle_button_queues_the_issue(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """The form posts to the work route, because the queue holds the retry."""
+        self.fail(records)
+        put_cycle(records, make_cycle(status=CycleStatus.FAILED))
+        page(client, f"/cycles/{CYCLE_ID}")
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.status is WorkItemStatus.QUEUED
 
 
 class TestQuestions:
@@ -787,6 +905,7 @@ class TestCsrf:
         [
             ("/project/proposal", {"confirm": "Confirm the change"}),
             (f"/questions/{ISSUE_KEY}/{OPEN_QUESTION_ID}/answer", {"answer": "yes"}),
+            (f"/work/{ISSUE_KEY}/requeue", {"requeue": "Try again"}),
         ],
     )
     def test_a_post_with_no_token_is_refused(
@@ -795,8 +914,27 @@ class TestCsrf:
         path: str,
         data: dict[str, str],
     ) -> None:
-        """This is why both human writes arrive through a form rather than through the API."""
+        """This is why the human writes arrive through a form rather than through the API.
+
+        The requeue page is in this list on purpose. The API route of the same name carries
+        a CSRF exemption, and the HTML route must not inherit it.
+        """
         assert guarded.post(path, data=data).status_code == 400
+
+    def test_the_refusal_says_what_to_do(self, guarded: FlaskClient) -> None:
+        """A bare werkzeug 400 names no cause, and a person reads it on a real failure.
+
+        Two gunicorn workers with no configured secret key produce this on about half of
+        every post. The log line reads ``The CSRF session token is missing``, and the page a
+        person sees has to point at the fix rather than at nothing.
+        """
+        response = guarded.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert "Reload the page" in response.text
+
+    def test_the_refusal_renders_the_site_page(self, guarded: FlaskClient) -> None:
+        """The werkzeug default carries no navigation, so a person has nowhere to go."""
+        response = guarded.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert "Go back to the dashboard" in response.text
 
     def test_the_form_checks_the_token_too(
         self,
@@ -823,6 +961,35 @@ class TestCsrf:
         assert "that form is stale" in response.text
         reader = StoreReader(records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID)
         assert reader.project().maturity == make_state().maturity
+
+    def test_the_requeue_form_checks_the_token_too(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """The API route of this name is exempt, so the inner check carries the HTML route.
+
+        The test exempts the view function rather than the blueprint, which leaves the
+        handler's own token check as the only guard. It must still refuse, and a person must
+        read one sentence rather than a traceback.
+        """
+        seed(records, blobs)
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        app = make_app(records, blobs, registry)
+        app.config.update(WTF_CSRF_ENABLED=True)
+        app.extensions["csrf"].exempt("sodbreak.web.views.work.requeue")
+        response = app.test_client().post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again"},
+            follow_redirects=True,
+        )
+        assert "that form is stale" in response.text
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.status is WorkItemStatus.FAILED
 
     def test_a_form_renders_its_token(self, guarded: FlaskClient) -> None:
         """A form with no token field could never be submitted."""

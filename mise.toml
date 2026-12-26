@@ -1,7 +1,31 @@
-# The tools every sodbreak task needs. A local developer and the Dockerfile read this one file,
-# so the two cannot drift. Two more files extend it: MISE_ENV=docs adds mise.docs.toml for the
-# diagram renderers, and MISE_ENV=deploy adds mise.deploy.toml for helm, kubectl, and k3d.
+# The tools every sodbreak task needs. A local developer and every Docker image read this one
+# file, so the two cannot drift. The Dockerfile's `tools` stage runs `mise install` against it,
+# and every other stage builds on that one, so `python --version` answers the same on your
+# machine and in a container.
+#
+# Three more files extend it. MISE_ENV=docs adds mise.docs.toml for the diagram renderers.
+# MISE_ENV=deploy adds mise.deploy.toml for helm, kubectl, and k3d. MISE_ENV=sandbox adds
+# mise.sandbox.toml for the Act sandbox image.
+#
 # Run `mise install` once after a clone. Python packages come from uv, not from here.
+
+# mise itself is not a tool mise installs, so this is the only place the version can be held.
+# The Dockerfile copies the matching binary out of ghcr.io/jdx/mise, and tests/test_compose.py
+# asserts the two agree. A local mise older than this refuses to read the file, which is loud
+# and correct: an older mise may resolve a different version of something below.
+min_version = "2026.12.2"
+
+[settings]
+# Record the exact version and checksum of every tool in `mise.lock`, beside this file. The
+# pins below are loose on purpose: `python = "3.14"` is a floor, and mise resolves it to
+# whatever patch is newest at install time. So a container built today and a laptop set up last
+# month would differ by a patch without this.
+#
+# The lock file closes that. Regenerate it with `make tools-lock` after you change a version
+# here, and commit it. MISE_ENV=sandbox and MISE_ENV=docs each write their own lock file beside
+# their own config.
+lockfile = true
+
 [tools]
 uv = "0.13"
 # 3.14 is the floor, not a preference. argparse gained the `color` keyword in 3.14, and every

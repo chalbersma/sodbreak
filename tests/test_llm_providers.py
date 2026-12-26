@@ -202,6 +202,75 @@ class TestTheLiteLlmMisroute:
         assert type(built) is type(inferred) is OpenAIChatModel
 
 
+class TestTheFireworksRegion:
+    """Cover the endpoint an account with data residency needs.
+
+    Fireworks serves inference from more than one region. An account with data residency
+    answers only on its own regional host. The default host returns 403 with
+    ``region not allowed``, and it names the host to use in the message body.
+
+    This cost a cycle on a real account. Every member of every council failed at once, and
+    the body named the region rather than the key.
+    """
+
+    def test_the_default_endpoint_is_the_global_one(self) -> None:
+        """An account with no residency has to keep reaching the default host.
+
+        The endpoint is optional for that reason. A required one would make every Fireworks
+        run carry a value that most accounts must not set.
+        """
+        args = PROVIDERS["fireworks"].args
+        assert not any(arg.required and arg.key == "base_url" for arg in args)
+
+    def test_a_supplied_endpoint_reaches_the_built_client(self) -> None:
+        """The regional host has to arrive at the provider, not just at the check."""
+        model = build_model(
+            "fireworks:any-model",
+            options={
+                "base_url": "https://us.api.fireworks.ai/inference/v1",
+                "api_key": "not-a-real-testing-credential",
+            },
+        )
+        assert isinstance(model, OpenAIChatModel)
+        assert "us.api.fireworks.ai" in str(model.client.base_url)
+
+    def test_the_endpoint_resolves_from_the_environment(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        isolate_environment: None,
+    ) -> None:
+        """``FIREWORKS_BASE_URL`` has to reach the constructor arguments.
+
+        :param monkeypatch: The pytest environment patcher.
+        :param isolate_environment: Strips every provider variable first.
+        """
+        monkeypatch.setenv("FIREWORKS_BASE_URL", "https://us.api.fireworks.ai/inference/v1")
+        assert options_for("fireworks")["base_url"] == ("https://us.api.fireworks.ai/inference/v1")
+
+    def test_the_configuration_file_can_set_the_endpoint(self) -> None:
+        """``[providers.fireworks]`` has to accept a base_url rather than raise.
+
+        ``anthropic`` and ``bedrock`` still refuse one, because each reaches an address
+        pydantic-ai owns. Fireworks does not, so the refusal would block a real account.
+        """
+        table = resolve_providers(
+            {"fireworks": ProviderSettings(base_url="https://us.api.fireworks.ai/inference/v1")}
+        )
+        assert options_for("fireworks", providers=table)["base_url"] == (
+            "https://us.api.fireworks.ai/inference/v1"
+        )
+
+    def test_the_note_names_the_region_failure(self) -> None:
+        """The preflight cannot catch this, so the note has to name it.
+
+        The key is valid, the model exists, and every check reports ready. An operator who
+        reads a 403 reaches for the credential first. The note redirects that.
+        """
+        notes = PROVIDERS["fireworks"].notes
+        assert "region not allowed" in notes
+        assert "FIREWORKS_BASE_URL" in notes
+
+
 class TestResolution:
     """Cover the flag, environment, and default order."""
 

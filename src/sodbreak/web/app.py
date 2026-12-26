@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from flask import Flask, render_template, request
 from flask_smorest import Api
 from flask_wtf import CSRFProtect
+from flask_wtf.csrf import CSRFError
 
 from sodbreak.config import load_settings
 from sodbreak.jira.feedback import FeedbackChannel
@@ -83,9 +84,9 @@ def create_app(
         writer=StoreWriter(records=store, project_id=resolved.project.id),
     )
 
-    CSRFProtect(app)
+    csrf = CSRFProtect(app)
     api = Api(app)
-    register_api(api, prefix=resolved.web.api_prefix)
+    register_api(api, prefix=resolved.web.api_prefix, csrf=csrf)
     register_views(app)
     _register_error_pages(app, api, resolved.web.api_prefix)
     LOGGER.info(
@@ -114,8 +115,11 @@ def _configure(app: Flask, settings: Settings) -> None:
         API_SPEC_OPTIONS={
             "info": {
                 "description": (
-                    "Read what the sodbreak loop recorded. Every endpoint is a read. "
-                    "The loop and the worker own every write."
+                    "Read what the sodbreak loop recorded. Every endpoint is a read, "
+                    "except one. POST /work/{issue_key}/requeue returns a failed issue "
+                    "to the queue, and the worker then runs a new cycle. That route "
+                    "carries no authentication in this build. Read possible_todo.md "
+                    "before any deployment leaves the loopback address."
                 )
             }
         },
@@ -132,8 +136,14 @@ def _secret_key(settings: Settings) -> str:
 
     A generated key logs a warning rather than raising. A developer who runs
     ``sodbreak serve`` against a scratch store wants a dashboard, not a configuration
-    error. A generated key does break a session across a restart and across two gunicorn
-    workers, so the warning says what to set.
+    error. One process generates one key, so ``sodbreak serve`` works.
+
+    Two processes generate two keys, and that breaks every form. Worker A renders the page
+    and signs the session cookie. Worker B receives the post and cannot read that cookie, so
+    flask-wtf reports ``The CSRF session token is missing`` and answers 400. The outcome
+    looks random, because the failure follows whichever worker answers. The image passes
+    ``--preload`` to gunicorn for this reason. The master then builds the application once
+    and forks, so every worker inherits one key.
 
     An empty value counts as absent. A blank ``SODBREAK_WEB_SECRET_KEY`` reaches here as an
     empty ``SecretStr`` rather than as ``None``, and Flask reads an empty key as no key at
@@ -149,8 +159,9 @@ def _secret_key(settings: Settings) -> str:
     if configured is not None and configured.get_secret_value():
         return configured.get_secret_value()
     LOGGER.warning(
-        "no web secret key is configured, so this process generated one. A session and a "
-        "CSRF token will not survive a restart. Set SODBREAK_WEB_SECRET_KEY to fix it"
+        "no web secret key is configured, so this process generated one. A session and an "
+        "open form will not survive a restart, and a second process that generates its own "
+        "key answers 400 on every form. Set SODBREAK_WEB_SECRET_KEY to fix both"
     )
     return secrets.token_urlsafe(SECRET_KEY_LENGTH)
 
@@ -162,6 +173,13 @@ def _register_error_pages(app: Flask, api: Api, prefix: str) -> None:
     :class:`werkzeug.exceptions.HTTPException`, and a handler registered for one status code
     beats it. So a handler added here would turn the API's own 404 into an HTML page, and an
     API client would read a stylesheet link rather than a message.
+
+    :class:`flask_wtf.csrf.CSRFError` gets the same handler, registered by class rather than
+    by code. flask-wtf rejects a stale form in a before-request hook, so the view never runs
+    and the view's own ``validate_on_submit`` branch never reports it. Without this the
+    person pressing a button reads a bare ``400 Bad Request`` from werkzeug, which names no
+    cause and offers no way forward. A plain 400 keeps the werkzeug page, because a 400 from
+    anywhere else is a malformed request rather than a stale form.
 
     :param app: The application.
     :param api: The flask-smorest API, whose handler builds the JSON body.
@@ -181,3 +199,4 @@ def _register_error_pages(app: Flask, api: Api, prefix: str) -> None:
 
     for code in _ERROR_CODES:
         app.register_error_handler(code, render_error)
+    app.register_error_handler(CSRFError, render_error)
