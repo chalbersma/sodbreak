@@ -210,10 +210,55 @@ That endpoint needs no credential, and `deploymentType` is the authoritative ans
 client does not call it, because a probe would put one network round trip in front of every
 command.
 
+### Which Jira Cloud token to create
+
 Cloud takes an API token from
-[id.atlassian.com](https://id.atlassian.com/manage-profile/security/api-tokens). A classic
-token starts `ATATT`, and a scoped token starts `ATCTT`. Both reach the site host. Only a
-scoped token reaches `api.atlassian.com/ex/jira/<cloudId>/`, which sodbreak never calls.
+[id.atlassian.com](https://id.atlassian.com/manage-profile/security/api-tokens). That page
+creates two kinds, and only one of them works with sodbreak.
+
+| Kind | Where it authenticates | Works with sodbreak |
+| --- | --- | --- |
+| Without scopes | the site host, such as `https://your-site.atlassian.net` | yes |
+| With scopes | `https://api.atlassian.com/ex/jira/<cloudId>` only | no |
+
+Create the token **without scopes**. `JiraClient` builds `atlassian.Jira` against the site
+host, so a scoped token never reaches an endpoint that accepts it.
+
+:::{warning}
+A scoped token fails in near silence, and this is the worst failure in the Jira path.
+
+Jira Cloud answers an unauthenticated caller on `/rest/api/3/search/jql` with
+`200 {"issues":[],"isLast":true}` rather than with a 401. So a scoped token produces an empty
+queue rather than an error. `sodbreak worker --once` then prints `stopped on idle`, reports
+`1 polls, of which 1 claimed nothing`, and exits 0. Nothing in that output says the worker
+reached Jira as nobody.
+
+`raise_for_status` cannot catch this, because no status at or above 400 ever arrives.
+
+One request tells them apart. `GET /rest/api/3/myself` needs authentication and no project
+permission. It answers 200 for any authenticated account, and 401 for an unauthenticated one.
+
+```console
+$ curl -s -o /dev/null -w '%{http_code}\n' \
+    -u "$SODBREAK_JIRA_USER:$SODBREAK_JIRA_TOKEN" \
+    "$SODBREAK_JIRA_URL/rest/api/3/myself"
+```
+
+A `200` means the credential works. A `401` means Jira is treating sodbreak as anonymous, and
+a scoped token is the first thing to check.
+:::
+
+Two details save time when a token looks right and still fails.
+
+The token prefix identifies nothing. Both kinds start `ATATT`, and Atlassian states that it
+varies the token length on purpose. So neither the prefix nor the length tells you whether a
+token carries scopes. The token list at `id.atlassian.com` does: a scoped token offers a
+**View scopes** action, and an unscoped token offers none.
+
+A rejected credential and a missing permission look different on `/rest/api/3/myself`. A
+credential that authenticates returns 200 there even when the account cannot browse a single
+project. So a 401 means the credential, and a 200 with an empty search means the permission
+or the query.
 
 ## The forge
 

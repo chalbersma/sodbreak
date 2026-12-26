@@ -358,8 +358,12 @@ class JiraClient:
         if self.cloud:
             return (
                 "sodbreak read the site as Jira Cloud, so it sent SODBREAK_JIRA_USER and "
-                "SODBREAK_JIRA_TOKEN as basic authentication. Check that the token belongs to "
-                "that email address. Set jira.cloud = false for a Data Center site."
+                "SODBREAK_JIRA_TOKEN as basic authentication against the site host. Check that "
+                "the token belongs to that email address. Check that the token carries no "
+                "scopes, because a scoped token authenticates against "
+                "api.atlassian.com/ex/jira/<cloudId> alone and reads as anonymous here. The "
+                "token list at id.atlassian.com offers 'View scopes' on a scoped token. Set "
+                "jira.cloud = false for a Data Center site."
             )
         return (
             "sodbreak read the site as Jira Data Center, so it sent SODBREAK_JIRA_TOKEN as a "

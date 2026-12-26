@@ -33,8 +33,10 @@ url = "https://your-site.atlassian.net"
 # and the 401 or the 403 then reads like a bad credential.
 #
 #   true    Cloud. sodbreak sends SODBREAK_JIRA_USER and SODBREAK_JIRA_TOKEN as basic
-#           authentication. The token comes from id.atlassian.com, and a classic token
-#           starts ATATT.
+#           authentication against the site host. Create that token at id.atlassian.com
+#           WITHOUT scopes. A scoped token authenticates against
+#           api.atlassian.com/ex/jira/<cloudId> alone, so it reads as anonymous here and
+#           every search returns 200 with an empty issue list. See docs/configuration.md.
 #   false   Data Center. sodbreak sends SODBREAK_JIRA_TOKEN as a bearer token.
 #
 # cloud = true

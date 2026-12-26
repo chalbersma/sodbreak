@@ -703,6 +703,16 @@ class TestTheProductHint:
         assert "SODBREAK_JIRA_USER" in hint
         assert "jira.cloud = false" in hint
 
+    def test_the_cloud_hint_names_the_scoped_token_trap(self) -> None:
+        """A scoped token reads as anonymous on the site host, so the hint has to name it.
+
+        This cost a long debugging session on a real site. The token was valid, the email
+        matched, and every search returned ``200`` with an empty issue list.
+        """
+        hint = a_client(FakeApi(), cloud=True).product_hint()
+        assert "scopes" in hint
+        assert "api.atlassian.com" in hint
+
     def test_the_data_center_hint_names_the_bearer_token(self) -> None:
         hint = a_client(FakeApi()).product_hint()
         assert "bearer token" in hint

@@ -427,6 +427,23 @@ Work worth doing, then notes from the phase 6 build.
   model carries no price and `max_cycle_usd` is set, which turns a silent zero into a
   message. A router model such as `fireworks:auto` cannot be priced at all, because the
   route changes per turn, so the third fix has to allow an opt out.
+- Prove the Jira identity before the first poll. `GET /rest/api/3/search/jql` answers an
+  anonymous caller with `200 {"issues":[],"isLast":true}` rather than with a 401. So a wrong
+  credential and an empty queue look identical. `sodbreak worker --once` then reports
+  `stopped on idle`, prints `1 polls, of which 1 claimed nothing`, and exits 0. That is the
+  worst failure shape, because nothing in the output says the worker reached Jira as nobody.
+  Confirmed on a real site, and the cause was a scoped API token. A scoped token
+  authenticates against `api.atlassian.com/ex/jira/<cloudId>` alone, so the site host read
+  every request as anonymous. Basic authentication and no authentication returned byte
+  identical answers on three endpoints. Finding that took five probes, and one preflight
+  would have named it in one line. `raise_for_status` cannot catch this, because no
+  status above 400 ever arrives. The repair is one request. Call `/rest/api/3/myself` once
+  in `ensure_api`, or once per worker start, and fail loudly when it is not 200. That
+  endpoint needs authentication and no project permission, so a 200 proves the credential
+  and a 401 proves it is wrong. It also separates a credential fault from a permission
+  fault, because a valid credential with no browse right still answers 200 there. One round
+  trip per process is a fair price for that. Note the related entry above: `serverInfo`
+  answers the product question and needs no credential, so one preflight can answer both.
 - Catch a broken TOML file at the dispatcher. A duplicate table raises
   `tomllib.TOMLDecodeError` inside `pydantic_settings`, and 40 lines of stack reach the
   terminal. The message at the bottom is good: `Cannot declare ('models',) twice (at line
