@@ -104,9 +104,9 @@ and Jinja escapes the result as ordinary text. No template on the transcript pag
 
 The API serves no twin of this page. `possible_todo.md` records it.
 
-## Four writes a person makes
+## Five writes a person makes
 
-The loop and the worker own almost every write to the store. Four decisions belong to a
+The loop and the worker own almost every write to the store. Five decisions belong to a
 person, and the loop cannot make any of them.
 
 A maturity change
@@ -128,15 +128,22 @@ Another Act turn
 : A run that stopped on a failed check or a token limit is not finished. The cycle page
   carries a form that tells the run what to fix next. See the next section.
 
-Three of the four arrive as a form post alone. A form carries a CSRF token, a token belongs
+An early start
+: A new issue waits six hours after Jira created it, because a person writes an issue and
+  then keeps editing it. The work detail page carries a button that says the writing is
+  finished. See [the start delay](loop.md) for the clock and the fail open rule.
+
+Three of the five arrive as a form post alone. A form carries a CSRF token, a token belongs
 to a session, and a session belongs to a browser. The API has no way to carry one. A `POST`
 to any read endpoint answers 405.
 
-## The requeue, and the one open write
+## The requeue, and the two open writes
 
-A requeue is the third write, and it is the only one the API accepts. The reason is the
-shape of the decision rather than convenience. A promotion has no undo that matters. A
-requeue has one, because a second failure returns the item to the same place.
+A requeue is the third write, and the API accepts it. The reason is the shape of the decision
+rather than convenience. A promotion has no undo that matters. A requeue has one, because a
+second failure returns the item to the same place. The early start is the second route the
+API accepts, for the same reason: starting an issue sooner changes a wait rather than a
+record.
 
 ```console
 $ curl -X POST http://127.0.0.1:8080/api/v1/work/SOD-412/requeue
@@ -174,6 +181,26 @@ its token allowance carries a `token limit` tag, and the Tokens column shows the
 mark is the signal to raise the ceiling. A stage above the line had no room to continue,
 whatever its report says.
 
+### Starting a held issue early
+
+A new issue waits `jira.start_delay_seconds` before a worker claims it, and the default is
+six hours. The work detail page shows the time that wait ends, and it carries a
+`Start this issue now` button while the wait holds. `work/index.html` carries a `Start delay`
+column too, because an operator reading a quiet queue needs the difference between held and
+empty.
+
+```console
+$ curl -X POST http://127.0.0.1:8080/api/v1/work/SOD-412/start
+```
+
+The write is one flag, `skip_start_delay`. It starts no cycle and it moves no status. The
+worker claims the item on its next poll. The flag never clears, so a repeated call reports
+success rather than a refusal.
+
+The route refuses an item that is not `queued`. A running item already passed the gate, and a
+done item or a failed one is unclaimable, so waiving a wait would mean nothing. A missing item
+answers 404 and any other status answers 409, which is what the requeue route already does.
+
 ### Refusals
 
 The endpoint refuses an item that is not failed, and the status code says which refusal it
@@ -183,11 +210,11 @@ leased item is the case that matters: clearing its status would let a second wor
 while the first one still writes.
 
 :::{danger}
-This endpoint carries no authentication, and that is the open security gap in the build.
+Neither endpoint carries authentication, and that is the open security gap in the build.
 
 `CSRFProtect` covers every blueprint, so `register_api` exempts the work blueprint by name.
 `CSRF_EXEMPT` holds that one name. The exemption means anyone who reaches the port can
-requeue an issue, and the worker then spends money on model calls.
+requeue an issue or start a held one, and the worker then spends money on model calls.
 
 Three things bound the risk today, and each one is temporary. `compose.yaml` binds the web
 port to `127.0.0.1`, so the write is local. The write itself starts no cycle, reaches no

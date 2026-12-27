@@ -172,6 +172,38 @@ Three rules keep it safe.
 Start the query narrower than you think you want. One label on one issue proves the loop
 before the board does.
 
+### What to put in `jira.start_delay_seconds`
+
+How long a new issue waits before a worker takes it. The default is `21600`, which is six
+hours.
+
+```toml
+[jira]
+start_delay_seconds = 21600
+```
+
+A person writes an issue, then keeps editing it. The acceptance criteria usually arrive last.
+This wait keeps a cycle from planning against half an issue.
+
+The clock runs from the time Jira created the issue, which Jira sets once and never moves. So
+an edit does not extend the wait.
+
+| Value | What happens |
+| --- | --- |
+| `21600` | A new issue waits six hours. This is the default. |
+| `0` | Every issue is claimable at once. The feature is off. |
+| `900` | A new issue waits fifteen minutes. |
+
+A person starts one issue early from the web UI, from `POST /api/v1/work/<issue_key>/start`,
+or from `sodbreak work start ABC-412`. That override sets a stored flag on one issue, and it
+changes nothing for the next issue.
+
+An issue with no recorded create time is claimable at once. See
+{doc}`the start delay <loop>` for why this fails open rather than closed.
+
+Note that `sodbreak cycle run --work-item ABC-412` never waits, whatever this setting reads.
+It takes the issue straight from Jira and skips the queue.
+
 ### What to put in `jira.project_key`
 
 Your Jira project key, which is the prefix on the issue keys. `ABC` for `ABC-412`.

@@ -8,16 +8,17 @@ A reader of these endpoints should know one thing about the status index. The in
 shared across record kinds, and a cycle and a work item can both read ``blocked``. The
 read layer filters on the record kind, so a blocked cycle never appears in this listing.
 
-This module holds the one write in the API. ``POST /work/<issue_key>/requeue`` returns a
-failed issue to the queue. :func:`~sodbreak.web.api.register_api` exempts this blueprint
-from CSRF, because an API client carries no token.
+This module holds the two writes in the API. ``POST /work/<issue_key>/requeue`` returns a
+failed issue to the queue. ``POST /work/<issue_key>/start`` drops the start delay on a held
+issue. :func:`~sodbreak.web.api.register_api` exempts this blueprint from CSRF, because an
+API client carries no token.
 
-That exemption is the open security gap in this build, and it is deliberate. The route
-needs no credential, so anyone who reaches the port can requeue an issue and make the
-worker spend money on model calls. Three things bound it today. The compose file binds the
-web port to the loopback address. The write moves one status and drops one lease, and it
-starts no cycle itself. One person runs this project. ``possible_todo.md`` records the
-authentication work in full. Read it before any deployment leaves the loopback.
+That exemption is the open security gap in this build, and it is deliberate. Neither route
+needs a credential, so anyone who reaches the port can start an issue and make the worker
+spend money on model calls. Three things bound it today. The compose file binds the web port
+to the loopback address. Each write touches one record, and neither starts a cycle itself.
+One person runs this project. ``possible_todo.md`` records the authentication work in full.
+Read it before any deployment leaves the loopback.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from flask_smorest import Blueprint, abort
 from sodbreak.web.api.args import RequeueArgs, WorkListArgs
 from sodbreak.web.api.schemas import QuestionSchema, WorkItemSchema
 from sodbreak.web.context import context
-from sodbreak.web.writer import RequeueError
+from sodbreak.web.writer import RequeueError, StartNowError
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.models.work import Question, WorkItem
@@ -113,6 +114,41 @@ class WorkRequeue(MethodView):
                 token_multiplier=args.get("token_multiplier"),
             )
         except RequeueError as exc:
+            abort(409, message=str(exc))
+
+
+@blp.route("/work/<issue_key>/start")
+class WorkStart(MethodView):
+    """Start one held work item before its delay elapses."""
+
+    @blp.response(200, WorkItemSchema)
+    @blp.alt_response(404, description="No work item carries that key.")
+    @blp.alt_response(409, description="The item is not queued, or another writer won.")
+    def post(self, issue_key: str) -> WorkItem:
+        """Drop the start delay on one issue.
+
+        A new issue waits ``jira.start_delay_seconds`` after Jira created it, because a
+        person often keeps editing an issue after writing it. This says the writing is
+        finished. The worker claims the issue on its next poll.
+
+        The route takes no body. There is one decision and it carries no options.
+
+        A missing item answers 404. An item that is not queued answers 409, because the
+        request names a real item and asks for a change the item cannot take. A lost race
+        answers 409 too, for the same reason.
+
+        An item that nothing holds answers 200. The flag reads true afterwards and changes
+        nothing, which makes a repeated call safe.
+
+        :param issue_key: The Jira issue key, such as ``SOD-412``.
+        :returns: The item, with the delay waived.
+        """
+        ctx = context()
+        if ctx.reader.work_item(issue_key) is None:
+            abort(404, message=f"no work item {issue_key!r} is recorded")
+        try:
+            return ctx.writer.start_now(issue_key, by="api")
+        except StartNowError as exc:
             abort(409, message=str(exc))
 
 

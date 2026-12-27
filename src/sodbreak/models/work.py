@@ -7,6 +7,10 @@ different query than one that uses a status.
 A lease stops two workers from claiming one issue. The lease carries a timeout, so a
 crashed worker releases its issue rather than holding it forever.
 
+A start delay holds a new issue back. :meth:`WorkItem.is_held` runs the clock from the time
+Jira created the issue, which Jira never moves, so an edit does not extend the wait. It is a
+separate question from :meth:`WorkItem.is_claimable`, which answers about the lease alone.
+
 A question is how the loop reaches a person. Two things raise one. The loop may need an
 answer it cannot derive, and the Act stage may hit an approval gate. Both land in one queue,
 so a human reads one list rather than two.
@@ -15,7 +19,7 @@ so a human reads one list rather than two.
 from __future__ import annotations
 
 import enum
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from pydantic import BaseModel, Field
 
@@ -128,6 +132,10 @@ class WorkItem(BaseModel):
     labels: list[str] = Field(default_factory=list)
     url: str = Field(default="")
     jira_status: str = Field(default="", description="The status name Jira reported.")
+    jira_created_at: datetime | None = Field(
+        default=None,
+        description="When Jira created the issue. The start delay runs from this.",
+    )
     status: WorkItemStatus = WorkItemStatus.QUEUED
     lease: Lease | None = None
     branch: str | None = None
@@ -141,6 +149,10 @@ class WorkItem(BaseModel):
         gt=0.0,
         description="Scale the cycle token ceiling for the next cycle alone, then clear.",
     )
+    skip_start_delay: bool = Field(
+        default=False,
+        description="A person asked to start this issue before the delay elapsed.",
+    )
     updated_at: datetime | None = None
 
     def is_claimable(self, now: datetime) -> bool:
@@ -152,6 +164,44 @@ class WorkItem(BaseModel):
         if self.status in (WorkItemStatus.DONE, WorkItemStatus.FAILED):
             return False
         return self.lease is None or self.lease.is_expired(now)
+
+    def held_until(self, delay_seconds: int) -> datetime | None:
+        """Return when the start delay ends, or None when no delay applies.
+
+        Three cases return ``None``. A delay of zero turns the feature off. A waived delay
+        means a person already asked for the work. And an absent create time fails open,
+        because Jira always sets ``created``, so a missing value means a client problem
+        rather than a new issue. A frozen queue is the worse failure.
+
+        This answers the clock alone. It still returns a time after the wait ends, so a
+        page can print when the issue became claimable. Ask :meth:`is_held` whether the
+        wait still holds.
+
+        :param delay_seconds: The configured wait, from ``jira.start_delay_seconds``.
+        :returns: The time the wait ends, or ``None``.
+        """
+        if delay_seconds <= 0 or self.skip_start_delay or self.jira_created_at is None:
+            return None
+        created = self.jira_created_at
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        return created + timedelta(seconds=delay_seconds)
+
+    def is_held(self, now: datetime, delay_seconds: int) -> bool:
+        """Report whether the start delay has yet to elapse.
+
+        A person writes an issue and then keeps editing it. A cycle that starts at once
+        plans against half an issue. So a new issue waits.
+
+        This is a second question beside :meth:`is_claimable`, not part of it. That method
+        answers whether a lease holds the item, and the work detail page prints its answer.
+
+        :param now: The current time.
+        :param delay_seconds: The configured wait, from ``jira.start_delay_seconds``.
+        :returns: True when a worker must leave the item alone for now.
+        """
+        ends = self.held_until(delay_seconds)
+        return ends is not None and now < ends
 
     def branch_name(self, prefix: str = "sodbreak/") -> str:
         """Return the work branch name for this item.

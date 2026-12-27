@@ -300,12 +300,23 @@ class JiraSettings(BaseModel):
     on what the agent touches, because :meth:`~sodbreak.jira.queue.WorkQueue.refresh` writes
     every matched issue into the store and nothing filters a second time. So an unconfigured
     process reaches no board at all.
+
+    :attr:`start_delay_seconds` holds a new issue back. A person writes an issue and then
+    keeps editing it, and a cycle that starts at once plans against half an issue. The clock
+    runs from the time Jira created the issue, so an edit does not move it. A person who
+    wants the work sooner starts one issue early from the web UI, the API, or
+    ``sodbreak work start``.
     """
 
     url: str = ""
     project_key: str = ""
     jql: str = ""
     lease_seconds: int = Field(default=3600, ge=60)
+    start_delay_seconds: int = Field(
+        default=21600,
+        ge=0,
+        description="How long a new issue waits after Jira created it. 0 starts work at once.",
+    )
     page_size: int = Field(default=50, ge=1, le=100)
     cloud: bool | None = Field(
         default=None,

@@ -16,6 +16,7 @@ one configuration and one seeded store.
 
 from __future__ import annotations
 
+import datetime as dt
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -844,6 +845,109 @@ class TestRequeue:
         assert item.status is WorkItemStatus.QUEUED
 
 
+class TestTheStartNowButton:
+    """A person says the writing is finished, and the issue stops waiting.
+
+    A new issue waits six hours after Jira created it, because a person writes an issue and
+    then keeps editing it. The button drops the wait on one issue. It starts no cycle, and
+    the worker claims the issue on its next poll.
+
+    The create time comes from the real clock rather than from ``SEEDED_NOW``. The view
+    reads :func:`datetime.datetime.now`, so an item seeded in the past is never held.
+    """
+
+    @staticmethod
+    def hold(records: MemoryRecordStore) -> None:
+        """Make the seeded issue read queued, with a create time of now.
+
+        :param records: The record store.
+        """
+        put_work(
+            records,
+            make_work_item(status=WorkItemStatus.QUEUED, leased=False).model_copy(
+                update={"jira_created_at": dt.datetime.now(tz=dt.UTC)}
+            ),
+        )
+
+    def test_a_held_item_shows_the_button(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person reading a quiet queue needs the override on the same page."""
+        self.hold(records)
+        assert "Start this issue now" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_held_item_says_when_the_wait_ends(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Nothing visible happens for six hours, so the page has to say why."""
+        self.hold(records)
+        assert "held" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_running_item_hides_the_button(self, client: FlaskClient) -> None:
+        """The seeded item is running, and a running item started long ago."""
+        assert "Start this issue now" not in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_the_post_drops_the_wait(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """The worker claims the item on its next poll, which is the whole point."""
+        self.hold(records)
+        response = client.post(f"/work/{ISSUE_KEY}/start", data={"start": "Start now"})
+        assert response.status_code == 302
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.skip_start_delay is True
+        assert item.is_held(dt.datetime.now(tz=dt.UTC), 21600) is False
+
+    def test_the_post_redirects_back_to_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person stays where they were, and the page then shows no button."""
+        self.hold(records)
+        response = client.post(f"/work/{ISSUE_KEY}/start", data={"start": "Start now"})
+        assert response.headers["Location"].endswith(f"/work/{ISSUE_KEY}")
+
+    def test_it_flashes_what_happens_next(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Nothing visible happens for a minute, so the page has to say why."""
+        self.hold(records)
+        client.post(f"/work/{ISSUE_KEY}/start", data={"start": "Start now"})
+        assert "no longer waits" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_running_item_flashes_the_reason(self, client: FlaskClient) -> None:
+        """A stale page still carries the button, so the refusal reaches a person here."""
+        client.post(f"/work/{ISSUE_KEY}/start", data={"start": "Start now"})
+        assert "A start needs queued" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_an_unknown_issue_flashes_the_reason(self, client: FlaskClient) -> None:
+        """A typed URL reaches this route, and a person reads a sentence rather than a 500."""
+        response = client.post("/work/SOD-999/start", data={"start": "Start now"})
+        assert response.status_code == 302
+        assert "no work item exists" in page(client, "/work/")
+
+    def test_the_list_page_names_the_held_state(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """An operator reading a quiet queue needs the difference between held and empty."""
+        self.hold(records)
+        assert "held" in page(client, "/work/")
+
+
 class TestTheTokenCeilingField:
     """The retry form can raise the cycle token ceiling for one attempt.
 
@@ -1446,6 +1550,7 @@ class TestCsrf:
             ("/project/proposal", {"confirm": "Confirm the change"}),
             (f"/questions/{ISSUE_KEY}/{OPEN_QUESTION_ID}/answer", {"answer": "yes"}),
             (f"/work/{ISSUE_KEY}/requeue", {"requeue": "Try again"}),
+            (f"/work/{ISSUE_KEY}/start", {"start": "Start now"}),
             (f"/cycles/{CYCLE_ID}/say", {"message": "fix the lint error"}),
         ],
     )
@@ -1531,6 +1636,40 @@ class TestCsrf:
         item = reader.work_item(ISSUE_KEY)
         assert item is not None
         assert item.status is WorkItemStatus.FAILED
+
+    def test_the_start_form_checks_the_token_too(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """The API route of this name is exempt, so the inner check carries the HTML route.
+
+        The test exempts the view function rather than the blueprint, which leaves the
+        handler's own token check as the only guard. It must still refuse, and the issue must
+        keep waiting.
+        """
+        seed(records, blobs)
+        put_work(
+            records,
+            make_work_item(status=WorkItemStatus.QUEUED, leased=False).model_copy(
+                update={"jira_created_at": dt.datetime.now(tz=dt.UTC)}
+            ),
+        )
+        app = make_app(records, blobs, registry)
+        app.config.update(WTF_CSRF_ENABLED=True)
+        app.extensions["csrf"].exempt("sodbreak.web.views.work.start")
+        response = app.test_client().post(
+            f"/work/{ISSUE_KEY}/start",
+            data={"start": "Start this issue now"},
+            follow_redirects=True,
+        )
+        assert "that form is stale" in response.text
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.skip_start_delay is False
 
     def test_the_say_form_checks_the_token_too(
         self,

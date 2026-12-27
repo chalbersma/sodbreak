@@ -942,6 +942,92 @@ class TestWorkItem:
         assert item.status is WorkItemStatus.QUEUED
 
 
+class TestTheStartDelay:
+    """A new issue waits, because a person keeps editing one after writing it.
+
+    The clock runs from the Jira create time, which Jira sets once and never moves. So an
+    issue a person edits for two days still starts six hours after it was written.
+
+    The delay is a second question beside :meth:`WorkItem.is_claimable`, not part of it.
+    That method answers about the lease, and the work detail page prints its answer, so
+    folding the delay into it would change what the page says with no edit to the page.
+    """
+
+    DELAY = 21600
+
+    @staticmethod
+    def _item(**changes: object) -> WorkItem:
+        fields: dict[str, object] = {
+            "key": "SOD-412",
+            "summary": "Add an audit log.",
+            "jira_created_at": NOW,
+        }
+        fields.update(changes)
+        return WorkItem(**fields)  # type: ignore[arg-type]
+
+    def test_a_fresh_issue_waits(self) -> None:
+        item = self._item()
+        assert item.is_held(NOW + dt.timedelta(hours=5), self.DELAY) is True
+
+    def test_the_wait_ends_six_hours_after_jira_created_it(self) -> None:
+        item = self._item()
+        assert item.held_until(self.DELAY) == NOW + dt.timedelta(hours=6)
+
+    def test_an_issue_past_its_wait_is_free(self) -> None:
+        item = self._item()
+        assert item.is_held(NOW + dt.timedelta(hours=7), self.DELAY) is False
+
+    def test_the_wait_ends_on_the_second(self) -> None:
+        """One second either side of the boundary, so an off by one shows up here."""
+        item = self._item()
+        assert item.is_held(NOW + dt.timedelta(seconds=self.DELAY - 1), self.DELAY) is True
+        assert item.is_held(NOW + dt.timedelta(seconds=self.DELAY), self.DELAY) is False
+
+    def test_a_zero_delay_holds_nothing(self) -> None:
+        """This is how an operator turns the feature off."""
+        item = self._item()
+        assert item.is_held(NOW, 0) is False
+        assert item.held_until(0) is None
+
+    def test_a_waived_delay_holds_nothing(self) -> None:
+        """A person pressed the button, so the issue starts on the next poll."""
+        item = self._item(skip_start_delay=True)
+        assert item.is_held(NOW, self.DELAY) is False
+        assert item.held_until(self.DELAY) is None
+
+    def test_an_issue_with_no_create_time_holds_nothing(self) -> None:
+        """The fail open rule. Jira always sets created, so an absent value is a fault.
+
+        A frozen queue is the worse failure. Failing closed would stop every claim on one
+        parse bug, and an unattended worker would look healthy while doing nothing. This
+        also makes the rollout correct, because every item already stored carries no create
+        time and each one is older than the delay.
+        """
+        item = self._item(jira_created_at=None)
+        assert item.is_held(NOW, self.DELAY) is False
+        assert item.held_until(self.DELAY) is None
+
+    def test_a_naive_create_time_reads_as_utc(self) -> None:
+        """A comparison between a naive time and a zone aware clock raises in Python."""
+        item = self._item(jira_created_at=NOW.replace(tzinfo=None))
+        assert item.is_held(NOW + dt.timedelta(hours=1), self.DELAY) is True
+
+    def test_the_wait_still_reads_after_it_ends(self) -> None:
+        """A page prints when the issue became claimable, so this answers past the end."""
+        item = self._item()
+        assert item.held_until(self.DELAY) == NOW + dt.timedelta(hours=6)
+        assert item.is_held(NOW + dt.timedelta(days=1), self.DELAY) is False
+
+    def test_a_held_item_is_still_claimable(self) -> None:
+        """The two questions stay apart. The queue asks both, and the page prints one."""
+        item = self._item()
+        assert item.is_claimable(NOW) is True
+        assert item.is_held(NOW, self.DELAY) is True
+
+    def test_a_new_item_waives_nothing_by_default(self) -> None:
+        assert self._item().skip_start_delay is False
+
+
 class TestQuestion:
     """A question is how the loop reaches a person, and both queues show one list."""
 

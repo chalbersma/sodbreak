@@ -32,6 +32,7 @@ instead. :class:`JiraApi` makes that injection a contract rather than a trick.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from requests.exceptions import HTTPError, RequestException
@@ -68,6 +69,7 @@ FIELDS = (
     "priority",
     "labels",
     "status",
+    "created",
     "updated",
 )
 
@@ -225,6 +227,27 @@ def _named(value: Any) -> str:
     if isinstance(value, dict):
         return str(value.get("name", ""))
     return ""
+
+
+def _timestamp(value: Any) -> datetime | None:
+    """Read one Jira timestamp.
+
+    Jira writes ``2026-12-27T14:46:48.000-0800`` on Data Center and a bare ``Z`` on some
+    Cloud routes. :func:`datetime.datetime.fromisoformat` reads both on Python 3.11 and
+    later, so this needs no hand written parser.
+
+    An unreadable value returns ``None`` rather than raising. The start delay fails open on
+    an absent create time, and one odd timestamp must not stop a whole poll.
+
+    :param value: The raw field value.
+    :returns: The time, or ``None``.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
 
 
 @dataclass(slots=True)
@@ -505,6 +528,7 @@ class JiraClient:
             labels=[str(label) for label in fields.get("labels") or []],
             url=self.browse_url(str(key)),
             jira_status=_named(fields.get("status")),
+            jira_created_at=_timestamp(fields.get("created")),
         )
 
     def work_items(

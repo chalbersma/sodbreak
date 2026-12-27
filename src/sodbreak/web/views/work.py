@@ -17,8 +17,8 @@ from werkzeug.wrappers import Response
 
 from sodbreak.models.work import WorkItemStatus
 from sodbreak.web.context import context
-from sodbreak.web.forms import RequeueForm
-from sodbreak.web.writer import RequeueError
+from sodbreak.web.forms import RequeueForm, StartNowForm
+from sodbreak.web.writer import RequeueError, StartNowError
 
 __all__ = ["bp"]
 
@@ -40,6 +40,7 @@ def index() -> str:
         statuses=tuple(WorkItemStatus),
         status=status,
         now=dt.datetime.now(tz=dt.UTC),
+        start_delay=ctx.settings.jira.start_delay_seconds,
     )
 
 
@@ -60,6 +61,8 @@ def detail(issue_key: str) -> str:
         questions=ctx.reader.questions(issue_key=issue_key),
         now=dt.datetime.now(tz=dt.UTC),
         form=RequeueForm(),
+        start_form=StartNowForm(),
+        start_delay=ctx.settings.jira.start_delay_seconds,
     )
 
 
@@ -91,4 +94,31 @@ def requeue(issue_key: str) -> Response:
             f"{issue_key} is back in the queue. The worker takes it on the next poll.{extra}",
             "ok",
         )
+    return redirect(url_for("work.detail", issue_key=issue_key))
+
+
+@bp.route("/<issue_key>/start", methods=["POST"])
+def start(issue_key: str) -> Response:
+    """Start one held work item before its delay elapses.
+
+    A new issue waits ``jira.start_delay_seconds`` after Jira created it, because a person
+    often keeps editing an issue after writing it. This button says the writing is finished.
+
+    The page shows the button on a held item alone. The write still checks the status, for
+    the same reason the requeue route does. A stale page shows the button after a worker has
+    already claimed the item.
+
+    :param issue_key: The Jira issue key.
+    :returns: A redirect back to the item.
+    """
+    form = StartNowForm()
+    if not form.validate_on_submit():
+        flash("that form is stale. Reload the page and try again.", "error")
+        return redirect(url_for("work.detail", issue_key=issue_key))
+    try:
+        context().writer.start_now(issue_key)
+    except StartNowError as exc:
+        flash(str(exc), "error")
+    else:
+        flash(f"{issue_key} no longer waits. The worker takes it on the next poll.", "ok")
     return redirect(url_for("work.detail", issue_key=issue_key))

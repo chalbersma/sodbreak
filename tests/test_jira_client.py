@@ -15,6 +15,7 @@ part an upgrade of the library would break.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -356,6 +357,53 @@ class TestMappingAnIssue:
     def test_no_site_url_gives_no_browse_url(self) -> None:
         client = JiraClient(api=FakeApi())
         assert client.browse_url("SOD-1") == ""
+
+
+class TestTheCreateTime:
+    """The start delay runs from this one field, so every shape Jira sends must parse.
+
+    Jira writes an offset with no colon on Data Center, and some Cloud routes write a bare
+    ``Z``. :func:`datetime.datetime.fromisoformat` reads both on this Python, so the client
+    needs no hand written parser. These tests hold that claim rather than assuming it.
+
+    An unreadable value gives ``None``, which the fail open rule then covers. Jira always
+    sets ``created``, so an absent value means a client problem rather than a new issue, and
+    a parse bug that froze the whole queue would be the worse failure.
+    """
+
+    def test_the_search_asks_jira_for_it(self) -> None:
+        """A field the search never asks for never arrives, however well the mapping reads."""
+        assert "created" in FIELDS
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (
+                "2026-12-27T14:46:48.000-0800",
+                dt.datetime(2026, 12, 27, 14, 46, 48, tzinfo=dt.timezone(-dt.timedelta(hours=8))),
+            ),
+            ("2026-12-27T14:46:48.000+0000", dt.datetime(2026, 12, 27, 14, 46, 48, tzinfo=dt.UTC)),
+            ("2026-12-27T22:46:48.000Z", dt.datetime(2026, 12, 27, 22, 46, 48, tzinfo=dt.UTC)),
+        ],
+    )
+    def test_a_real_jira_timestamp_parses(self, raw: str, expected: dt.datetime) -> None:
+        item = a_client(FakeApi()).work_item(an_issue(created=raw))
+        assert item.jira_created_at == expected
+
+    def test_the_offset_survives_the_parse(self) -> None:
+        """A naive value would compare wrongly against a zone aware clock."""
+        item = a_client(FakeApi()).work_item(an_issue(created="2026-12-27T14:46:48.000-0800"))
+        assert item.jira_created_at is not None
+        assert item.jira_created_at.tzinfo is not None
+
+    @pytest.mark.parametrize("raw", ["", "   ", "yesterday", None, 42])
+    def test_an_unreadable_value_gives_none_rather_than_a_raise(self, raw: object) -> None:
+        item = a_client(FakeApi()).work_item(an_issue(created=raw))
+        assert item.jira_created_at is None
+
+    def test_an_absent_key_gives_none(self) -> None:
+        """Every item already in a store carries no create time, and each claims at once."""
+        assert a_client(FakeApi()).work_item(an_issue()).jira_created_at is None
 
 
 class TestPagingADataCenterSearch:

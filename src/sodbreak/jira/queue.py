@@ -16,6 +16,11 @@ Reacquiring would open a window for a second worker between the release and the 
 One property is deliberate and worth stating. :meth:`WorkQueue.refresh` never overwrites
 the sodbreak status or the lease of an issue it already knows. A Jira refresh updates the
 text, the labels, and the Jira status only. Otherwise every poll would drop a live lease.
+
+A start delay holds a new issue back from every claim. :meth:`WorkQueue.claim` is the gate,
+because the web process reaches it too. The clock runs from the time Jira created the issue,
+so an edit does not extend the wait. A person starts one issue early, and
+:meth:`WorkQueue.refresh` leaves that choice alone.
 """
 
 from __future__ import annotations
@@ -98,6 +103,9 @@ class WorkQueue:
     :ivar lease_seconds: How long one claim holds.
     :ivar owner: This worker's id.
     :ivar branch_prefix: The work branch prefix, from ``forge.branch_prefix``.
+    :ivar start_delay_seconds: How long a new issue waits after Jira created it. ``0``
+        starts work on the next poll. The default is ``0`` rather than the configured
+        21600, because a caller that builds the queue by hand asks for no delay.
     """
 
     client: JiraClient
@@ -105,6 +113,7 @@ class WorkQueue:
     lease_seconds: int = 3600
     owner: str = ""
     branch_prefix: str = "sodbreak/"
+    start_delay_seconds: int = 0
 
     def __post_init__(self) -> None:
         """Fill in the owner when the caller left it empty."""
@@ -134,6 +143,7 @@ class WorkQueue:
             lease_seconds=settings.jira.lease_seconds,
             owner=owner,
             branch_prefix=settings.forge.branch_prefix,
+            start_delay_seconds=settings.jira.start_delay_seconds,
         )
 
     def stored(self, issue_key: str) -> tuple[WorkItem, int] | None:
@@ -170,6 +180,10 @@ class WorkQueue:
         and its cycle history. Only the Jira side of the item changes. A refresh that
         overwrote the lease would drop a live claim on every poll.
 
+        ``skip_start_delay`` stays out of the merge below for the same reason. A person sets
+        that flag to start one issue early, and a refresh runs on every poll, so merging it
+        would put the issue back on hold seconds later.
+
         :param jql: The query. ``None`` uses ``jira.jql``.
         :param max_issues: Stop after this many issues.
         :returns: The items the query matched, as the store now holds them.
@@ -192,6 +206,7 @@ class WorkQueue:
                     "labels": fresh.labels,
                     "url": fresh.url,
                     "jira_status": fresh.jira_status,
+                    "jira_created_at": fresh.jira_created_at,
                 }
             )
             self.save(merged, expected_version=version)
@@ -201,16 +216,20 @@ class WorkQueue:
     def claim(self, issue_key: str) -> WorkItem | None:
         """Take the lease on one issue.
 
+        This is the gate for the start delay, not :meth:`next_item`. The web process and a
+        second worker both reach this method, so a check in the poll loop alone would leave
+        those paths open.
+
         :param issue_key: The Jira issue key.
-        :returns: The leased item, or None when the item is unclaimable or another worker
-            won the race.
+        :returns: The leased item, or None when the item is unclaimable, the start delay
+            still holds it, or another worker won the race.
         """
         held = self.stored(issue_key)
         if held is None:
             return None
         item, version = held
         now = _now()
-        if not item.is_claimable(now):
+        if not item.is_claimable(now) or item.is_held(now, self.start_delay_seconds):
             return None
         leased = item.model_copy(
             update={
@@ -234,7 +253,8 @@ class WorkQueue:
         :returns: The leased item, or None when nothing is claimable.
         """
         for item in self.refresh(jql):
-            if not item.is_claimable(_now()):
+            now = _now()
+            if not item.is_claimable(now) or item.is_held(now, self.start_delay_seconds):
                 continue
             claimed = self.claim(item.key)
             if claimed is not None:

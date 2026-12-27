@@ -159,6 +159,27 @@ Both actions repeat safely, so a deployment hook runs `init` on every upgrade. S
 :prog: sodbreak storage
 ```
 
+## sodbreak work
+
+Read the work queue, and start one held issue early. A new issue waits
+`jira.start_delay_seconds` after Jira created it, because a person often keeps editing an
+issue after writing it. `list` and `show` print that wait, so a person reads why nothing is
+running before reaching for the override.
+
+`start` drops the wait on one issue. It sets one stored flag and nothing else. It runs no
+cycle, and the worker claims the issue on its next poll. The flag never clears, which makes a
+repeated call safe.
+
+Note that `sodbreak cycle run --work-item ABC-412` never waits. It reads the issue straight
+from Jira and takes no lease, so the delay does not reach it. See
+[the cycle loop](loop.md) for the clock and the fail open rule.
+
+```{argparse}
+:module: sodbreak.cli.work_cmd
+:func: get_argparse
+:prog: sodbreak work
+```
+
 ## sodbreak worker
 
 The worker polls the Jira queue and runs one cycle per claimed issue. It needs a Jira site,

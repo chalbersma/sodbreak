@@ -23,7 +23,14 @@ from wtforms.validators import DataRequired, Length
 from sodbreak.loop.continuations import MAX_MESSAGE
 from sodbreak.web.writer import TOKEN_MULTIPLIERS
 
-__all__ = ["MAX_ANSWER", "AnswerForm", "ProposalForm", "RequeueForm", "SayForm"]
+__all__ = [
+    "MAX_ANSWER",
+    "AnswerForm",
+    "ProposalForm",
+    "RequeueForm",
+    "SayForm",
+    "StartNowForm",
+]
 
 #: How long a free text answer may be.
 MAX_ANSWER = 2000
@@ -104,3 +111,16 @@ class RequeueForm(FlaskForm):
         description="Raise the cycle token ceiling for this attempt alone.",
     )
     requeue = SubmitField("Try this issue again")
+
+
+class StartNowForm(FlaskForm):
+    """Start one held work item before its delay elapses.
+
+    The route reads the issue key from the path, so the form names no issue. One submit
+    field and nothing to edit, because the decision carries no options.
+
+    A replayed post is harmless, because the flag already reads true and
+    :meth:`~sodbreak.web.writer.StoreWriter.start_now` refuses an item that is not queued.
+    """
+
+    start = SubmitField("Start this issue now")

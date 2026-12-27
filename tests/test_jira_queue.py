@@ -37,6 +37,9 @@ if TYPE_CHECKING:
 
 START = dt.datetime(2026, 12, 8, 9, 0, tzinfo=dt.UTC)
 
+#: Six hours, the configured default start delay.
+DELAY = 21600
+
 
 class LosingStore(MemoryRecordStore):
     """A record store that can refuse every compare-and-set write.
@@ -507,6 +510,153 @@ class TestMovingAnIssueAlong:
         assert queue.lease_seconds == 120
         assert queue.branch_prefix == "bots/"
         assert queue.owner != ""
+
+    def test_the_start_delay_comes_from_the_settings(
+        self, client: JiraClient, records: MemoryRecordStore, no_config_file: Path
+    ) -> None:
+        """A queue built by hand waits on nothing, and a configured one waits six hours."""
+        settings = load_settings(None, jira={"start_delay_seconds": DELAY})
+        queue = WorkQueue.from_settings(settings, client=client, records=records)
+        assert queue.start_delay_seconds == DELAY
+        assert WorkQueue(client=client, records=records).start_delay_seconds == 0
+
+
+class TestTheStartDelay:
+    """A new issue waits before any worker claims it.
+
+    A person writes an issue and then keeps editing it. The summary changes, the description
+    grows, and the acceptance criteria arrive last. A cycle that starts on the first poll
+    plans against half an issue.
+
+    The clock runs from the Jira create time, which Jira sets once and never moves. The
+    search also asks for ``updated``, which would restart the clock on every edit. The queue
+    does not read it.
+    """
+
+    @pytest.fixture
+    def api(self) -> FakeApi:
+        """Build a fake holding one issue Jira created at :data:`START`.
+
+        :returns: The fake.
+        """
+        return FakeApi([{"issues": [an_issue("SOD-1", created=START.isoformat())], "total": 1}])
+
+    @pytest.fixture
+    def queue(self, client: JiraClient, records: MemoryRecordStore) -> WorkQueue:
+        """Build a queue that holds a new issue for six hours.
+
+        :param client: The Jira client.
+        :param records: The record store.
+        :returns: The queue.
+        """
+        return WorkQueue(
+            client=client,
+            records=records,
+            lease_seconds=600,
+            owner="worker-a",
+            start_delay_seconds=DELAY,
+        )
+
+    def test_a_fresh_issue_is_not_claimed(self, queue: WorkQueue) -> None:
+        with time_machine.travel(START + dt.timedelta(hours=5), tick=False):
+            assert queue.next_item() is None
+
+    @staticmethod
+    def _page(**fields: object) -> dict[str, object]:
+        """Build one scripted search answer holding the issue.
+
+        :class:`FakeApi` pops one page per search, and every poll searches, so a test that
+        polls twice scripts two pages.
+
+        :param fields: Field values that replace the defaults.
+        :returns: The page.
+        """
+        return {"issues": [an_issue("SOD-1", created=START.isoformat(), **fields)], "total": 1}
+
+    def test_the_issue_claims_once_the_wait_ends(self, queue: WorkQueue, api: FakeApi) -> None:
+        with time_machine.travel(START + dt.timedelta(hours=5), tick=False) as traveller:
+            assert queue.next_item() is None
+            api.pages.append(self._page())
+            traveller.move_to(START + dt.timedelta(hours=7))
+            claimed = queue.next_item()
+        assert claimed is not None
+        assert claimed.key == "SOD-1"
+
+    def test_claim_is_the_gate_rather_than_the_poll_loop(self, queue: WorkQueue) -> None:
+        """The web process and a second worker reach claim without ever calling next_item."""
+        with time_machine.travel(START + dt.timedelta(hours=1), tick=False):
+            queue.refresh()
+            assert queue.claim("SOD-1") is None
+
+    def test_a_held_issue_still_reads_as_claimable(self, queue: WorkQueue) -> None:
+        """The lease question and the delay question stay apart, and the page prints one."""
+        with time_machine.travel(START + dt.timedelta(hours=1), tick=False):
+            item = queue.refresh()[0]
+            assert item.is_claimable(dt.datetime.now(tz=dt.UTC)) is True
+            assert item.is_held(dt.datetime.now(tz=dt.UTC), DELAY) is True
+
+    def test_an_edit_does_not_extend_the_wait(self, queue: WorkQueue, api: FakeApi) -> None:
+        """This is the whole point of reading created rather than updated."""
+        with time_machine.travel(START + dt.timedelta(hours=5), tick=False) as traveller:
+            queue.refresh()
+            edited = START + dt.timedelta(hours=5, minutes=30)
+            traveller.move_to(edited)
+            api.pages.append(self._page(summary="A later summary", updated=edited.isoformat()))
+            again = queue.refresh()[0]
+            assert again.summary == "A later summary"
+            assert again.jira_created_at == START
+            api.pages.append(self._page(summary="A later summary", updated=edited.isoformat()))
+            traveller.move_to(START + dt.timedelta(hours=7))
+            assert queue.next_item() is not None
+
+    def test_a_refresh_carries_the_create_time_onto_a_known_item(
+        self, client: JiraClient, records: MemoryRecordStore, api: FakeApi
+    ) -> None:
+        """Every item stored before this feature holds none, and a poll fills it in."""
+        plain = FakeApi([{"issues": [an_issue("SOD-1")], "total": 1}])
+        first = WorkQueue(client=JiraClient(url=client.url, api=plain, _jql="x"), records=records)
+        assert first.refresh()[0].jira_created_at is None
+        later = WorkQueue(client=client, records=records, start_delay_seconds=DELAY)
+        assert later.refresh()[0].jira_created_at == START
+
+    def test_a_refresh_keeps_the_override(self, queue: WorkQueue, api: FakeApi) -> None:
+        """The regression the refresh merge list protects, and the one most likely to break.
+
+        A refresh runs on every poll. Merging ``skip_start_delay`` from the Jira side would
+        put the issue back on hold seconds after a person started it.
+        """
+        with time_machine.travel(START + dt.timedelta(hours=1), tick=False):
+            queue.refresh()
+            held = queue.stored("SOD-1")
+            assert held is not None
+            item, version = held
+            queue.save(item.model_copy(update={"skip_start_delay": True}), expected_version=version)
+            api.pages.append(self._page())
+            again = queue.refresh()[0]
+            assert again.skip_start_delay is True
+            assert queue.claim("SOD-1") is not None
+
+    def test_a_zero_delay_claims_at_once(
+        self, client: JiraClient, records: MemoryRecordStore
+    ) -> None:
+        """This is how an operator turns the feature off."""
+        queue = WorkQueue(client=client, records=records, start_delay_seconds=0)
+        with time_machine.travel(START, tick=False):
+            assert queue.next_item() is not None
+
+    @pytest.mark.parametrize("delay", [0, 60, DELAY])
+    def test_an_issue_with_no_create_time_claims_at_once(
+        self, client: JiraClient, records: MemoryRecordStore, delay: int
+    ) -> None:
+        """The fail open rule. A parse bug must not freeze the whole queue."""
+        plain = FakeApi([{"issues": [an_issue("SOD-1")], "total": 1}])
+        queue = WorkQueue(
+            client=JiraClient(url=client.url, api=plain, _jql="project = SOD"),
+            records=records,
+            start_delay_seconds=delay,
+        )
+        with time_machine.travel(START, tick=False):
+            assert queue.next_item() is not None
 
 
 class TestAskingAQuestion:

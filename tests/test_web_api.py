@@ -13,6 +13,7 @@ imports them. One application builder keeps the two halves on one configuration.
 
 from __future__ import annotations
 
+import datetime as dt
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -586,8 +587,10 @@ class TestWorkRequeue:
         assert "post" in paths[f"{PREFIX}/work/{{issue_key}}/requeue"]
 
     def test_the_document_says_the_api_is_not_read_only(self, client: FlaskClient) -> None:
-        """The description claimed every endpoint was a read. One is not."""
-        assert "requeue" in get(client, "/openapi.json")["info"]["description"]
+        """The description claimed every endpoint was a read. Two are not."""
+        description = get(client, "/openapi.json")["info"]["description"]
+        assert "requeue" in description
+        assert "start" in description
 
 
 class TestTheRequeueTokenMultiplier:
@@ -691,6 +694,81 @@ class TestTheRequeueTokenMultiplier:
         assert field["maximum"] == MAX_TOKEN_MULTIPLIER
 
 
+class TestWorkStart:
+    """A caller says the writing is finished, and the issue stops waiting.
+
+    A new issue waits six hours after Jira created it, because a person writes an issue and
+    then keeps editing it. This endpoint drops the wait on one issue. It starts no cycle.
+    The worker claims the item on its next poll.
+
+    The create time comes from the real clock rather than from ``SEEDED_NOW``. The schema
+    reads :func:`datetime.datetime.now` through the model, so an item seeded in the past is
+    never held.
+    """
+
+    @staticmethod
+    def hold(records: MemoryRecordStore) -> None:
+        """Make the seeded issue read queued, with a create time of now.
+
+        :param records: The record store.
+        """
+        put_work(
+            records,
+            make_work_item(status=WorkItemStatus.QUEUED, leased=False).model_copy(
+                update={"jira_created_at": dt.datetime.now(tz=dt.UTC)}
+            ),
+        )
+
+    def test_a_held_item_stops_waiting(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """This is the whole endpoint. Everything else is a refusal."""
+        self.hold(records)
+        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/start")
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["skip_start_delay"] is True
+
+    def test_the_read_endpoint_then_agrees(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A write the next read cannot see is a write that reached no store."""
+        self.hold(records)
+        client.post(f"{PREFIX}/work/{ISSUE_KEY}/start")
+        assert get(client, f"/work/{ISSUE_KEY}")["skip_start_delay"] is True
+
+    def test_the_status_does_not_move(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The endpoint waives a wait. It claims nothing and it runs nothing."""
+        self.hold(records)
+        assert client.post(f"{PREFIX}/work/{ISSUE_KEY}/start").get_json()["status"] == "queued"
+
+    def test_an_unknown_issue_is_a_404(self, client: FlaskClient) -> None:
+        """The request names an item that does not exist, so nothing can act on it."""
+        assert client.post(f"{PREFIX}/work/SOD-999/start").status_code == 404
+
+    def test_an_item_that_is_not_queued_is_a_409(self, client: FlaskClient) -> None:
+        """The seeded item is running. It names a real item and asks for an illegal change."""
+        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/start")
+        assert response.status_code == 409
+        assert "A start needs queued" in response.get_json()["message"]
+
+    def test_a_get_is_not_allowed(self, client: FlaskClient) -> None:
+        """A write behind a GET would run from a link, and this one leads to real spend."""
+        assert status(client, f"/work/{ISSUE_KEY}/start") == 405
+
+    def test_the_endpoint_appears_in_the_document(self, client: FlaskClient) -> None:
+        """A write nobody documents is a write nobody audits."""
+        paths = get(client, "/openapi.json")["paths"]
+        assert "post" in paths[f"{PREFIX}/work/{{issue_key}}/start"]
+
+
 class TestTheCsrfExemption:
     """Cover the exemption the requeue endpoint needs, and its blast radius.
 
@@ -728,6 +806,18 @@ class TestTheCsrfExemption:
     ) -> None:
         """Without the exemption this answers 400, and no client could ever reach it."""
         assert guarded.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue").status_code == 200
+
+    def test_the_start_endpoint_takes_a_post_with_no_token(
+        self,
+        guarded: FlaskClient,
+    ) -> None:
+        """Without the exemption this answers 400, and no client could ever reach it.
+
+        The fixture seeds a failed item, so the handler refuses the start with a 409. That
+        refusal is the proof. It comes from the handler, which means the request passed the
+        token check.
+        """
+        assert guarded.post(f"{PREFIX}/work/{ISSUE_KEY}/start").status_code == 409
 
     def test_every_exempt_name_is_a_registered_blueprint(self) -> None:
         """A typo here would leave the route unreachable rather than fail loudly."""
@@ -794,7 +884,10 @@ class TestTheApiWrites:
     """
 
     #: Every route the API may answer with something other than a read.
-    WRITES = (f"{PREFIX}/work/<issue_key>/requeue",)
+    WRITES = (
+        f"{PREFIX}/work/<issue_key>/requeue",
+        f"{PREFIX}/work/<issue_key>/start",
+    )
 
     @pytest.mark.parametrize(
         "path",

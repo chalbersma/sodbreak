@@ -30,7 +30,25 @@
         free
       {% endif %}
     </dd>
+    {# Claimable answers about the lease alone. The start delay is a second question, so it
+       gets its own row rather than folding into this one. #}
     <dt>Claimable</dt><dd>{{ 'yes' if item.is_claimable(now) else 'no' }}</dd>
+    <dt>Jira created</dt><dd>{{ item.jira_created_at or 'not recorded' }}</dd>
+    <dt>Start delay</dt>
+    <dd>
+      {% if item.is_held(now, start_delay) %}
+        <span class="tag warn">held</span> until {{ item.held_until(start_delay) }}.
+        A new issue waits, because a person often keeps editing one after writing it.
+      {% elif item.skip_start_delay %}
+        a person already started this issue
+      {% elif start_delay <= 0 %}
+        off. Every issue starts on the next poll.
+      {% elif not item.jira_created_at %}
+        nothing holds this issue. Jira recorded no create time.
+      {% else %}
+        elapsed at {{ item.held_until(start_delay) }}
+      {% endif %}
+    </dd>
     <dt>Token ceiling</dt>
     <dd>
       {% if item.token_multiplier %}
@@ -41,6 +59,26 @@
       {% endif %}
     </dd>
   </dl>
+
+  {% if item.is_held(now, start_delay) %}
+    <section>
+      <h2>Start now</h2>
+      <p class="note">
+        This issue waits until {{ item.held_until(start_delay) }}. The clock runs from the
+        time Jira created the issue, which Jira never moves, so an edit does not extend the
+        wait. A person writes an issue and then keeps editing it, and a cycle that starts at
+        once plans against half an issue.
+      </p>
+      <p class="note">
+        Press this when the writing is finished. It starts no cycle. It drops the wait on
+        this one issue, and the worker claims it on the next poll.
+      </p>
+      <form method="post" action="{{ url_for('work.start', issue_key=item.key) }}">
+        {{ start_form.hidden_tag() }}
+        {{ start_form.start(class="button primary") }}
+      </form>
+    </section>
+  {% endif %}
 
   {% if item.status == 'failed' %}
     <section>

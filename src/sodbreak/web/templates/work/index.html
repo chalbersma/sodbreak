@@ -24,6 +24,7 @@
         <th>Summary</th>
         <th>Status</th>
         <th>Jira status</th>
+        <th>Start delay</th>
         <th>Lease</th>
         <th>Branch</th>
         <th>Cycles</th>
@@ -36,6 +37,12 @@
           <td>{{ item.summary }}</td>
           <td>{{ item.status }}</td>
           <td>{{ item.jira_status or 'not recorded' }}</td>
+          {# An operator reading a quiet queue needs the difference between held and empty. #}
+          <td>
+            {% if item.is_held(now, start_delay) %}
+              <span class="tag warn">held</span> until {{ item.held_until(start_delay) }}
+            {% endif %}
+          </td>
           <td>
             {% if item.lease %}
               {{ item.lease.owner }} holds it for
@@ -48,7 +55,7 @@
           <td>{{ item.cycle_ids | length }}</td>
         </tr>
       {% else %}
-        <tr><td colspan="7">The queue holds no item with that status.</td></tr>
+        <tr><td colspan="8">The queue holds no item with that status.</td></tr>
       {% endfor %}
     </tbody>
   </table>

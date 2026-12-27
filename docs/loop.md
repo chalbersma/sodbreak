@@ -261,8 +261,46 @@ one lease period, so `WorkQueue.renew` extends the claim rather than reacquiring
 Reacquiring would open a window for a second worker.
 
 `WorkQueue.refresh` never overwrites the sodbreak status or the lease of an issue it already
-knows. A refresh updates the text, the labels, and the Jira status only. Otherwise every
-poll would drop a live lease.
+knows. A refresh updates the text, the labels, the Jira status, and the create time only.
+Otherwise every poll would drop a live lease.
+
+## The start delay
+
+A person writes an issue, then keeps editing it. The summary changes, the description grows,
+and the acceptance criteria arrive last. So a new issue waits before a worker takes it.
+`jira.start_delay_seconds` sets the wait, and the default is 21600, which is six hours. A
+value of `0` turns the feature off.
+
+**The Jira create time starts the clock.** Jira sets `created` once and never moves it, so an
+issue that a person edits for two days still starts six hours after it was written. The
+search also asks Jira for `updated`, and the delay deliberately ignores it. An edit that
+restarted the clock would let one typo postpone the work again.
+
+**An issue with no create time is claimable at once.** This is a fail open rule, and it has
+three reasons. Jira always sets `created`, so an absent value means a client problem rather
+than a real condition. A frozen queue is the worse failure, because an unattended worker
+would look healthy while claiming nothing. And it makes the rollout correct, because every
+item written before this feature carries no create time.
+
+`WorkItem.is_claimable` keeps its own meaning, which is that no lease and no terminal status
+holds the item. The delay is a second question, and `WorkItem.is_held` answers it.
+`WorkQueue.claim` tests both. `claim` is the gate rather than `next_item`, because the web
+process and a second worker both reach `claim`.
+
+A person overrides the wait on one issue from three places.
+
+1. **The web UI.** The work detail page shows a `Start this issue now` button while the issue
+   waits.
+2. **The API.** `POST /api/v1/work/<issue_key>/start` needs no request body.
+3. **The command line.** `sodbreak work start SOD-412`.
+
+All three set one stored flag, `skip_start_delay`. The flag never clears, which makes a
+repeated call safe. Nothing starts a cycle, and the worker claims the issue on its next poll.
+`WorkQueue.refresh` leaves the flag alone, because the flag is sodbreak state rather than
+Jira state, and a refresh runs on every poll.
+
+Note that `sodbreak cycle run --work-item SOD-412` never waits. It reads the issue straight
+from Jira and takes no lease, so the delay does not reach it.
 
 ## The question queue, with two doors
 

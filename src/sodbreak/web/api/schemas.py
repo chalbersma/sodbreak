@@ -495,6 +495,11 @@ class WorkItemSchema(_Base):
     labels = ma.fields.List(ma.fields.String(), load_default=list)
     url = ma.fields.String(load_default="")
     jira_status = ma.fields.String(load_default="")
+    jira_created_at = ma.fields.AwareDateTime(
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "When Jira created the issue. The start delay runs from this."},
+    )
     status = ma.fields.Enum(WorkItemStatus, by_value=True, load_default=WorkItemStatus.QUEUED)
     lease = ma.fields.Nested(LeaseSchema, allow_none=True, load_default=None)
     branch = ma.fields.String(allow_none=True, load_default=None)
@@ -504,6 +509,10 @@ class WorkItemSchema(_Base):
         allow_none=True,
         load_default=None,
         metadata={"description": "The token ceiling scale the next cycle runs under."},
+    )
+    skip_start_delay = ma.fields.Boolean(
+        load_default=False,
+        metadata={"description": "A person asked to start this issue before the delay elapsed."},
     )
     updated_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
 

@@ -1,7 +1,7 @@
-"""Cover the maturity decision, the requeue, and the requested turn.
+"""Cover the maturity decision, the requeue, the early start, and the requested turn.
 
-The web process reads almost everything and writes four things. The answer path belongs to
-:class:`~sodbreak.jira.feedback.FeedbackChannel`, so this module covers the other three.
+The web process reads almost everything and writes five things. The answer path belongs to
+:class:`~sodbreak.jira.feedback.FeedbackChannel`, so this module covers the other four.
 :mod:`tests.test_loop_continuations` covers the turn queue itself, so :class:`TestSay` covers
 only the delegation.
 
@@ -26,6 +26,7 @@ from sodbreak.web.writer import (
     TOKEN_MULTIPLIERS,
     ProposalError,
     RequeueError,
+    StartNowError,
     StoreWriter,
 )
 from test_web_reader import (
@@ -576,6 +577,141 @@ class TestTheTokenMultiplier:
     def test_the_first_choice_changes_nothing(self) -> None:
         """A select renders its first choice by default, so that one must be the plain retry."""
         assert TOKEN_MULTIPLIERS[0][0] == 1.0
+
+
+class TestStartNow:
+    """A person says the writing is finished, and the issue stops waiting.
+
+    A new issue waits ``jira.start_delay_seconds`` after Jira created it. This write sets
+    one flag. It runs no cycle, because a web request answers in milliseconds and a cycle
+    runs for minutes. The worker reads the flag on its next poll.
+    """
+
+    DELAY = 21600
+
+    @staticmethod
+    def _held(records: MemoryRecordStore) -> WorkItem:
+        """Write one queued item that Jira created just now.
+
+        :param records: The record store.
+        :returns: The item as it was written.
+        """
+        item = make_work_item(status=WorkItemStatus.QUEUED, leased=False).model_copy(
+            update={"jira_created_at": SEEDED_NOW}
+        )
+        put_work(records, item)
+        return item
+
+    def test_the_wait_drops(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        """This is the whole point. The worker skips a held item until something waives it."""
+        held = self._held(records)
+        assert held.is_held(SEEDED_NOW, self.DELAY) is True
+        assert writer.start_now(ISSUE_KEY).is_held(SEEDED_NOW, self.DELAY) is False
+
+    def test_the_flag_lands_on_the_item(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        self._held(records)
+        assert writer.start_now(ISSUE_KEY).skip_start_delay is True
+
+    def test_the_record_carries_it(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        """The worker reads the record rather than the returned model."""
+        self._held(records)
+        writer.start_now(ISSUE_KEY)
+        assert read_work(records).data["skip_start_delay"] is True
+
+    def test_the_status_stays_queued(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        """A status change would move the item in the index and start nothing in return."""
+        self._held(records)
+        assert writer.start_now(ISSUE_KEY).status is WorkItemStatus.QUEUED
+        assert read_work(records).status == WorkItemStatus.QUEUED.value
+
+    def test_the_create_time_stays(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        """The flag waives the wait. It does not rewrite what Jira recorded."""
+        self._held(records)
+        assert writer.start_now(ISSUE_KEY).jira_created_at == SEEDED_NOW
+
+    def test_it_bumps_the_version(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        """The write is conditional, so the next writer needs the version to move."""
+        self._held(records)
+        before = read_work(records).version
+        writer.start_now(ISSUE_KEY)
+        assert read_work(records).version == before + 1
+
+    def test_a_missing_item_raises(self, writer: StoreWriter) -> None:
+        """A typed issue key reaches here, and the message has to name it."""
+        with pytest.raises(StartNowError, match=ISSUE_KEY):
+            writer.start_now(ISSUE_KEY)
+
+    @pytest.mark.parametrize(
+        "status",
+        [
+            WorkItemStatus.LEASED,
+            WorkItemStatus.RUNNING,
+            WorkItemStatus.BLOCKED,
+            WorkItemStatus.DONE,
+            WorkItemStatus.FAILED,
+        ],
+    )
+    def test_only_a_queued_item_qualifies(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        status: WorkItemStatus,
+    ) -> None:
+        """A leased item already started, and a failed one needs a requeue instead."""
+        put_work(records, make_work_item(status=status, leased=False))
+        with pytest.raises(StartNowError, match=status.value):
+            writer.start_now(ISSUE_KEY)
+
+    def test_a_refused_start_changes_nothing(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """A stale page posts this button after a worker has claimed the item."""
+        put_work(records, make_work_item(status=WorkItemStatus.RUNNING, leased=True))
+        before = read_work(records)
+        with pytest.raises(StartNowError):
+            writer.start_now(ISSUE_KEY)
+        assert read_work(records) == before
+
+    def test_a_lost_race_raises(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two people pressing the button at once must not both report success."""
+        self._held(records)
+        monkeypatch.setattr(records, "put_if_unchanged", lambda *_args: False)
+        with pytest.raises(StartNowError, match="Reload"):
+            writer.start_now(ISSUE_KEY)
+
+    def test_a_second_call_is_harmless(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """A replayed post reaches here, and the flag already reads true."""
+        self._held(records)
+        writer.start_now(ISSUE_KEY)
+        assert writer.start_now(ISSUE_KEY).skip_start_delay is True
+
+    def test_an_item_that_waits_on_nothing_still_answers(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """A page can be stale by minutes, and refusing here would teach a person nothing."""
+        put_work(records, make_work_item(status=WorkItemStatus.QUEUED, leased=False))
+        assert writer.start_now(ISSUE_KEY).skip_start_delay is True
+
+    def test_the_author_reaches_the_log(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Three surfaces write here, so the log line says which one asked."""
+        self._held(records)
+        with caplog.at_level("INFO"):
+            writer.start_now(ISSUE_KEY, by="cli")
+        assert any(record.by == "cli" for record in caplog.records if hasattr(record, "by"))
 
 
 class TestSay:

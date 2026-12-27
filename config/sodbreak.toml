@@ -124,6 +124,14 @@ lease_seconds = 3600
 page_size = 50
 comment_on_question = true
 
+# Hold a new issue back for six hours. A person writes an issue and then keeps editing it, so
+# a cycle that starts at once plans against half an issue. The clock runs from the time Jira
+# created the issue, which Jira never moves, so an edit does not extend the wait.
+#
+# Set 0 to start work on the next poll. To start one issue early, press the button on its
+# work page, post to /api/v1/work/<key>/start, or run `sodbreak work start <key>`.
+start_delay_seconds = 21600
+
 # The coordinates below are private too, for the same reason. Set them in
 # config/sodbreak.local.toml, or export SODBREAK_FORGE_ORG and SODBREAK_FORGE_REPO.
 [forge]

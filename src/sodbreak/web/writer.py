@@ -1,12 +1,12 @@
 """The writes the web process owns.
 
-The web process reads almost everything and writes four things. A person answers a
+The web process reads almost everything and writes five things. A person answers a
 question. A person confirms or rejects a maturity change. A person returns a failed issue
-to the queue. A person tells a cycle to run one more Act turn. Those are the decisions the
-loop cannot make for itself.
+to the queue. A person starts a held issue early. A person tells a cycle to run one more Act
+turn. Those are the decisions the loop cannot make for itself.
 
 :class:`~sodbreak.jira.feedback.FeedbackChannel` already owns the answer path, and it
-writes the record without reaching Jira. So this module holds the other three.
+writes the record without reaching Jira. So this module holds the other four.
 
 Promotion is the one decision with no undo that matters. Raising maturity activates new
 targets, and a new target starts low, so the dashboard drops right after the change. A
@@ -19,6 +19,10 @@ to the same place. So it sits behind the API as well as behind a form. The write
 on purpose. It moves one status and drops one lease. It starts no cycle, because a web
 request must answer in milliseconds and a cycle runs for minutes. The worker picks the item
 up on its next poll.
+
+An early start is smaller still. It sets one flag and starts nothing, so the worker reads it
+on the next poll. The flag never clears, because a delay that already elapsed makes it
+meaningless.
 
 A requested Act turn follows the requeue pattern for the same reason, and
 :mod:`sodbreak.loop.continuations` owns the queue it writes to. :meth:`StoreWriter.say`
@@ -53,6 +57,7 @@ __all__ = [
     "TOKEN_MULTIPLIERS",
     "ProposalError",
     "RequeueError",
+    "StartNowError",
     "StoreWriter",
 ]
 
@@ -112,6 +117,14 @@ class RequeueError(Exception):
 
     The message says why in one sentence, because a form shows it to a person and the API
     puts it in the error body.
+    """
+
+
+class StartNowError(Exception):
+    """A work item cannot start before its delay elapses.
+
+    The message says why in one sentence, for the same two readers as
+    :class:`RequeueError`.
     """
 
 
@@ -259,6 +272,51 @@ class StoreWriter:
             },
         )
         return queued
+
+    def start_now(self, issue_key: str, *, by: str = "web") -> WorkItem:
+        """Let one issue skip the rest of its start delay.
+
+        A new issue waits ``jira.start_delay_seconds`` after Jira created it, because a
+        person often keeps editing an issue after writing it. A person who finished writing
+        sooner than that asks for the work here, and the worker claims the issue on its next
+        poll.
+
+        The flag never clears. Once the delay elapses it changes nothing, and a done or
+        failed item is unclaimable whatever it says. So this differs from
+        ``token_multiplier``, which a released lease clears because an attempt is over.
+
+        Only a queued item qualifies. A leased or running item already started. A done or
+        failed item is finished, and a failed one needs :meth:`requeue` instead.
+
+        :param issue_key: The Jira issue key.
+        :param by: Who asked. It goes into the log line.
+        :raises StartNowError: The store holds no such item, the status is not ``queued``,
+            or another writer changed the item first.
+        :returns: The item, with the delay waived.
+        """
+        pk, sk = work_key(issue_key)
+        found = self.records.get(pk, sk)
+        if found is None:
+            raise StartNowError(f"no work item exists for {issue_key}")
+        item = WorkItem.model_validate(found.data)
+        if item.status is not WorkItemStatus.QUEUED:
+            raise StartNowError(f"{issue_key} reads {item.status.value}. A start needs queued")
+        started = item.model_copy(
+            update={
+                "skip_start_delay": True,
+                "updated_at": dt.datetime.now(tz=dt.UTC),
+            }
+        )
+        written = self.records.put_if_unchanged(
+            work_record(started, version=found.version + 1), found.version
+        )
+        if not written:
+            raise StartNowError(f"another writer changed {issue_key}. Reload and try again")
+        LOGGER.info(
+            "a person waived the start delay",
+            extra={"project": self.project_id, "issue": issue_key, "by": by},
+        )
+        return started
 
     def say(self, cycle_id: str, message: str, *, by: str = "web") -> Continuation:
         """Tell one cycle to run one more Act turn.

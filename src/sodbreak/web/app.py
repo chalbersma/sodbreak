@@ -117,10 +117,12 @@ def _configure(app: Flask, settings: Settings) -> None:
             "info": {
                 "description": (
                     "Read what the sodbreak loop recorded. Every endpoint is a read, "
-                    "except one. POST /work/{issue_key}/requeue returns a failed issue "
-                    "to the queue, and the worker then runs a new cycle. That route "
-                    "carries no authentication in this build. Read possible_todo.md "
-                    "before any deployment leaves the loopback address."
+                    "except two. POST /work/{issue_key}/requeue returns a failed issue "
+                    "to the queue, and the worker then runs a new cycle. POST "
+                    "/work/{issue_key}/start drops the start delay on one issue, so the "
+                    "worker claims it on the next poll. Neither route carries "
+                    "authentication in this build. Read possible_todo.md before any "
+                    "deployment leaves the loopback address."
                 )
             }
         },
