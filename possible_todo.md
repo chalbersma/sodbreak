@@ -532,6 +532,16 @@ Work worth doing, then notes from the phase 6 build.
   is one command: start a container from `act.container_image` and run `command -v` per
   allowed name. That needs a daemon and a built image, so it belongs behind a marker such as
   `-m container`, out of the default run and in CI next to the image build.
+- Name the remedy when the sandbox image is absent. An Act run against a host with no
+  `sodbreak-sandbox:local` fails with the harness `WorkspaceUnavailableError`, which quotes
+  the whole `docker run` failure, including `pull access denied` and
+  `Run 'docker run --help'`. Every word of that is true and none of it says
+  `make sandbox-build`. A reader reasonably concludes the image lives in a registry they
+  cannot reach. Two fixes, and they stack. Check the image once before the run and fail with
+  one sentence naming the target, the way `make check` validates a check target before it
+  runs. Or check it at worker start, so the operator learns at boot rather than one cycle
+  later. The second is better, because a run that gets that far has already spent the Improve
+  and Plan stages.
 - Pin the Debian release the apt tools come from. `git` and `make` arrive through apt in the
   `tools` stage, because mise packages neither. git has no registry entry at all, and make
   has only a conda backend and an asdf source build. So those two versions follow
