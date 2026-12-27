@@ -34,7 +34,7 @@ from sodbreak.models.council import (
     TranscriptEventType,
     Verdict,
 )
-from sodbreak.models.cycle import Cycle, StageRecord
+from sodbreak.models.cycle import ActUnverified, Cycle, StageRecord
 from sodbreak.models.plan import Plan, PlanStep
 from sodbreak.models.score import (
     ComplianceStatus,
@@ -148,7 +148,11 @@ INSTANCES: dict[type[BaseModel], BaseModel] = {
     PlanStep: make_plan().steps[1],
     Plan: make_plan(),
     StageRecord: make_stages()[0].model_copy(
-        update={"error": "nothing went wrong", "token_limit": 2_000_000},
+        update={
+            "error": "nothing went wrong",
+            "token_limit": 2_000_000,
+            "unverified": ActUnverified(attempts=2, failed_commands=["make lint"]),
+        },
     ),
     Cycle: make_cycle(stages=make_stages()),
     Lease: Lease(owner="worker-1", acquired_at=_NOW, expires_at=_NOW + dt.timedelta(hours=1)),

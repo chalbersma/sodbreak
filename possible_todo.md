@@ -177,8 +177,10 @@ Four limits come out of the phase 4 work. The first two bound what a sweep can m
   them and the rubric needs tightening first. This gates the whole experiment, so run it early.
 - Try the harness `skills` extra. It would let the target library ship as agent skills rather
   than as pasted prompt text, which may score better.
-- Evaluate `TrajectoryJudge` and `RequireVerification` as an automatic gate before a pull
-  request reaches a human.
+- Evaluate `TrajectoryJudge` as an automatic gate before a pull request reaches a human.
+  `RequireVerification` already ships. See `src/sodbreak/act/checks.py` and
+  [the opinions page](docs/opinions.md). A judge answers a different question, which is
+  whether the run took a sensible path rather than whether a check passed.
 - Add a council cost ceiling that halts a sweep when spend passes a limit.
 - Move the last instruction prose out of the code side renderers. `_scorecard_text`,
   `_work_item_text`, and `_draft_text` in `councils.meta` each carry a sentence of
@@ -420,6 +422,13 @@ Work worth doing, then notes from the phase 6 build.
   traceback behind `--log-level DEBUG`, because a developer wants it.
 - Add a `bitbucket-pipelines.yml` beside the GitHub Actions workflow. sodbreak must run
   against both forges, and only one has CI today.
+- Write `make coverage` for sodbreak itself. The `coverage-gate` target activates at maturity
+  3 and asks for it. `make test` already runs coverage under `--cov-fail-under`, so the new
+  target is close to an alias. The Act check pre-flight finds a target by name, and it cannot
+  see a floor that another target enforces.
+- Write `make shellcheck` for sodbreak itself. The `lint-shell-shellcheck` target activates at
+  maturity 2 and asks for it. The repository holds few shell scripts today, and `docs/_tools/mmdc`
+  is Python on purpose. So decide whether sodbreak scores this one exempt or writes the target.
 - Evaluate `ctlptl` with a local registry, which mise can install, for a faster inner loop
   than build-and-import.
 - Add drift detection for the CloudFormation stacks. `cfn-ci-helper` does not provide it, so

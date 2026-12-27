@@ -46,6 +46,11 @@ Four properties matter.
 The fourth property is the one a reader notices. It is also the hardest to score, which is
 why it sits at level 5 rather than in the passing band.
 
+This target asks whether the site builds. [[docs-prose-linted]] at maturity 7 asks whether
+the markdown itself lints. Read the two together rather than as a duplicate. Sphinx catches
+a broken reference and an orphan page. It accepts an inconsistent heading level and a
+malformed table, which a markdown linter rejects.
+
 ## Evidence a council should look for
 
 - The build command, and whether it carries `-W`.

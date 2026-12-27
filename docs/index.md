@@ -61,6 +61,7 @@ concepts
 configuration
 storage
 targets
+opinions
 councils
 experiment
 loop

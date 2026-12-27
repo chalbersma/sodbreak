@@ -69,6 +69,8 @@ capabilities = [
     PromptInjectionDefender(),
     ToolBudgets(total=budget.act_tool_calls_limit),
     DetectLoops(action="error"),
+    RequireVerification(max_attempts=2, verification_commands=checks.verification_patterns()),
+    ToolOutputLimits(),
     WrapUpAtLimits(),
 ]
 ```
@@ -248,6 +250,79 @@ images must not do. A repository pinned to 3.12 would fail every `uv run` otherw
 `sandbox` stage clears `UV_PYTHON` and sets `UV_PYTHON_DOWNLOADS=automatic`, and no other
 stage does either.
 
+## The verification gate
+
+Nothing used to check the work before the stage committed it. A run that ended without an
+error went straight to a commit, a push, and a pull request. One observed run committed code
+that broke the linter, and a person found it by reading CI.
+
+`RequireVerification` closes that. It tracks every edit and every check inside the run. A run
+that would end after an edit with no passing check gets sent back to its tools with an
+instruction. After two redirects it gives up.
+
+`ActResult.unverified` then holds the attempt count and the failed check list.
+{meth}`~sodbreak.loop.stages.ActStage.run` reads it before `deliver`, so the stage fails and
+commits nothing. The worktree keeps the edits, so a retry under `max_act_runs` loses nothing.
+
+### Every check is a `make` target
+
+sodbreak knows nine directives, and it reads nothing else as a check.
+
+| Directive | Tool | Target that asks for it |
+| --- | --- | --- |
+| `make test` | pytest | `test-runner-pytest`, maturity 1 |
+| `make lint` | ruff | `lint-runner-ruff`, maturity 1 |
+| `make shellcheck` | shellcheck | `lint-shell-shellcheck`, maturity 2 |
+| `make coverage` | coverage | `coverage-gate`, maturity 3 |
+| `make tf-lint` | tflint | `lint-iac-terraform`, maturity 6 |
+| `make helm-lint` | helm | `lint-iac-helm`, maturity 6 |
+| `make cfn-lint` | cfn-lint | `lint-iac-cloudformation`, maturity 6 |
+| `make docker-lint` | hadolint | `lint-container-hadolint`, maturity 6 |
+| `make docs-lint` | pymarkdown | `docs-prose-linted`, maturity 7 |
+
+[Opinions](opinions.md) says why `make` is the only accepted shape. The short reason is that
+the gate reads the first token of a command, so one allowlist entry covers every tool a
+recipe runs.
+
+### Discovery runs inside the sandbox, never on the host
+
+A `Makefile` is a script, and the agent can write it. The worker runs on the host. So
+{func}`~sodbreak.act.checks.discover` starts one throwaway container, mounts the working tree
+read only, and reads the targets from inside it. This is the same hazard that put
+`--no-verify` and an empty `core.hooksPath` in the commit path.
+
+One container answers two readers, separated by a marker line.
+
+1. `make help`, parsed loosely. The first token of each line, with the ANSI codes stripped
+   and a trailing colon removed. sodbreak's own help target pads to 16 columns and colors the
+   name. Another repository prints something else.
+2. `make -n <target>` per directive. `make -n` prints a recipe and runs none of it, and an
+   absent target exits 2. That needs no output convention at all.
+
+The found set is the union of the two. A probe can only add a target that genuinely exists,
+and help can only add a target the repository advertises itself.
+
+**A missing target is not a failure.** Nothing warns, and nothing fails. A repository holding
+`test` and `lint` alone gets two checks.
+
+The run records an `ActEvent` of type `checks`, holding the found list, the absent list, and
+which reader answered. The transcript page renders it, so a person can see why a check did or
+did not run. `act_prompt` also names the found targets, which stops the agent from guessing a
+target name and poisoning the failed list with a target that never existed.
+
+### Two notes on the behavior
+
+**A wider pattern list never weakens the gate.** The gate is satisfied when at least one
+check ran and every recorded check passed. So
+{meth}`~sodbreak.act.checks.RepoChecks.verification_patterns` returns the discovered patterns
+plus every shipped default, rather than replacing them. Only two of the nine directives match
+a shipped default, so the union matters.
+
+**Every token limited run ends unverified.** `WrapUpAtLimits` makes the final request answer
+with no tools, and `RequireVerification` does not send that response back. So a run that hits
+a ceiling commits nothing. That is the correct outcome rather than a conflict. The stage then
+records both `token_limit` and `unverified`, and the retry button raises the ceiling.
+
 ## The limits, with their option names
 
 The harness answers most of this, so sodbreak writes almost no limit logic.
@@ -264,6 +339,8 @@ The harness answers most of this, so sodbreak writes almost no limit logic.
 | Runaway loop halt | `DetectLoops(action="error")` |
 | Graceful stop at a limit | `WrapUpAtLimits()` |
 | Untrusted input defense | `PromptInjectionDefender()` |
+| A check before the commit | `RequireVerification(max_attempts=2)` |
+| Bounded tool output | `ToolOutputLimits()` |
 
 `WrapUpAtLimits` matters more than it looks. A run that reaches a ceiling returns a partial
 answer rather than raising, so the stage records what the agent did reach rather than losing

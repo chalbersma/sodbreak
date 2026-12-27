@@ -47,6 +47,11 @@ Three markers separate a strong suite from a wide one.
 2. The boundaries have tests. The empty case, the single item case, and the limit.
 3. A skipped test carries a reason, and the reason is current.
 
+This target asks about the outcome. [[coverage-gate]] at maturity 3 asks about the
+mechanism, which is whether a `make coverage` target enforces a floor. Read the two
+together rather than as a duplicate. A council can answer this one only by reading the
+tests. It can answer the other one by reading one line of configuration.
+
 ## Evidence a council should look for
 
 - The coverage configuration, and whether a threshold is enforced.

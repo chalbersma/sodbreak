@@ -74,6 +74,26 @@
         form raises the ceiling for one attempt.
       </p>
     {% endif %}
+    {% if cycle.unverified_stages() %}
+      <p class="note warn">
+        One stage edited code and got no check to pass, so it committed nothing. The
+        worktree keeps the edits, and a retry starts from them. The failed checks are named
+        below.
+      </p>
+      <ul>
+        {% for record in cycle.unverified_stages() %}
+          <li>
+            {{ record.stage }} after {{ record.unverified.attempts }}
+            attempt{{ '' if record.unverified.attempts == 1 else 's' }}:
+            {% for command in record.unverified.failed_commands %}
+              <code>{{ command }}</code>{%- if not loop.last %}, {% endif %}
+            {% else %}
+              no check ran at all
+            {% endfor %}
+          </li>
+        {% endfor %}
+      </ul>
+    {% endif %}
     <table>
       <thead>
         <tr>
@@ -93,6 +113,9 @@
               {{ record.status }}
               {% if record.hit_token_limit() %}
                 <span class="tag warn" title="This stage used its whole token allowance.">token limit</span>
+              {% endif %}
+              {% if record.unverified is not none %}
+                <span class="tag warn" title="This stage edited code and got no check to pass, so it committed nothing.">unverified</span>
               {% endif %}
             </td>
             <td>{{ record.error or record.summary }}</td>

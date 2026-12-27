@@ -24,6 +24,7 @@ from sodbreak.models.usage import Usage
 __all__ = [
     "STAGE_ORDER",
     "TOKEN_LIMIT_SHARE",
+    "ActUnverified",
     "Cycle",
     "CycleStatus",
     "Stage",
@@ -80,6 +81,51 @@ class CycleStatus(enum.StrEnum):
     FAILED = "failed"
 
 
+class ActUnverified(BaseModel):
+    """One Act run edited code and never got a check to pass.
+
+    The Act stage refuses to commit a run that carries one of these. A commit that breaks
+    the linter is worse than no commit, because a person then finds the break by reading CI
+    rather than by reading a stage record.
+
+    Three paths end here, and all three are correct.
+
+    1. The checks ran and one of them failed. :attr:`failed_commands` names it.
+    2. The run edited code and ran no check at all, through every redirect the gate had.
+       :attr:`failed_commands` is then empty, which is the signal to read.
+    3. The run reached a token ceiling. ``WrapUpAtLimits`` makes the final request answer
+       with no tools, so no check can run after it. The record then reads both
+       :meth:`StageRecord.hit_token_limit` and this, and a retry raises the ceiling.
+
+    The worktree keeps the edits either way, so a retry under ``max_act_runs`` loses no
+    work.
+
+    This sits here rather than in :mod:`sodbreak.act.protocol` so that
+    :class:`StageRecord` can carry one. :mod:`sodbreak.models` is the lowest layer, and it
+    imports no stage code. :mod:`sodbreak.act.protocol` re-exports the name.
+    """
+
+    attempts: int = Field(
+        default=0,
+        ge=0,
+        description="How many times the gate sent the model back to its tools.",
+    )
+    failed_commands: list[str] = Field(
+        default_factory=list,
+        description="Every check whose latest run since the last edit failed.",
+    )
+
+    def summary(self) -> str:
+        """Render the one line the stage record carries.
+
+        :returns: A short sentence for the dashboard.
+        """
+        if not self.failed_commands:
+            return f"no check ran after {self.attempts} redirects"
+        named = ", ".join(self.failed_commands)
+        return f"these checks failed after {self.attempts} redirects: {named}"
+
+
 class StageRecord(BaseModel):
     """What happened in one stage.
 
@@ -105,6 +151,10 @@ class StageRecord(BaseModel):
         default=None,
         ge=0,
         description="The tokens this stage was allowed, which is what the cycle had left.",
+    )
+    unverified: ActUnverified | None = Field(
+        default=None,
+        description="Set when the Act run edited code and got no check to pass. Nothing committed.",
     )
 
     def elapsed_seconds(self) -> float | None:
@@ -195,6 +245,16 @@ class Cycle(BaseModel):
         :returns: The limited stage records, in the order they ran.
         """
         return [record for record in self.stages if record.hit_token_limit()]
+
+    def unverified_stages(self) -> list[StageRecord]:
+        """Return every stage that edited code and got no check to pass.
+
+        The cycle detail page reads this to explain why a run with edits in it committed
+        nothing.
+
+        :returns: The unverified stage records, in the order they ran.
+        """
+        return [record for record in self.stages if record.unverified is not None]
 
     def is_finished(self) -> bool:
         """Report whether the cycle needs no more work.

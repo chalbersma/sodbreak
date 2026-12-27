@@ -1,7 +1,7 @@
 # Targets and the golden set
 
 A target is one markdown file. It says what good means for one concern. The shipped library
-holds 31 of them, and a project may supply its own directory instead.
+holds 41 of them, and a project may supply its own directory instead.
 
 This page covers two file formats. A target file, which a council reads. A golden case file,
 which measures the council.
@@ -76,14 +76,17 @@ nothing, and it would do so quietly.
 A target declares the maturity at which it starts to apply. A project declares the maturity
 it holds. A target is active when its own value is at or below the project value.
 
-The ladder is the cost control. At maturity 1 five targets are active, so an early cycle is
-cheap. At maturity 10 all 31 run.
+The ladder is the cost control. At maturity 1 eight targets are active, so an early cycle is
+cheap. At maturity 10 all 41 run.
 
 | Band | Maturity | What it covers |
 | --- | --- | --- |
 | Hygiene | 1 to 3 | PEP 20, secrets, pinned dependencies, a green build, a clean docs build. |
 | Correctness | 4 to 7 | Typing, access control, cryptography, injection, agent limits. |
 | Operations | 8 to 10 | Central logging, a runbook, a service level objective. |
+
+Ten of the 41 ask for a named `make` target. Those ten are the checks the Act stage runs
+before it commits. [Opinions](opinions.md) reads them as one ladder and says why.
 
 Raising maturity never removes a target. The promotion rule relies on that, and a test
 asserts it.

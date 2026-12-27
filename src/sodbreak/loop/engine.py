@@ -718,6 +718,7 @@ class CycleEngine:
             summary=outcome.summary,
             error=outcome.error,
             token_limit=token_limit,
+            unverified=outcome.unverified,
         )
         cycle.stages.append(record)
         return record

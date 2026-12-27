@@ -37,6 +37,7 @@ from sodbreak.models.target import TargetStatus
 from sodbreak.models.work import QuestionKind, QuestionStatus, WorkItemStatus
 
 __all__ = [
+    "ActUnverifiedSchema",
     "BallotSchema",
     "BandSchema",
     "CitationSchema",
@@ -378,6 +379,21 @@ class PlanSchema(_Base):
 # --- cycles --------------------------------------------------------------------------
 
 
+class ActUnverifiedSchema(_Base):
+    """Why the Act stage committed nothing."""
+
+    attempts = ma.fields.Integer(
+        load_default=0,
+        validate=ma.validate.Range(min=0),
+        metadata={"description": "How many times the gate sent the model back to its tools."},
+    )
+    failed_commands = ma.fields.List(
+        ma.fields.String(),
+        load_default=list,
+        metadata={"description": "Every check whose latest run since the last edit failed."},
+    )
+
+
 class StageRecordSchema(_Base):
     """What happened in one stage."""
 
@@ -401,6 +417,12 @@ class StageRecordSchema(_Base):
         load_default=None,
         validate=ma.validate.Range(min=0),
         metadata={"description": "The tokens this stage was allowed, from the cycle ceiling."},
+    )
+    unverified = ma.fields.Nested(
+        ActUnverifiedSchema,
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "Set when the Act run got no check to pass. Nothing committed."},
     )
 
 

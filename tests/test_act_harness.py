@@ -25,14 +25,21 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from pydantic_ai import Agent, DeferredToolRequests
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
-from pydantic_ai.messages import ModelResponse, ToolCallPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import (
+    AgentInfo,
+    DeltaToolCall,
+    DeltaToolCalls,
+    FunctionModel,
+)
 
+from sodbreak.act.checks import RepoChecks
 from sodbreak.act.harness import (
     ACTOR_ROLE,
     ATTEMPT_CHARS,
     FILE_TOOLS,
     SHELL_TOOLS,
+    VERIFICATION_ATTEMPTS,
     ActReport,
     HarnessExecutor,
     StepReport,
@@ -49,6 +56,7 @@ from sodbreak.act.protocol import (
     ActExecutor,
     ActRequest,
     ActStepStatus,
+    ActUnverified,
     SandboxUnavailableError,
     StopReason,
 )
@@ -57,7 +65,7 @@ from sodbreak.llm.registry import ModelRegistry
 from sodbreak.models.plan import Plan, PlanStep, Risk
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncIterator, Callable, Sequence
 
     from pydantic_ai.messages import ModelMessage
 
@@ -137,6 +145,39 @@ def act_request(tmp_path: Path) -> ActRequest:
     )
 
 
+def scripted(
+    answer: Callable[[list[ModelMessage], AgentInfo], ModelResponse],
+) -> FunctionModel:
+    """Build a model that answers the same way, whether the run streams or not.
+
+    The executor registers an ``on_event`` listener for the verification gate, and
+    pydantic-ai streams every node once a listener exists. A ``FunctionModel`` with no
+    ``stream_function`` then asserts rather than answering. So this renders the scripted
+    response a second time, as a delta stream.
+
+    :param answer: The scripted response.
+    :returns: The model, for both the plain path and the streamed one.
+    """
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        """Render the scripted response as a stream of deltas.
+
+        :param messages: The history so far.
+        :param info: What the agent declared.
+        :returns: One delta per part.
+        """
+        response = answer(messages, info)
+        for index, part in enumerate(response.parts):
+            if isinstance(part, ToolCallPart):
+                yield {index: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
+            elif isinstance(part, TextPart):
+                yield part.content
+
+    return FunctionModel(answer, stream_function=stream)
+
+
 def reporting(report: ActReport) -> FunctionModel:
     """Build a model that answers once with one report.
 
@@ -147,7 +188,7 @@ def reporting(report: ActReport) -> FunctionModel:
     def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, report.model_dump())])
 
-    return FunctionModel(answer)
+    return scripted(answer)
 
 
 def raising(error: Exception) -> FunctionModel:
@@ -160,7 +201,7 @@ def raising(error: Exception) -> FunctionModel:
     def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         raise error
 
-    return FunctionModel(answer)
+    return scripted(answer)
 
 
 def calling(tool: str, args: dict[str, Any]) -> FunctionModel:
@@ -178,7 +219,7 @@ def calling(tool: str, args: dict[str, Any]) -> FunctionModel:
     def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[ToolCallPart(tool, args)])
 
-    return FunctionModel(answer)
+    return scripted(answer)
 
 
 def executor_with(
@@ -275,6 +316,25 @@ class TestThePrompt:
         """The model reads them before it writes its first command, or they do no work."""
         text = act_prompt(act_request, rules=shell_rules(settings))
         assert text.index("What the shell accepts") < text.index("The 2 steps to run")
+
+    def test_the_checks_stay_out_unless_a_caller_passes_them(self, act_request: ActRequest) -> None:
+        """A caller with no pre-flight result still builds a prompt."""
+        assert "How to check your work" not in act_prompt(act_request)
+
+    def test_the_checks_sit_above_the_plan(self, act_request: ActRequest) -> None:
+        """A named target is what stops the agent from guessing one.
+
+        A guessed target exits 2, and the failure then sticks in ``failed_commands`` for the
+        rest of the run.
+        """
+        checks = RepoChecks(found=["make test", "make lint"]).prompt_section()
+        text = act_prompt(act_request, checks=checks)
+        assert "`make test`" in text
+        assert text.index("How to check your work") < text.index("The 2 steps to run")
+
+    def test_an_empty_check_section_adds_no_blank_heading(self, act_request: ActRequest) -> None:
+        """A repository that answers nothing reads the same prompt as one with no Makefile."""
+        assert act_prompt(act_request, checks="") == act_prompt(act_request)
 
 
 class TestTheShellRules:
@@ -464,6 +524,8 @@ class TestTheCapabilityList:
             "PromptInjectionDefender",
             "ToolBudgets",
             "DetectLoops",
+            "RequireVerification",
+            "ToolOutputLimits",
             "WrapUpAtLimits",
         ]
 
@@ -523,6 +585,34 @@ class TestTheCapabilityList:
         settings.act.sandbox = Sandbox.LOCAL
         built = build_capabilities(settings, tmp_path, tool_budget=2)
         assert find(built, "ToolBudgets").total == 2
+
+    def test_the_gate_redirects_twice_before_it_gives_up(self, capabilities: list[Any]) -> None:
+        """Two redirects buy the model a chance to fix a real failure, and no more.
+
+        A higher count spends a request per attempt against a model that cannot fix the
+        break, and the stage commits nothing either way.
+        """
+        assert find(capabilities, "RequireVerification").max_attempts == VERIFICATION_ATTEMPTS
+
+    def test_the_gate_takes_the_discovered_patterns(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        """A discovered target has to become a recognized check, or the gate never passes.
+
+        :param settings: The resolved settings.
+        :param tmp_path: The pytest temporary directory.
+        """
+        settings.act.sandbox = Sandbox.LOCAL
+        checks = RepoChecks(found=["make coverage"])
+        built = build_capabilities(settings, tmp_path, checks=checks)
+
+        assert find(built, "RequireVerification").verification_commands == (
+            checks.verification_patterns()
+        )
+
+    def test_no_pre_flight_still_builds_a_gate(self, capabilities: list[Any]) -> None:
+        """A run with no discovery result falls back to the shipped patterns."""
+        assert find(capabilities, "RequireVerification").verification_commands
 
     def test_a_loop_stops_the_run(self, capabilities: list[Any]) -> None:
         assert find(capabilities, "DetectLoops").action == "error"
@@ -897,13 +987,20 @@ class TestWaitingOnAPerson:
         the same shape with no container, so the deferred path gets a direct test.
         """
 
-        def build_agent(self, request: ActRequest) -> Agent[None, Any]:
+        def build_agent(
+            self,
+            request: ActRequest,
+            checks: RepoChecks | None = None,
+            unverified: list[ActUnverified] | None = None,
+        ) -> Agent[None, Any]:
             """Add one approval gated tool to the ordinary agent.
 
             :param request: The run.
+            :param checks: What the pre-flight found.
+            :param unverified: Where the gate records its verdict.
             :returns: The agent.
             """
-            agent = super().build_agent(request)
+            agent = super().build_agent(request, checks=checks, unverified=unverified)
 
             @agent.tool_plain(requires_approval=True)
             def shell(command: str) -> str:
@@ -926,7 +1023,7 @@ class TestWaitingOnAPerson:
         def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return ModelResponse(parts=[ToolCallPart("shell", {"command": "git push"})])
 
-        return FunctionModel(answer)
+        return scripted(answer)
 
     @pytest.fixture
     def executor(self, settings: Settings) -> HarnessExecutor:

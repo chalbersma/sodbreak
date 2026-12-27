@@ -52,6 +52,7 @@ target.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import time
 from pathlib import Path
@@ -62,6 +63,7 @@ from pydantic_ai import Agent, DeferredToolRequests, capture_run_messages
 from pydantic_ai.exceptions import AgentRunError, UsageLimitExceeded
 from pydantic_ai.messages import RetryPromptPart, ToolCallPart, ToolReturnPart
 
+from sodbreak.act.checks import RepoChecks, discover
 from sodbreak.act.protocol import (
     ActError,
     ActEvent,
@@ -70,6 +72,7 @@ from sodbreak.act.protocol import (
     ActResult,
     ActStepOutcome,
     ActStepStatus,
+    ActUnverified,
     SandboxUnavailableError,
     StopReason,
 )
@@ -81,6 +84,8 @@ from sodbreak.models.usage import Usage
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from collections.abc import Sequence
 
+    from pydantic_ai import RunContext
+
     from sodbreak.llm.registry import ModelRegistry
     from sodbreak.models.plan import PlanStep
 
@@ -89,6 +94,7 @@ __all__ = [
     "FILE_TOOLS",
     "INSTRUCTIONS",
     "SHELL_TOOLS",
+    "VERIFICATION_ATTEMPTS",
     "ActReport",
     "HarnessExecutor",
     "StepReport",
@@ -111,6 +117,12 @@ FILE_TOOLS = ("read_file", "write_file", "edit_file", "list_files", "grep")
 #: model that has seen the harness before recognizes it.
 SHELL_TOOLS = ("shell",)
 
+#: How many times ``RequireVerification`` sends the model back to its tools before it gives
+#: up and reports the run unverified. Each redirect costs one more model request, and the
+#: model already holds the failing output, so a third rarely teaches it anything new. The
+#: stage then fails without a commit, and the retry raises the ceiling instead.
+VERIFICATION_ATTEMPTS = 2
+
 #: How many characters of one tool argument or one tool result reach the failure transcript.
 #: ``read_file`` returns a whole file, and the transcript answers "what did it try", not
 #: "what did it read". 2000 holds a long shell command and the refusal text with room spare.
@@ -126,12 +138,14 @@ Work this way:
 1. Read the plan steps. Run them in the order you receive them.
 2. Read the files a step names before you edit them.
 3. Make the smallest change that meets the step's acceptance criteria.
-4. Run the tests after each step. The allowed commands are the only ones that run.
+4. Run the repository's own checks after each step. The prompt names them.
 5. Report one entry per step, and say plainly when a step failed.
 
 These rules are boundaries, not preferences:
 
 - Stay inside the working directory.
+- Get a check to pass before you stop. sodbreak commits nothing from a run that edited
+  code and never got a check to pass.
 - Run one command per shell call. The shell refuses a chained command, a pipe, a
   redirection, and a command substitution.
 - Do not commit, and do not push. The platform commits your change with the right
@@ -244,7 +258,7 @@ def shell_rules(settings: Settings) -> str:
     )
 
 
-def act_prompt(request: ActRequest, rules: str | None = None) -> str:
+def act_prompt(request: ActRequest, rules: str | None = None, checks: str | None = None) -> str:
     """Build the prompt one Act run reads.
 
     The prompt carries the plan and the target guidance. It does not carry a commit format,
@@ -253,11 +267,15 @@ def act_prompt(request: ActRequest, rules: str | None = None) -> str:
 
     It does carry the shell rules, when a caller passes them. See :func:`shell_rules` for
     why. The rules sit near the top, before the plan, because the model reads them before
-    it writes its first command.
+    it writes its first command. The check list sits beside them for the same reason. See
+    :meth:`~sodbreak.act.checks.RepoChecks.prompt_section`.
 
     :param request: The run.
     :param rules: The shell rules, from :func:`shell_rules`. ``None`` leaves them out, which
         is what a caller with no settings gets.
+    :param checks: The check list, from
+        :meth:`~sodbreak.act.checks.RepoChecks.prompt_section`. ``None`` or an empty string
+        leaves it out, which is what a repository with no ``make`` check target gets.
     :raises ActError: The request names a step the plan does not hold.
     :returns: The prompt text.
     """
@@ -270,6 +288,8 @@ def act_prompt(request: ActRequest, rules: str | None = None) -> str:
     ]
     if rules:
         lines += ["", rules]
+    if checks:
+        lines += ["", checks]
     if request.work_item_key:
         lines += ["", f"Jira issue: {request.work_item_key}"]
     if request.plan.rationale:
@@ -408,6 +428,7 @@ def build_capabilities(
     deny_unanswered: bool = False,
     step_store_dir: Path | None = None,
     run_id: str = "",
+    checks: RepoChecks | None = None,
 ) -> list[Any]:
     """Compose the capability list one Act run carries.
 
@@ -416,6 +437,9 @@ def build_capabilities(
 
     :param settings: The resolved settings.
     :param root: The working tree on the host.
+    :param checks: What :func:`~sodbreak.act.checks.discover` found. ``None`` builds the
+        gate from the shipped patterns alone, which still recognize ``make test``,
+        ``make lint``, and ``uv run pytest``.
     :param tool_budget: How many tool calls the run may make. ``None`` uses
         ``budget.act_tool_calls_limit``.
     :param deny_unanswered: Refuse every approval request rather than deferring it. An
@@ -434,11 +458,14 @@ def build_capabilities(
         PromptInjectionDefender,
         Shell,
         ToolBudgets,
+        ToolOutputLimits,
         WrapUpAtLimits,
     )
+    from pydantic_ai_harness.require_verification import RequireVerification
 
     act = settings.act
     workspace, work_dir = sandbox_capability(settings, root)
+    found = RepoChecks() if checks is None else checks
     capabilities: list[Any] = [
         workspace,
         FileSystem(root_dir=work_dir, tools=FILE_TOOLS),
@@ -454,6 +481,18 @@ def build_capabilities(
             total=settings.budget.act_tool_calls_limit if tool_budget is None else tool_budget
         ),
         DetectLoops(action="error"),
+        # The gate. It tracks every edit and every check, and it sends the model back to its
+        # tools when a run would end after an edit with no passing check since that edit.
+        # `ActStage` then refuses to commit a run that still ends unverified.
+        RequireVerification(
+            max_attempts=VERIFICATION_ATTEMPTS,
+            verification_commands=found.verification_patterns(),
+        ),
+        # Bounds one tool result. `read_file` returns a whole file, and a long result costs
+        # the same tokens on every later request in the run. `RequireVerification` reads a
+        # result before this truncates it, because its own `get_ordering` asks to be
+        # wrapped by `ToolOutputLimits`.
+        ToolOutputLimits(),
         WrapUpAtLimits(),
     ]
     if deny_unanswered:
@@ -690,10 +729,27 @@ class HarnessExecutor:
         self.step_store_dir = step_store_dir
         self.retries = retries
 
-    def capabilities_for(self, request: ActRequest) -> list[Any]:
+    async def discover_checks(self, request: ActRequest) -> RepoChecks | None:
+        """Find the check commands this repository answers.
+
+        The pre-flight starts a container, so it runs in a worker thread. A blocking
+        subprocess call would otherwise hold the event loop for up to
+        ``act.shell_timeout``.
+
+        :param request: The run.
+        :returns: What the repository can check, or ``None`` when this executor was built
+            with an explicit capability list. That list reaches no sandbox, so a test
+            neither needs nor can run a container.
+        """
+        if self.capabilities is not None:
+            return None
+        return await asyncio.to_thread(discover, self.settings, Path(request.root))
+
+    def capabilities_for(self, request: ActRequest, checks: RepoChecks | None = None) -> list[Any]:
         """Return the capability list for one run.
 
         :param request: The run.
+        :param checks: What :meth:`discover_checks` found.
         :raises SandboxUnavailableError: The Kubernetes extra is not installed.
         :returns: The capability list.
         """
@@ -705,12 +761,30 @@ class HarnessExecutor:
             deny_unanswered=self.deny_unanswered,
             step_store_dir=self.step_store_dir,
             run_id=request.run_id(),
+            checks=checks,
         )
 
-    def build_agent(self, request: ActRequest) -> Agent[None, Any]:
+    def build_agent(
+        self,
+        request: ActRequest,
+        checks: RepoChecks | None = None,
+        unverified: list[ActUnverified] | None = None,
+    ) -> Agent[None, Any]:
         """Build the agent for one run.
 
+        ``CompletionUnverifiedEvent`` needs a listener rather than the event stream. It
+        carries ``dispatch='immediate'``, and its own docstring says it is "emitted as the
+        run ends, after its event stream has closed". So ``event_stream_handler`` never
+        sees it. Naming the class in :meth:`Agent.on_event` narrows the argument and skips
+        dispatch for every other event.
+
+        The listener appends to a list the caller owns, which keeps the executor stateless.
+        One executor serves many runs, and its class docstring promises that.
+
         :param request: The run.
+        :param checks: What :meth:`discover_checks` found.
+        :param unverified: Where the listener records the gate's verdict. ``None`` registers
+            no listener, which is what a caller that does not read the verdict gets.
         :raises ActError: The ``actor`` role is not configured.
         :raises SandboxUnavailableError: The Kubernetes extra is not installed.
         :returns: The agent, with its capabilities and its output types.
@@ -723,14 +797,38 @@ class HarnessExecutor:
             raise ActError(str(exc)) from exc
         except ValueError as exc:
             raise ActError(f"role {self.role!r} holds a bad model string: {exc}") from exc
-        return Agent(
+        agent: Agent[None, Any] = Agent(
             model,
             output_type=[ActReport, DeferredToolRequests],
             instructions=INSTRUCTIONS,
             name=f"act-{request.cycle_id}",
             retries=self.retries,
-            capabilities=self.capabilities_for(request),
+            capabilities=self.capabilities_for(request, checks),
         )
+        if unverified is not None:
+            from pydantic_ai_harness.require_verification import CompletionUnverifiedEvent
+
+            @agent.on_event(CompletionUnverifiedEvent)
+            async def _record_unverified(
+                ctx: RunContext[None],  # noqa: ARG001 - the hook signature requires it
+                event: CompletionUnverifiedEvent,
+            ) -> None:
+                """Record the gate's verdict for the caller.
+
+                The hook calls a listener with two positional arguments, so the context has
+                to be in the signature even though nothing here reads it.
+
+                :param ctx: The run context.
+                :param event: What the gate reported as the run ended.
+                """
+                unverified.append(
+                    ActUnverified(
+                        attempts=event.attempts,
+                        failed_commands=list(event.failed_commands),
+                    )
+                )
+
+        return agent
 
     async def run(self, request: ActRequest) -> ActResult:
         """Carry out the requested steps with one agent run.
@@ -751,7 +849,9 @@ class HarnessExecutor:
         if not steps:
             raise ActError(f"cycle {request.cycle_id} holds no plan step to run")
 
-        agent = self.build_agent(request)
+        checks = await self.discover_checks(request)
+        unverified: list[ActUnverified] = []
+        agent = self.build_agent(request, checks=checks, unverified=unverified)
         model = self.registry.resolve(self.role)
         events = [
             ActEvent(
@@ -766,6 +866,13 @@ class HarnessExecutor:
                 },
             )
         ]
+        if checks is not None:
+            events.append(ActEvent(type="checks", at=_now(), payload=checks.event_payload()))
+        prompt = act_prompt(
+            request,
+            rules=shell_rules(self.settings),
+            checks="" if checks is None else checks.prompt_section(),
+        )
         started = time.monotonic()
         # `capture_run_messages` fills this list as the run proceeds, so it holds the
         # messages even when the run raises. `result.all_messages()` is unreachable on
@@ -775,10 +882,7 @@ class HarnessExecutor:
         # could not tell anybody which command it refused.
         with capture_run_messages() as captured:
             try:
-                result = await agent.run(
-                    act_prompt(request, rules=shell_rules(self.settings)),
-                    usage_limits=request.limits,
-                )
+                result = await agent.run(prompt, usage_limits=request.limits)
             except UsageLimitExceeded as exc:
                 LOGGER.warning(
                     "the Act run for cycle %s stopped on a limit: %s", request.cycle_id, exc
@@ -840,6 +944,23 @@ class HarnessExecutor:
                 },
             )
         )
+        verdict = unverified[0] if unverified else None
+        if verdict is not None:
+            LOGGER.warning(
+                "the Act run for cycle %s ended unverified, so nothing commits: %s",
+                request.cycle_id,
+                verdict.summary(),
+            )
+            events.append(
+                ActEvent(
+                    type="unverified",
+                    at=_now(),
+                    payload={
+                        "attempts": verdict.attempts,
+                        "failed_commands": list(verdict.failed_commands),
+                    },
+                )
+            )
         return ActResult(
             cycle_id=request.cycle_id,
             executor=self.name,
@@ -849,6 +970,7 @@ class HarnessExecutor:
             events=events,
             tool_calls=calls,
             stopped=StopReason.FINISHED,
+            unverified=verdict,
         )
 
     def _stopped(

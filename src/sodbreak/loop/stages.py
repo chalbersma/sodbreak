@@ -55,7 +55,7 @@ from sodbreak.councils.meta import MetaCouncil, PlanningInput
 from sodbreak.forges.base import ForgeError, PullRequestRequest
 from sodbreak.forges.workspace import GitError, commit_message
 from sodbreak.loop.budget import BudgetExceededError, council_limits
-from sodbreak.models.cycle import Stage, StageStatus
+from sodbreak.models.cycle import ActUnverified, Stage, StageStatus
 from sodbreak.models.score import Scorecard, TargetScore
 from sodbreak.models.usage import Usage
 from sodbreak.models.work import QuestionKind
@@ -357,6 +357,8 @@ class StageOutcome:
     :ivar blob_keys: A label mapped to a blob key.
     :ivar error: Why the stage failed, when it did.
     :ivar blocked: The stage waits on a person.
+    :ivar unverified: Set when the Act run edited code and got no check to pass. Nothing
+        committed on that path.
     """
 
     status: StageStatus
@@ -365,6 +367,7 @@ class StageOutcome:
     blob_keys: dict[str, str] = field(default_factory=dict)
     error: str | None = None
     blocked: bool = False
+    unverified: ActUnverified | None = None
 
     @classmethod
     def skipped(cls, summary: str) -> StageOutcome:
@@ -755,6 +758,26 @@ class ActStage:
                 usage=result.usage,
                 blob_keys={label: key for label, key in blob_keys.items() if key},
                 error=result.error,
+            )
+        if result.unverified is not None:
+            # The gate. The run edited code and got no check to pass, so nothing commits,
+            # nothing pushes, and no pull request opens. A commit that breaks the linter is
+            # worse than no commit, because a person then finds the break by reading CI.
+            # The worktree keeps the edits, so a retry under `max_act_runs` loses no work.
+            LOGGER.warning(
+                "the Act stage for cycle %s commits nothing: %s",
+                ctx.cycle.id,
+                result.unverified.summary(),
+            )
+            return StageOutcome(
+                status=StageStatus.FAILED,
+                summary=result.summary(),
+                usage=result.usage,
+                blob_keys={label: key for label, key in blob_keys.items() if key},
+                error=f"the change did not pass a check, so nothing committed. {
+                    result.unverified.summary()
+                }",
+                unverified=result.unverified,
             )
 
         try:

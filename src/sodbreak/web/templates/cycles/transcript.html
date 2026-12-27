@@ -51,8 +51,23 @@
       {% if record.hit_token_limit() %}
         <span class="tag warn" title="This stage used its whole token allowance.">token limit</span>
       {% endif %}
+      {% if record.unverified is not none %}
+        <span class="tag warn" title="This stage edited code and got no check to pass, so it committed nothing.">unverified</span>
+      {% endif %}
     </dd>
     <dt>Summary</dt><dd>{{ record.error or record.summary or 'none recorded' }}</dd>
+    {% if record.unverified is not none %}
+      <dt>Failed checks</dt>
+      <dd>
+        {% for command in record.unverified.failed_commands %}
+          <code>{{ command }}</code>{%- if not loop.last %}, {% endif %}
+        {% else %}
+          no check ran at all
+        {% endfor %}
+        <span class="meta">after {{ record.unverified.attempts }}
+          attempt{{ '' if record.unverified.attempts == 1 else 's' }}</span>
+      </dd>
+    {% endif %}
     <dt>Cost</dt>
     <dd>
       {{ record.usage.requests }} requests, {{ record.usage.total_tokens }} tokens,

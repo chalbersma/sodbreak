@@ -25,6 +25,10 @@ An approval request is data, not a prompt
     answers in the web UI or in a Jira comment. Nothing waits on a terminal.
 
 :var ALL_STEPS: What an empty :attr:`ActRequest.step_ids` means, for a reader of a log line.
+
+:class:`~sodbreak.models.cycle.ActUnverified` is re-exported here, because an executor
+builds one and the engine reads it. It is declared in :mod:`sodbreak.models.cycle` so that
+:class:`~sodbreak.models.cycle.StageRecord` can carry one without importing this module.
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
 
+from sodbreak.models.cycle import ActUnverified
 from sodbreak.models.usage import Usage
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
@@ -55,6 +60,7 @@ __all__ = [
     "ActResult",
     "ActStepOutcome",
     "ActStepStatus",
+    "ActUnverified",
     "SandboxUnavailableError",
     "StopReason",
 ]
@@ -251,6 +257,9 @@ class ActResult:
     :ivar stopped: Why the run stopped.
     :ivar error: The failure message, when the run raised.
     :ivar dry_run: The run made no model call and changed nothing.
+    :ivar unverified: Set when the run edited code and got no check to pass. The Act stage
+        commits nothing on that path. ``None`` means the gate was satisfied, or that the
+        run edited nothing.
     """
 
     cycle_id: str
@@ -264,6 +273,7 @@ class ActResult:
     stopped: StopReason = StopReason.FINISHED
     error: str | None = None
     dry_run: bool = False
+    unverified: ActUnverified | None = None
 
     @property
     def blocked(self) -> bool:
@@ -279,9 +289,14 @@ class ActResult:
 
         A blocked run has not failed, and it has not succeeded either. It waits.
 
-        :returns: True when nothing raised, nothing blocked, and no step failed.
+        An unverified run has failed, whatever the model reported. The model's own account
+        of its work is not evidence that the work passes a check, and this gate exists
+        because one observed run reported every step done and broke the linter.
+
+        :returns: True when nothing raised, nothing blocked, every check the run ran
+            passed, and no step failed.
         """
-        if self.error is not None or self.blocked:
+        if self.error is not None or self.blocked or self.unverified is not None:
             return False
         return all(step.status is not ActStepStatus.FAILED for step in self.steps)
 
@@ -301,6 +316,8 @@ class ActResult:
         parts = [f"{done}/{len(self.steps)} steps", f"{len(self.tool_calls)} tool calls"]
         if self.questions:
             parts.append(f"{len(self.questions)} waiting on a person")
+        if self.unverified is not None:
+            parts.append(f"unverified ({self.unverified.summary()})")
         if self.stopped is not StopReason.FINISHED:
             parts.append(f"stopped: {self.stopped}")
         return ", ".join(parts)
