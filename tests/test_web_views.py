@@ -45,6 +45,7 @@ from test_web_reader import (
     make_stages,
     make_state,
     make_work_item,
+    put_act_transcript,
     put_cycle,
     put_work,
     seed,
@@ -65,6 +66,7 @@ PAGES = (
     f"/targets/{TARGET_IDS[0]}",
     "/cycles/",
     f"/cycles/{CYCLE_ID}",
+    f"/cycles/{CYCLE_ID}/stages/2/transcript",
     f"/councils/{COUNCIL_ID}",
     f"/councils/{COUNCIL_ID}/transcript",
     "/work/",
@@ -469,6 +471,140 @@ class TestTheStageTokenColumn:
         body = page(client, f"/cycles/{CYCLE_ID}")
         assert "token limit" not in body
         assert "used its whole token allowance" not in body
+
+
+class TestTheStageTranscriptPage:
+    """What a stage did, call by call.
+
+    A stage summary says one Act run made 33 tool calls and failed two steps. It cannot say
+    which command ran, what came back, or which call the sandbox refused. One observed run
+    needed a hand replay to answer that, so the account belongs on a page.
+    """
+
+    @staticmethod
+    def act(blobs: MemoryBlobStore) -> str:
+        """Write an Act transcript over the Act stage of the seeded cycle.
+
+        :param blobs: The blob store.
+        :returns: The path of the stage transcript page.
+        """
+        put_act_transcript(blobs, make_stages()[2].blob_keys["transcript"])
+        return f"/cycles/{CYCLE_ID}/stages/2/transcript"
+
+    def test_the_stages_table_links_the_transcript(self, client: FlaskClient) -> None:
+        """The link is the whole feature. A label that is only text helps nobody."""
+        assert f"/cycles/{CYCLE_ID}/stages/2/transcript" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_the_page_renders_every_event(
+        self,
+        client: FlaskClient,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        body = page(client, self.act(blobs))
+        for kind in ("brief", "attempts", "tools", "stopped"):
+            assert kind in body
+
+    def test_the_page_names_every_tool_call(
+        self,
+        client: FlaskClient,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        body = page(client, self.act(blobs))
+        assert "read_file" in body
+        assert "write_file" in body
+
+    def test_a_refused_call_says_so(
+        self,
+        client: FlaskClient,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """A refusal reads as an ordinary result otherwise, and it is not one."""
+        body = page(client, self.act(blobs))
+        assert "refused" in body
+        assert "the operator &amp;&amp; is not allowed" in body
+
+    def test_a_call_with_no_answer_says_so(
+        self,
+        client: FlaskClient,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """The run ended before that call returned, and a blank result hides it."""
+        assert "no answer" in page(client, self.act(blobs))
+
+    def test_a_missing_result_prints_no_none(
+        self,
+        client: FlaskClient,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """A details element reading None is noise, so an absent value renders nothing."""
+        assert ">None<" not in page(client, self.act(blobs))
+
+    def test_the_page_carries_the_object_key(
+        self,
+        client: FlaskClient,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """A person reading a failure may want the file itself."""
+        assert "transcripts/" in page(client, self.act(blobs))
+
+    def test_a_council_transcript_renders_on_the_same_page(self, client: FlaskClient) -> None:
+        """Improve stores one transcript per target, and the seeded stages point at one."""
+        assert "ballot" in page(client, f"/cycles/{CYCLE_ID}/stages/0/transcript")
+
+    def test_a_label_names_which_transcript(self, client: FlaskClient) -> None:
+        """Improve holds a transcript per target, so the label is not optional there."""
+        assert page(client, f"/cycles/{CYCLE_ID}/stages/0/transcript", label="transcript") != ""
+
+    def test_an_unknown_cycle_is_a_404(self, client: FlaskClient) -> None:
+        assert client.get("/cycles/nope/stages/0/transcript").status_code == 404
+
+    def test_a_stage_the_cycle_does_not_hold_is_a_404(self, client: FlaskClient) -> None:
+        """The seeded cycle ran four stages."""
+        assert client.get(f"/cycles/{CYCLE_ID}/stages/9/transcript").status_code == 404
+
+    def test_a_label_the_stage_does_not_hold_is_a_404(self, client: FlaskClient) -> None:
+        assert (
+            client.get(
+                f"/cycles/{CYCLE_ID}/stages/0/transcript",
+                query_string={"label": "transcript:nope"},
+            ).status_code
+            == 404
+        )
+
+    def test_a_label_that_is_not_a_transcript_is_a_404(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The route refuses it.
+
+        A plan and a diff are not JSON Lines. Reading one here would report no events rather
+        than say the page cannot read it.
+        """
+        stages = make_stages()
+        stages[1] = stages[1].model_copy(
+            update={"blob_keys": {**stages[1].blob_keys, "plan": "plans/cy-2.json"}}
+        )
+        put_cycle(records, make_cycle(stages=stages))
+        body = page(client, f"/cycles/{CYCLE_ID}")
+        assert "plans/cy-2.json" not in body
+        assert (
+            client.get(
+                f"/cycles/{CYCLE_ID}/stages/1/transcript",
+                query_string={"label": "plan"},
+            ).status_code
+            == 404
+        )
+
+    def test_a_stage_that_wrote_nothing_renders_an_explanation(
+        self,
+        client: FlaskClient,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """A dry run and a stage that raised early both read this way."""
+        blobs.put_text(make_stages()[2].blob_keys["transcript"], "")
+        body = page(client, f"/cycles/{CYCLE_ID}/stages/2/transcript")
+        assert "holds nothing at this key" in body
 
 
 class TestCouncils:

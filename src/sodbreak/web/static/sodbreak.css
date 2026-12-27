@@ -314,6 +314,14 @@ select {
   white-space: nowrap;
 }
 
+.tag.bad {
+  padding: 0 0.4em;
+  border: 1px solid var(--bad);
+  background: #fff0f0;
+  color: var(--bad);
+  white-space: nowrap;
+}
+
 /* One form field with its label, its control, and its hint stacked. */
 .field {
   display: flex;
@@ -361,12 +369,52 @@ pre.body {
   background: #fff;
 }
 
-.transcript .event.verdict {
+.transcript .event.verdict,
+.transcript .event.result {
   border-left-color: var(--ok);
 }
 
-.transcript .event.dissent {
+.transcript .event.dissent,
+.transcript .event.stopped,
+.transcript .event.blocked {
   border-left-color: var(--bad);
+}
+
+/* --- one Act run, call by call ----------------------------------------------------- */
+
+/* The attempts event holds one entry per tool call. A run makes dozens, so the list stays
+   dense and the arguments and the result hide behind a details element. */
+.calls {
+  margin: 0.4rem 0 0;
+  padding-left: 1.6rem;
+  font-size: 0.9rem;
+}
+
+.calls .call {
+  margin-bottom: 0.3rem;
+  padding-left: 0.4rem;
+  border-left: 2px solid var(--line);
+}
+
+.calls .call.refused {
+  border-left-color: var(--bad);
+}
+
+.calls .tool {
+  font-weight: 600;
+  margin-right: 0.4rem;
+}
+
+.call-part summary {
+  color: var(--muted);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.call-part pre.body {
+  max-height: 20rem;
+  margin: 0.2rem 0 0.4rem;
+  font-size: 0.8rem;
 }
 
 .transcript .when,

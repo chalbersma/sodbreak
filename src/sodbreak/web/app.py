@@ -17,6 +17,7 @@ function, and it keeps boto3 out of the import path of every web test.
 
 from __future__ import annotations
 
+import json
 import secrets
 from typing import TYPE_CHECKING, Any
 
@@ -41,7 +42,7 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.storage import BlobStore, RecordStore
     from sodbreak.targets.registry import TargetRegistry
 
-__all__ = ["SECRET_KEY_LENGTH", "create_app"]
+__all__ = ["SECRET_KEY_LENGTH", "create_app", "pretty_json"]
 
 LOGGER = get_logger(__name__)
 
@@ -129,6 +130,30 @@ def _configure(app: Flask, settings: Settings) -> None:
     app.jinja_env.globals["api_prefix"] = settings.web.api_prefix
     app.jinja_env.globals["htmx_url"] = settings.web.htmx_url
     app.jinja_env.globals["htmx_integrity"] = settings.web.htmx_integrity
+    app.jinja_env.filters["pretty_json"] = pretty_json
+
+
+def pretty_json(value: Any) -> str:
+    """Render one value as indented JSON for a person to read.
+
+    Flask ships a ``tojson`` filter, and it is the wrong tool here. That filter escapes
+    ``<``, ``>``, ``&``, and ``'`` so the result is safe inside a ``<script>`` element. A
+    transcript holds shell commands, so ``tojson`` renders ``cd src && pytest`` as a run of
+    escape sequences. This filter escapes nothing, and Jinja escapes the result as ordinary
+    text instead.
+
+    ``default=str`` turns a value JSON cannot hold into text. A circular reference still
+    raises, so the fallback returns ``repr``. A transcript line arrived as JSON, so neither
+    path is reachable through the reader. Both beat a 500 on a page whose whole job is to
+    show what went wrong.
+
+    :param value: Whatever the payload holds.
+    :returns: The indented JSON, or the ``repr`` when the value is not serializable.
+    """
+    try:
+        return json.dumps(value, indent=2, sort_keys=True, default=str)
+    except TypeError, ValueError:  # pragma: no cover - a transcript line arrived as JSON
+        return repr(value)
 
 
 def _secret_key(settings: Settings) -> str:

@@ -12,6 +12,7 @@ answers an HTML page to a JSON client.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -19,7 +20,7 @@ import pytest
 
 from sodbreak.config import Settings
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
-from sodbreak.web.app import SECRET_KEY_LENGTH, create_app
+from sodbreak.web.app import SECRET_KEY_LENGTH, create_app, pretty_json
 from sodbreak.web.context import EXTENSION_KEY, context
 from test_web_reader import make_registry
 
@@ -133,6 +134,40 @@ class TestConfiguration:
     def test_the_debug_setting_reaches_the_application(self, no_config_file: Any) -> None:
         """``sodbreak serve --debug`` arrives through the settings, not through a flag."""
         assert build(Settings(web={"debug": True}, web_secret_key="a key")).debug
+
+    def test_the_pretty_json_filter_is_registered(self, app: Flask) -> None:
+        """The stage transcript page reads it, so an absent filter 500s that page."""
+        assert "pretty_json" in app.jinja_env.filters
+
+
+class TestThePrettyJsonFilter:
+    """The transcript pages read a payload a person has to understand.
+
+    Flask ships ``tojson``, and it escapes ``<``, ``>``, ``&``, and ``'`` so the result is
+    safe inside a ``<script>`` element. A transcript holds shell commands, so that filter
+    renders ``cd src && pytest`` unreadably. This one escapes nothing, and Jinja escapes the
+    result as ordinary text instead.
+    """
+
+    def test_a_mapping_renders_indented(self) -> None:
+        assert pretty_json({"tool": "shell"}) == '{\n  "tool": "shell"\n}'
+
+    def test_the_keys_sort(self) -> None:
+        """One order means two reads of one payload look the same."""
+        assert list(json.loads(pretty_json({"b": 1, "a": 2}))) == ["a", "b"]
+
+    @pytest.mark.parametrize("operator", ["&&", ">", "<", "'"])
+    def test_a_shell_operator_stays_readable(self, operator: str) -> None:
+        """``tojson`` turns each of these into an escape sequence."""
+        assert operator in pretty_json({"command": f"pytest {operator} out"})
+
+    def test_a_value_json_cannot_hold_becomes_text(self) -> None:
+        """The value becomes text.
+
+        ``default=str`` covers it, so the page renders rather than raising. A transcript line
+        arrived as JSON, so nothing reaches this through the reader.
+        """
+        assert "object" in pretty_json({"at": object})
 
 
 class TestTheSecretKey:

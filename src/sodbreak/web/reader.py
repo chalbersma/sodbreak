@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ValidationError
 
+from sodbreak.act.protocol import ActEvent
 from sodbreak.councils.assessment import STANDALONE
 from sodbreak.loop.stages import scorecard_from, scoring_cycle_id
 from sodbreak.models.council import Ballot, CouncilRun, TranscriptEvent, Verdict
@@ -328,13 +329,54 @@ class StoreReader:
     def transcript(self, key: str) -> list[TranscriptEvent]:
         """Read one council transcript from the blob store.
 
-        The transcript is JSON Lines, so it stays appendable while a council runs. A line
-        this reader cannot parse is skipped rather than raising, because a half written
-        last line is what a reader sees mid-run. The htmx poll then shows the events so
-        far and picks up the rest on the next poll.
-
         :param key: The object key, which :attr:`Verdict.transcript_key` holds.
         :returns: The events, in the order the council wrote them.
+        """
+        events: list[TranscriptEvent] = []
+        for line in self.jsonl(key):
+            event = _validated(TranscriptEvent, line)
+            if event is not None:
+                events.append(event)
+        return events
+
+    def stage_transcript(self, record: StageRecord, label: str) -> list[ActEvent]:
+        """Read one transcript a stage recorded.
+
+        A council transcript and an Act transcript are both JSON Lines holding a type, a
+        time, and a payload. :class:`~sodbreak.models.council.TranscriptEvent` cannot read
+        an Act line, because its ``type`` is a closed enum and it needs a council id. So
+        this reads into :class:`~sodbreak.act.protocol.ActEvent`, whose ``type`` is a plain
+        string.
+
+        Any other top level value joins the payload. A council line carries ``member_id``
+        and ``round`` beside the payload, and dropping them would render a council
+        transcript with the author missing. So one page reads both shapes.
+
+        :param record: The stage that holds the key.
+        :param label: Which blob key to read, such as ``transcript``.
+        :returns: The events, in the order the stage wrote them, or an empty list when the
+            stage recorded no such key.
+        """
+        events: list[ActEvent] = []
+        for line in self.jsonl(record.blob_keys.get(label, "")):
+            payload = line.pop("payload", {})
+            kept = {key: line.pop(key) for key in ("type", "at") if key in line}
+            if not isinstance(payload, dict):
+                payload = {"value": payload}
+            event = _validated(ActEvent, {**kept, "payload": {**line, **payload}})
+            if event is not None:
+                events.append(event)
+        return events
+
+    def jsonl(self, key: str) -> list[dict[str, Any]]:
+        """Read one JSON Lines object and return the lines it holds.
+
+        A line this reader cannot parse is skipped rather than raising, because a half
+        written last line is what a reader sees mid-run. The htmx poll on the council page
+        then shows the events so far and picks up the rest on the next poll.
+
+        :param key: The object key, or an empty string for nothing to read.
+        :returns: One mapping per readable line, in file order.
         """
         if not key:
             return []
@@ -344,19 +386,18 @@ class StoreReader:
             # BlobNotFoundError subclasses StorageError, so one clause covers an absent
             # transcript and an unreachable bucket. A page renders either way.
             return []
-        events: list[TranscriptEvent] = []
+        lines: list[dict[str, Any]] = []
         for line in text.splitlines():
             stripped = line.strip()
             if not stripped:
                 continue
             try:
-                payload = json.loads(stripped)
+                parsed = json.loads(stripped)
             except json.JSONDecodeError:
                 continue
-            event = _validated(TranscriptEvent, payload)
-            if event is not None:
-                events.append(event)
-        return events
+            if isinstance(parsed, dict):
+                lines.append(parsed)
+        return lines
 
     # --- the work queue ----------------------------------------------------------------
 

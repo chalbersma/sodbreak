@@ -61,6 +61,11 @@
 
   <section>
     <h2>Stages</h2>
+    <p class="note">
+      The Output column names what the stage wrote to the blob store. A transcript label is
+      a link, and it opens the account of the run: every tool call, every argument, and
+      every answer. Read it when a summary says a stage failed and does not say why.
+    </p>
     {% if cycle.limited_stages() %}
       <p class="note warn">
         One stage used its whole token allowance, so it stopped rather than finished. A run
@@ -100,7 +105,13 @@
             </td>
             <td>
               {% for label in record.blob_keys | sort %}
-                <code>{{ label }}</code>{% if not loop.last %}, {% endif %}
+                {% if label.startswith(transcript_label) %}
+                  <a href="{{ url_for('cycles.transcript', cycle_id=cycle.id, index=record.index, label=label) }}"
+                     title="Read what this stage did, call by call.">{{ label }}</a>
+                {% else %}
+                  <code>{{ label }}</code>
+                {% endif %}
+                {%- if not loop.last %}, {% endif %}
               {% endfor %}
             </td>
           </tr>

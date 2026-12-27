@@ -42,6 +42,66 @@ is the truth.
 
 See [the cycle loop](loop.md) for the promotion rule the bands feed.
 
+## A stage transcript reads call by call
+
+The cycle detail page lists one row per stage. The Output column names what the stage wrote
+to the blob store. A label that starts with `transcript` is a link, and it opens the account
+of that run.
+
+Read it when a summary says a stage failed and does not say why. A stage summary holds one
+line. The transcript holds every tool call, every argument, and every answer the tool gave.
+That is where the reason sits.
+
+Each stage labels its output differently, so the route takes the label as a query argument.
+Act writes `transcript`. Plan writes `transcript` and `plan`. Improve writes one
+`transcript:<target_id>` per target. The route refuses a label the stage does not hold, and
+it refuses a label that does not start with `transcript`. A plan is not JSON Lines, so
+rendering one here would report zero events rather than say the page cannot read it.
+
+### One page reads two shapes
+
+A council transcript and an Act transcript are both JSON Lines. Each line holds a type, a
+time, and a payload. They are not the same shape otherwise.
+
+`TranscriptEvent` cannot read an Act line. Its `type` is a closed enum of council event
+names, and it requires a council id. An Act line carries `type="attempts"` and no council id,
+so every line would fail validation and the page would report an empty file.
+
+So `StoreReader.stage_transcript` reads into `ActEvent`, whose `type` is a plain string. It
+then merges every other top level key into the payload. A council line carries `member_id`
+and `round` beside the payload, and pydantic drops an extra field by default. Dropping those
+two would render a council transcript with the author missing.
+
+### The page does not refresh itself
+
+The Act stage writes its transcript once, after the run returns. There is nothing to poll.
+The [council transcript](councils.md) grows while its council runs, and that page does poll.
+The note on the page says which one a reader is looking at.
+
+### The shapes the page renders
+
+An `attempts` event carries one entry per tool call. The page names the tool, and it puts the
+arguments and the result behind a details element. One Act run makes dozens of calls, and a
+page that opened every one would bury the shape of the run. A short value opens anyway.
+
+Two marks sit beside a call. A `refused` tag means the sandbox blocked the call, and the
+result holds the reason. A `no answer` tag means the run ended before the tool answered. Both
+are the reason a stage failed more often than the summary is.
+
+Every other event falls back to a list of keys and values.
+
+### Why the page does not use `tojson`
+
+Flask ships a `tojson` filter, and it escapes `<`, `>`, `&`, and `'`. That makes the result
+safe inside a `<script>` element. A transcript holds shell commands, so `tojson` renders
+`cd src && pytest` unreadably.
+
+So `sodbreak.web.app.pretty_json` escapes nothing. It writes indented JSON with sorted keys,
+and Jinja escapes the result as ordinary text. No template on the transcript page adds the
+`safe` filter, because a tool result holds model output and file contents.
+
+The API serves no twin of this page. `possible_todo.md` records it.
+
 ## Three writes a person makes
 
 The loop and the worker own almost every write to the store. Three decisions belong to a

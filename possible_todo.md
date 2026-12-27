@@ -301,6 +301,11 @@ Work worth doing, then notes from the phase 6 build.
   deployment sets `SODBREAK_WEB_HTMX_URL` and `SODBREAK_WEB_HTMX_INTEGRITY`, or it drops the
   file into `src/sodbreak/web/static/`. An empty default beats a public CDN default, because
   an unchecked third party script is the failure `owasp-a08-integrity-failures` scores.
+- Serve a stage transcript through the API. The web UI renders one at
+  `/cycles/<id>/stages/<n>/transcript`, and the API serves no twin. A client that wanted the
+  account of an Act run has to read the blob store itself, so it needs the bucket name and
+  the key layout. One endpoint returning the parsed events would hide both. Decide the shape
+  first: raw JSON Lines is cheaper to serve, and parsed events match what the page shows.
 - Give `StoreWriter.confirm_proposal` a conditional write. It reads the project record, then
   writes it back. Two people who confirm one proposal at the same moment both read the same
   record, so the second write wins. The window is small and the damage is one duplicate
