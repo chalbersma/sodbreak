@@ -68,6 +68,25 @@ then refuses to install without one. The message reads `dependency sidecar ... N
 or directory`. So the directory is committed, and `docker/Dockerfile` copies it into the
 sandbox stage. Commit whatever `make tools-lock` writes there.
 
+### The browser assets have their own pin
+
+mise pins the OS tools. It does not pin htmx, because htmx has no mise registry entry, and
+the npm backend would put a node runtime in every image that serves a page. So one small file
+does the same job for the browser.
+
+`web-assets.toml` names the version, the release URL, the destination, and both digests.
+`src/sodbreak/web/static/htmx.min.js` holds the bytes, and it is committed. So a fresh clone
+needs no network and no build step.
+
+```console
+$ make vendor-htmx    # fetch the pinned build and verify its digest
+$ make vendor-check   # hash the committed file and report whether it matches
+```
+
+`tests/test_web_assets.py` hashes the committed file on every `make test`, which is what
+makes the pin real. The whitespace hooks skip the path, because a hook that appended one
+newline would change the digest. See [the web UI and the API](web.md) for the rest.
+
 `min_version` in `mise.toml` pins mise itself, because mise is the installer rather than an
 installed tool. The Dockerfile names the matching image tag, and `tests/test_compose.py`
 asserts the two agree. A local mise older than `min_version` refuses to read the file, which

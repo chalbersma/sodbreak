@@ -115,9 +115,22 @@ class TestConfiguration:
         """``base.html`` reads all four, so a missing one renders an empty attribute."""
         assert name in app.jinja_env.globals
 
-    def test_htmx_is_not_configured_by_default(self, app: Flask) -> None:
-        """An empty default loads no third party script, which is the safe default."""
-        assert app.jinja_env.globals["htmx_url"] == ""
+    def test_htmx_comes_from_this_package_by_default(self, app: Flask) -> None:
+        """The default loads no third party script, because the build ships in the wheel."""
+        assert app.jinja_env.globals["htmx_url"] == "/static/htmx.min.js"
+
+    def test_the_default_htmx_build_is_served(self, app: Flask) -> None:
+        """A 404 here would leave every page without the script it asks for."""
+        assert app.test_client().get("/static/htmx.min.js").status_code == 200
+
+    def test_the_default_needs_no_integrity_check(self, app: Flask) -> None:
+        """A same origin file needs none. :mod:`tests.test_web_assets` guards the bytes."""
+        assert app.jinja_env.globals["htmx_integrity"] == ""
+
+    def test_an_empty_url_loads_no_script(self, no_config_file: Any) -> None:
+        """A deployment may still turn it off. Every page works with no htmx at all."""
+        app = build(Settings(web={"htmx_url": ""}, web_secret_key="a key"))
+        assert "<script" not in app.test_client().get("/").text
 
     def test_a_configured_htmx_url_reaches_the_page(self, no_config_file: Any) -> None:
         """A deployment names the URL and the hash the browser checks it against."""

@@ -471,14 +471,19 @@ class StorageSettings(BaseModel):
 class WebSettings(BaseModel):
     """The Flask application and the API.
 
-    :attr:`htmx_url` is empty on purpose. htmx swaps the page fragments, and an empty value
-    loads no script at all. Every page still works without it. The council transcript stops
-    refreshing itself, and the page offers a refresh link instead.
+    :attr:`htmx_url` points at the vendored build this package ships. htmx swaps the page
+    fragments, so the council transcript and the requested turns panel refresh themselves.
 
-    An empty default is the safe one. A default pointing at a public CDN would load a third
-    party script on every page with nothing checking what arrived, which is the failure the
-    ``owasp-a08-integrity-failures`` target scores. So a deployment names the URL, and
-    :attr:`htmx_integrity` names the hash the browser checks it against.
+    The default is same origin rather than a CDN. A default pointing at a public CDN would
+    load a third party script on every page with nothing checking what arrived, which is the
+    failure the ``owasp-a08-integrity-failures`` target scores. ``web-assets.toml`` pins the
+    version and the digest, ``make vendor-htmx`` fetches it, and
+    :mod:`tests.test_web_assets` fails when the committed file stops matching the pin.
+
+    Two overrides stay available. An empty value loads no script at all, and every page still
+    works. The transcript stops refreshing itself and offers a refresh link instead. A value
+    naming a CDN wants :attr:`htmx_integrity` set to the ``integrity`` value in
+    ``web-assets.toml``, because a same origin file needs no such check and a remote one does.
     """
 
     host: str = "127.0.0.1"
@@ -489,12 +494,18 @@ class WebSettings(BaseModel):
     openapi_version: str = "3.1.0"
     debug: bool = False
     htmx_url: str = Field(
-        default="",
-        description="Where the pages load htmx from. Empty loads no script.",
+        default="/static/htmx.min.js",
+        description=(
+            "Where the pages load htmx from. The default serves the vendored build from "
+            "this package. Empty loads no script, and every page still works."
+        ),
     )
     htmx_integrity: str = Field(
         default="",
-        description="The subresource integrity hash of that script. Empty omits the check.",
+        description=(
+            "The subresource integrity hash of that script. Empty omits the check, which "
+            "is right for the same origin default and wrong for a CDN."
+        ),
     )
 
 

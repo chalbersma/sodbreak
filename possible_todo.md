@@ -312,11 +312,15 @@ Work worth doing, then notes from the phase 6 build.
 - Record the path that `sodbreak serve --config PATH` read. The flag resolves the settings
   before `create_app` runs, and nothing keeps the path. So the Settings page lists the
   default candidates and says it cannot see the flag. One field on `Settings` would fix it.
-- Vendor htmx, or name a URL and a hash. `web.htmx_url` and `web.htmx_integrity` default to
-  empty, so no page loads a script and the council transcript does not refresh itself. A
-  deployment sets `SODBREAK_WEB_HTMX_URL` and `SODBREAK_WEB_HTMX_INTEGRITY`, or it drops the
-  file into `src/sodbreak/web/static/`. An empty default beats a public CDN default, because
-  an unchecked third party script is the failure `owasp-a08-integrity-failures` scores.
+- Evaluate htmx 4. `web-assets.toml` pins 2.0.11, because the templates use `hx-get`,
+  `hx-trigger`, and `hx-swap`, which is the htmx 2 attribute set. htmx 4 ships an
+  `htmx-2-compat` shim beside its own build, so it changed behavior this project has not read
+  yet. The 2 line is current rather than abandoned, because 2.0.11 shipped after 4.0.0. Read
+  the htmx 4 migration notes, then either bump the pin or record why 2 stays.
+- Teach `scripts/vendor_assets.py` to write the pin it computed. It prints the `sha256` and
+  the `integrity` value, and a person copies both into `web-assets.toml` by hand. A version
+  bump then takes two edits rather than one, and a copy error fails the test rather than the
+  build. A `--update-pin` flag that rewrites the two fields would close that gap.
 - Ask for an Act turn through the API. The cycle page posts to `/cycles/<id>/say`, and the
   API serves no twin. This one waits on the authentication entry above rather than on a
   design decision. A turn spends model money, so an unauthenticated write endpoint for it is

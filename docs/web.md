@@ -305,26 +305,58 @@ variable the configuration reaches for. The whole web UI holds no authentication
 this matches what the work queue and the council transcripts already show. It is still one
 more reason the `api-authn-authz` target matters.
 
-## htmx is not configured, and the pages still work
+## htmx is vendored, pinned, and served from this origin
 
 The pages load no JavaScript bundle. No bundler enters the repository, and no build step runs.
-htmx swaps the council transcript fragment, and that is the only moving part.
+htmx swaps two fragments, the council transcript and the requested turns panel, and those are
+the only moving parts.
 
-`web.htmx_url` is empty by default, and htmx is not vendored under `static/`. An empty default
-loads no script, so every page renders and every link works out of the box. The transcript
-fragment does not refresh itself until a deployment names the URL.
+`web.htmx_url` defaults to `/static/htmx.min.js`, which this package ships. So a fresh clone
+polls out of the box, and nothing third party loads at runtime. A default pointing at a public
+CDN would load a third party script on every page with nothing checking what arrived. That is
+the failure the `owasp-a08-integrity-failures` target scores, and this project scores itself.
 
-An empty default is the safe one. A default pointing at a public CDN would load a third party
-script on every page with nothing checking what arrived. That is the failure the
-`owasp-a08-integrity-failures` target scores, and this project scores itself.
+### The pin is the record
 
-So a deployment does one of two things.
+`web-assets.toml` is to a vendored script what `mise.toml` is to an OS tool. It names the
+version, the release URL, the destination, and both digests.
 
-1. Set `SODBREAK_WEB_HTMX_URL` and `SODBREAK_WEB_HTMX_INTEGRITY`. The browser then checks
-   the hash of what it loaded.
-2. Drop the file into `src/sodbreak/web/static/` and point the URL at it.
+```console
+$ make vendor-htmx     # fetch the pinned build and verify it
+$ make vendor-check    # hash the committed file and report whether it matches
+```
 
-The transcript route answers either way, because a poll and a page load reach one handler.
+Three things hold the pin together.
+
+1. **The committed file is byte for byte what upstream published.** So the recorded `sha256`
+   is reproducible from the release URL by anyone.
+2. **`tests/test_web_assets.py` hashes the committed file.** A swapped file is a failed test
+   rather than a silent change. That is the same tie `tests/test_compose.py` makes between
+   `mise.toml` and the sandbox image.
+3. **The whitespace hooks skip the path.** A hook that appended one newline would change the
+   digest and break the first claim. `.pre-commit-config.yaml` says so at the exclude.
+
+To move a version: edit `version` in `web-assets.toml`, run `make vendor-htmx`, and commit
+the file with the digests the command prints.
+
+:::{note}
+The pin names htmx 2, not htmx 4. The templates use `hx-get`, `hx-trigger`, and `hx-swap`,
+which is the htmx 2 attribute set. htmx 4 ships an `htmx-2-compat` shim beside its own build,
+which is direct evidence that it changed behavior this project has not read yet. 2.0.11
+shipped after 4.0.0, so the 2 line is current rather than abandoned. `possible_todo.md` holds
+the upgrade.
+:::
+
+### Two overrides stay available
+
+Set `SODBREAK_WEB_HTMX_URL` to a CDN, and set `SODBREAK_WEB_HTMX_INTEGRITY` to the `integrity`
+value in `web-assets.toml`. The browser then checks the hash of what it loaded. A same origin
+file needs no such check, which is why the integrity default is empty.
+
+Set `SODBREAK_WEB_HTMX_URL` to an empty value, and no page loads a script at all. Every page
+still renders and every link still works. The fragments stop refreshing themselves, and the
+transcript page offers a refresh link instead. The routes answer either way, because a poll
+and a page load reach one handler.
 
 ## The API, and why it carries a name prefix
 
