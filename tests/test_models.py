@@ -25,6 +25,7 @@ from sodbreak.models.council import (
     Verdict,
 )
 from sodbreak.models.cycle import (
+    CONTINUE_LABEL,
     STAGE_ORDER,
     TOKEN_LIMIT_SHARE,
     Cycle,
@@ -597,6 +598,78 @@ class TestStageRecord:
     def test_a_negative_index_fails_validation(self) -> None:
         with pytest.raises(ValidationError):
             StageRecord(cycle_id="cy-1", index=-1, stage=Stage.ACT)
+
+
+class TestAContinuationRecord:
+    """The transcript label is the only record of who asked for a run.
+
+    ``max_act_runs`` bounds an autonomous retry loop. A turn a person asked for is not a
+    loop, so the budget reads this flag and skips the record.
+    """
+
+    @staticmethod
+    def _record(**labels: str) -> StageRecord:
+        return StageRecord(cycle_id="cy-1", index=0, stage=Stage.ACT, blob_keys=dict(labels))
+
+    def test_a_record_with_no_blob_key_is_not_a_continuation(self) -> None:
+        assert self._record().is_continuation() is False
+
+    def test_an_ordinary_transcript_is_not_a_continuation(self) -> None:
+        assert self._record(transcript="transcripts/cy-1/act.jsonl").is_continuation() is False
+
+    def test_a_labeled_turn_is_a_continuation(self) -> None:
+        record = self._record(**{f"{CONTINUE_LABEL}1": "transcripts/cy-1/act-c1.jsonl"})
+        assert record.is_continuation() is True
+
+    def test_a_turn_beside_a_diff_is_still_a_continuation(self) -> None:
+        """A turn writes a diff too, so the flag cannot depend on the key count."""
+        record = self._record(
+            **{f"{CONTINUE_LABEL}2": "transcripts/cy-1/act-c2.jsonl"},
+            diff="diffs/cy-1/step-1.patch",
+        )
+        assert record.is_continuation() is True
+
+
+class TestTheCycleConversation:
+    """A turn re-opens the newest conversation an Act run saved."""
+
+    @staticmethod
+    def _cycle(*stages: StageRecord) -> Cycle:
+        return Cycle(id="cy-1", project_id="sodbreak", maturity=1, stages=list(stages))
+
+    @staticmethod
+    def _act(index: int, conversation_id: str | None) -> StageRecord:
+        return StageRecord(
+            cycle_id="cy-1",
+            index=index,
+            stage=Stage.ACT,
+            conversation_id=conversation_id,
+        )
+
+    def test_a_cycle_with_no_stage_holds_no_conversation(self) -> None:
+        assert self._cycle().conversation_id() is None
+
+    def test_an_act_run_that_saved_none_holds_no_conversation(self) -> None:
+        """A dry run calls no model, so it opens no conversation."""
+        assert self._cycle(self._act(0, None)).conversation_id() is None
+
+    def test_the_saved_conversation_comes_back(self) -> None:
+        assert self._cycle(self._act(0, "conv-1")).conversation_id() == "conv-1"
+
+    def test_the_newest_act_run_wins(self) -> None:
+        """A retry and an answered approval each write their own record."""
+        cycle = self._cycle(self._act(0, "conv-1"), self._act(1, "conv-2"))
+        assert cycle.conversation_id() == "conv-2"
+
+    def test_a_later_run_that_saved_none_does_not_hide_an_earlier_one(self) -> None:
+        """A refused run saves nothing, and the conversation before it still exists."""
+        cycle = self._cycle(self._act(0, "conv-1"), self._act(1, None))
+        assert cycle.conversation_id() == "conv-1"
+
+    def test_another_stage_is_ignored(self) -> None:
+        plan = StageRecord(cycle_id="cy-1", index=1, stage=Stage.PLAN, conversation_id="conv-plan")
+        cycle = self._cycle(self._act(0, "conv-1"), plan)
+        assert cycle.conversation_id() == "conv-1"
 
 
 class TestTheTokenLimitFlag:

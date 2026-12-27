@@ -1,11 +1,12 @@
 """The writes the web process owns.
 
-The web process reads almost everything and writes three things. A person answers a
+The web process reads almost everything and writes four things. A person answers a
 question. A person confirms or rejects a maturity change. A person returns a failed issue
-to the queue. Those are the decisions the loop cannot make for itself.
+to the queue. A person tells a cycle to run one more Act turn. Those are the decisions the
+loop cannot make for itself.
 
 :class:`~sodbreak.jira.feedback.FeedbackChannel` already owns the answer path, and it
-writes the record without reaching Jira. So this module holds the other two.
+writes the record without reaching Jira. So this module holds the other three.
 
 Promotion is the one decision with no undo that matters. Raising maturity activates new
 targets, and a new target starts low, so the dashboard drops right after the change. A
@@ -18,6 +19,10 @@ to the same place. So it sits behind the API as well as behind a form. The write
 on purpose. It moves one status and drops one lease. It starts no cycle, because a web
 request must answer in milliseconds and a cycle runs for minutes. The worker picks the item
 up on its next poll.
+
+A requested Act turn follows the requeue pattern for the same reason, and
+:mod:`sodbreak.loop.continuations` owns the queue it writes to. :meth:`StoreWriter.say`
+delegates to it, so the worker and the web process share one record shape.
 
 :var REJECTED: What a rejected proposal records as its reason prefix.
 :var TOKEN_MULTIPLIERS: The token multipliers a requeue may ask for.
@@ -32,12 +37,14 @@ from typing import TYPE_CHECKING
 
 from sodbreak.jira.queue import work_record
 from sodbreak.logging import get_logger
+from sodbreak.loop.continuations import ContinuationQueue
 from sodbreak.loop.engine import apply_proposal, project_record
 from sodbreak.models.score import MaturityMove, ProjectState
 from sodbreak.models.work import WorkItem, WorkItemStatus
 from sodbreak.storage.keys import project_key, work_key
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
+    from sodbreak.models.cycle import Continuation
     from sodbreak.storage.base import RecordStore
 
 __all__ = [
@@ -252,6 +259,42 @@ class StoreWriter:
             },
         )
         return queued
+
+    def say(self, cycle_id: str, message: str, *, by: str = "web") -> Continuation:
+        """Tell one cycle to run one more Act turn.
+
+        The turn re-opens the saved Act conversation, so the agent keeps what it already
+        knows and the message tells it what to do next. ``sodbreak cycle say`` runs the same
+        turn in process. This path queues it, because a web request cannot wait minutes.
+
+        :param cycle_id: The cycle to continue.
+        :param message: What to tell the Act run.
+        :param by: Who asked. It goes into the record and the log line.
+        :raises ContinuationError: The message is blank or too long, the store holds no such
+            cycle, or a turn already waits on it.
+        :returns: The queued turn.
+        """
+        return self.turns.ask(cycle_id, message, by=by)
+
+    def said(self, cycle_id: str, *, limit: int | None = None) -> list[Continuation]:
+        """Return every turn asked of one cycle, newest first.
+
+        The cycle page reads this beside the stages, so a person sees what they asked for
+        and what came of it.
+
+        :param cycle_id: The cycle id.
+        :param limit: Stop after this many turns.
+        :returns: The turns, newest first.
+        """
+        return self.turns.for_cycle(cycle_id, limit=limit)
+
+    @property
+    def turns(self) -> ContinuationQueue:
+        """Return the queue of requested Act turns.
+
+        :returns: One queue over the same record store.
+        """
+        return ContinuationQueue(records=self.records)
 
     def _state(self) -> ProjectState:
         """Read the project record.

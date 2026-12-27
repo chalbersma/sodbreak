@@ -19,6 +19,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from pydantic_ai.usage import RunUsage, UsageLimits
 
 from sodbreak.config import Settings, load_settings
 from sodbreak.loop.budget import (
@@ -26,8 +27,9 @@ from sodbreak.loop.budget import (
     CycleBudget,
     act_limits,
     council_limits,
+    turn_limits,
 )
-from sodbreak.models.cycle import Cycle, Stage, StageRecord
+from sodbreak.models.cycle import CONTINUE_LABEL, Cycle, Stage, StageRecord
 from sodbreak.models.usage import Usage
 
 
@@ -50,20 +52,30 @@ def cycle_with(*stages: StageRecord) -> Cycle:
     return Cycle(id="c-1", project_id="sodbreak", maturity=1, stages=list(stages))
 
 
-def stage(name: Stage, *, usd: float = 0.0, tokens: int = 0, index: int = 0) -> StageRecord:
+def stage(
+    name: Stage,
+    *,
+    usd: float = 0.0,
+    tokens: int = 0,
+    index: int = 0,
+    turn: int = 0,
+) -> StageRecord:
     """Build one stage record with the given spend.
 
     :param name: Which stage.
     :param usd: Dollars the stage reported.
     :param tokens: Input tokens the stage reported.
     :param index: Position in the cycle.
+    :param turn: Which conversational turn wrote it. Zero is an ordinary engine run.
     :returns: The record.
     """
+    label = f"{CONTINUE_LABEL}{turn}" if turn else "transcript"
     return StageRecord(
         cycle_id="c-1",
         index=index,
         stage=name,
         usage=Usage(usd=usd, input_tokens=tokens),
+        blob_keys={label: f"transcripts/c-1/{index}.jsonl"},
     )
 
 
@@ -236,6 +248,91 @@ class TestResumingACycle:
         budget = CycleBudget.from_cycle(cycle_with(), settings.budget)
         assert budget.spent == Usage()
         assert budget.act_runs == 0
+
+    def test_a_turn_does_not_count_as_a_retry(self, settings: Settings) -> None:
+        """``max_act_runs`` bounds an autonomous loop, and a person is not a loop."""
+        cycle = cycle_with(
+            stage(Stage.ACT, index=0),
+            stage(Stage.ACT, index=1, turn=1),
+            stage(Stage.ACT, index=2, turn=2),
+        )
+        assert CycleBudget.from_cycle(cycle, settings.budget).act_runs == 1
+
+    def test_a_turn_still_charges_its_spend(self, settings: Settings) -> None:
+        """The turn spent the money, so the dollar ceiling still has to see it."""
+        cycle = cycle_with(stage(Stage.ACT, usd=4.0, tokens=500, index=0, turn=1))
+        budget = CycleBudget.from_cycle(cycle, settings.budget)
+        assert budget.spent.usd == pytest.approx(4.0)
+        assert budget.spent.total_tokens == 500
+
+
+class TestTheTurnLimits:
+    """A carried conversation counts on from its own usage, so a ceiling has to rise.
+
+    Without this the second turn of a long conversation stops before its first request, and
+    the run reports a limit it never reached.
+    """
+
+    def limits(self) -> UsageLimits:
+        """Build one run's ceilings, with every dimension set.
+
+        :returns: The ceilings.
+        """
+        return UsageLimits(
+            request_limit=10,
+            tool_calls_limit=20,
+            total_tokens_limit=1_000,
+            input_tokens_limit=800,
+            output_tokens_limit=200,
+            cost_limit=Decimal("1.50"),
+        )
+
+    def carried(self) -> RunUsage:
+        """Build the usage a conversation already holds.
+
+        :returns: The usage.
+        """
+        return RunUsage(requests=3, tool_calls=4, input_tokens=100, output_tokens=20)
+
+    def test_every_ceiling_rises_by_the_carried_count(self) -> None:
+        raised = turn_limits(self.limits(), self.carried())
+        assert raised is not None
+        assert raised.request_limit == 13
+        assert raised.tool_calls_limit == 24
+        assert raised.total_tokens_limit == 1_120
+        assert raised.input_tokens_limit == 900
+        assert raised.output_tokens_limit == 220
+
+    def test_the_cost_ceiling_rises_too(self) -> None:
+        """A conversation with no price holds no cost, so the ceiling keeps its value."""
+        raised = turn_limits(self.limits(), self.carried())
+        assert raised is not None
+        assert raised.cost_limit == Decimal("1.50")
+
+    def test_a_carried_cost_adds_on(self) -> None:
+        carried = self.carried()
+        carried.cost = Decimal("0.25")
+        raised = turn_limits(self.limits(), carried)
+        assert raised is not None
+        assert raised.cost_limit == Decimal("1.75")
+
+    def test_an_unlimited_dimension_stays_unlimited(self) -> None:
+        """Adding a count to nothing would invent a ceiling the budget never set."""
+        raised = turn_limits(UsageLimits(request_limit=10), self.carried())
+        assert raised is not None
+        assert raised.total_tokens_limit is None
+        assert raised.cost_limit is None
+
+    def test_a_fresh_conversation_changes_nothing(self) -> None:
+        limits = self.limits()
+        assert turn_limits(limits, RunUsage()) is limits
+
+    def test_no_carried_usage_changes_nothing(self) -> None:
+        limits = self.limits()
+        assert turn_limits(limits, None) is limits
+
+    def test_an_unlimited_run_stays_unlimited(self) -> None:
+        assert turn_limits(None, self.carried()) is None
 
 
 class TestTheLimitsForTheNextActRun:

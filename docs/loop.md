@@ -23,6 +23,10 @@ Read the modules in this order.
 `loop.budget`
 : Holds the ceilings. A loop with no spend limit is not a loop a person can leave alone.
 
+`loop.continuations`
+: The queue of Act turns a person asked for. The web process writes one, and the worker
+  claims it.
+
 `forges.workspace`
 : Owns every git operation. One bare mirror per repository, one worktree per issue.
 
@@ -249,17 +253,21 @@ The worker holds three jobs. It claims one issue, it runs one cycle against that
 it reports the outcome back to the queue. Every collaborator arrives already built, so the
 loop holds no construction logic and no stage logic.
 
-Four behaviours are decisions rather than details.
+Five behaviours are decisions rather than details.
 
-1. **A blocked issue keeps its lease.** A blocked cycle waits on a person. A released lease
+1. **A requested turn runs before a new issue.** A person who asked a cycle to fix something
+   is waiting, and a new issue is not. So each poll checks `ContinuationQueue` first and
+   takes an issue only when no turn is ready. A turn on a cycle another worker still runs
+   stays queued, because a turn and a cycle work in one worktree.
+2. **A blocked issue keeps its lease.** A blocked cycle waits on a person. A released lease
    would make the issue claimable at once, and the worker would re-claim it and block again
    on the next poll. The lease expiry doubles as the retry delay.
-2. **A failed cycle releases the lease.** `WorkItem.is_claimable` refuses a `done` item and
+3. **A failed cycle releases the lease.** `WorkItem.is_claimable` refuses a `done` item and
    a `failed` one, so the release returns the record to a clean state without feeding the
    item back into the queue.
-3. **A long run renews the lease.** The worker renews in the background while a cycle runs.
+4. **A long run renews the lease.** The worker renews in the background while a cycle runs.
    `worker.heartbeat_fraction` sets the interval, as a share of `jira.lease_seconds`.
-4. **One bad cycle does not stop the worker.** The engine catches a failing stage. It does
+5. **One bad cycle does not stop the worker.** The engine catches a failing stage. It does
    not catch a failure before the first stage, such as git refusing to create the worktree.
    The loop catches that, marks the item failed, and polls again.
 
@@ -309,6 +317,8 @@ watches an unattended run.
 | `CYCLE#<cycle id>` | `META` | the engine, on every stage boundary |
 | `CYCLE#<cycle id>` | `STAGE#<n>#<stage>` | the engine, appended |
 | `CYCLE#<cycle id>` | `VERDICT#<target id>` | the scoring stages |
+| `CYCLE#<cycle id>` | `CONTINUATION#<id>` | the web process, claimed by the worker |
+| `CYCLE#<cycle id>` | `CONVERSATION#<id>` | the conversation store, on every Act run |
 | `WORK#<issue key>` | `META` | the queue |
 | `WORK#<issue key>` | `QUESTION#<id>` | the feedback channel |
 

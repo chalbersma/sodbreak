@@ -10,6 +10,7 @@ several runs.
 
 :var STAGE_ORDER: The four stages, in the order they run.
 :var TOKEN_LIMIT_SHARE: The share of its token allowance a stage reaches to count as limited.
+:var CONTINUE_LABEL: What a conversational Act turn labels its transcript with.
 """
 
 from __future__ import annotations
@@ -22,9 +23,12 @@ from pydantic import BaseModel, Field
 from sodbreak.models.usage import Usage
 
 __all__ = [
+    "CONTINUE_LABEL",
     "STAGE_ORDER",
     "TOKEN_LIMIT_SHARE",
     "ActUnverified",
+    "Continuation",
+    "ContinuationStatus",
     "Cycle",
     "CycleStatus",
     "Stage",
@@ -56,6 +60,13 @@ STAGE_ORDER: tuple[Stage, ...] = (Stage.IMPROVE, Stage.PLAN, Stage.ACT, Stage.OB
 #: high enough that a stage which simply did a lot of work does not trip it.
 TOKEN_LIMIT_SHARE: float = 0.95
 
+#: What a conversational Act turn labels its transcript with. The turn number follows it.
+#:
+#: The label is how a stage record says a person asked for that run. Nothing else records it,
+#: and two rules read it. ``max_act_runs`` bounds the autonomous retries rather than the
+#: turns, and the next turn number counts the turns already written.
+CONTINUE_LABEL: str = "transcript:continue:"
+
 
 class StageStatus(enum.StrEnum):
     """How one stage of a cycle ended."""
@@ -79,6 +90,51 @@ class CycleStatus(enum.StrEnum):
     BLOCKED = "blocked"
     DONE = "done"
     FAILED = "failed"
+
+
+class ContinuationStatus(enum.StrEnum):
+    """How one requested turn stands."""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+
+
+class Continuation(BaseModel):
+    """What a person told one cycle to do, and whether a worker has run it.
+
+    The web process must not run an agent turn inside a request. A turn takes minutes and a
+    request answers in milliseconds. So a person writes one of these, the worker claims it
+    on its next poll, and the page polls until the status moves.
+
+    :attr:`turn` records which turn the worker ran, so the page can link the transcript the
+    turn wrote. It stays at zero until a worker finishes the run.
+    """
+
+    id: str = Field(min_length=1)
+    cycle_id: str = Field(min_length=1)
+    message: str = Field(min_length=1, description="What the person told the Act run to do.")
+    status: ContinuationStatus = ContinuationStatus.QUEUED
+    asked_by: str = Field(default="web", description="Who asked. It goes into the log line.")
+    turn: int = Field(default=0, ge=0, description="Which turn ran it. Zero means none yet.")
+    error: str | None = Field(default=None, description="Why the turn failed, when it did.")
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def is_waiting(self) -> bool:
+        """Report whether a worker has yet to claim this turn.
+
+        :returns: True while the turn sits in the queue.
+        """
+        return self.status is ContinuationStatus.QUEUED
+
+    def is_finished(self) -> bool:
+        """Report whether the turn needs no more work.
+
+        :returns: True when the turn is done or failed.
+        """
+        return self.status in (ContinuationStatus.DONE, ContinuationStatus.FAILED)
 
 
 class ActUnverified(BaseModel):
@@ -156,6 +212,21 @@ class StageRecord(BaseModel):
         default=None,
         description="Set when the Act run edited code and got no check to pass. Nothing committed.",
     )
+    conversation_id: str | None = Field(
+        default=None,
+        description="The Act conversation this stage saved, which `sodbreak cycle say` re-opens.",
+    )
+
+    def is_continuation(self) -> bool:
+        """Report whether a person asked for this run rather than the engine.
+
+        A conversational turn labels its transcript with :data:`CONTINUE_LABEL`, so the
+        label is the record of who asked. ``max_act_runs`` reads this and skips a turn,
+        because that ceiling bounds an autonomous retry loop rather than a person.
+
+        :returns: True when this record came from a turn a person started.
+        """
+        return any(label.startswith(CONTINUE_LABEL) for label in self.blob_keys)
 
     def elapsed_seconds(self) -> float | None:
         """Return the wall time the stage took.
@@ -255,6 +326,22 @@ class Cycle(BaseModel):
         :returns: The unverified stage records, in the order they ran.
         """
         return [record for record in self.stages if record.unverified is not None]
+
+    def conversation_id(self) -> str | None:
+        """Return the Act conversation this cycle may continue.
+
+        A cycle runs Act more than once. A retry and an answered approval both write their
+        own record, so the newest saved conversation is the one a further turn continues.
+        Reading the records rather than a counter is what makes a resumed cycle honest,
+        which is the same reason
+        :meth:`~sodbreak.loop.budget.CycleBudget.from_cycle` reads them.
+
+        :returns: The conversation id, or ``None`` when no Act run saved one.
+        """
+        for record in reversed(self.stages):
+            if record.stage is Stage.ACT and record.conversation_id:
+                return record.conversation_id
+        return None
 
     def is_finished(self) -> bool:
         """Report whether the cycle needs no more work.

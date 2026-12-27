@@ -41,6 +41,8 @@ The Act stage commits, and the agent does not
 :var OBSERVE_SUFFIX: What Observe appends to the cycle id to keep its councils apart.
 :var SUBJECT_WIDTH: How long a generated commit subject may be.
 :var COMMIT_TYPE: The conventional commit type platform code writes.
+:var APPROVE_ANSWER: The answer that lets an approval through.
+:var DENY_ANSWER: The answer that refuses one.
 """
 
 from __future__ import annotations
@@ -49,16 +51,18 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
+from pydantic_ai import DeferredToolResults, ToolApproved, ToolDenied
+
 from sodbreak.act.protocol import ActError, ActRequest
 from sodbreak.councils.assessment import Assessor
 from sodbreak.councils.meta import MetaCouncil, PlanningInput
 from sodbreak.forges.base import ForgeError, PullRequestRequest
 from sodbreak.forges.workspace import GitError, commit_message
 from sodbreak.loop.budget import BudgetExceededError, council_limits
-from sodbreak.models.cycle import ActUnverified, Stage, StageStatus
+from sodbreak.models.cycle import CONTINUE_LABEL, ActUnverified, Stage, StageStatus
 from sodbreak.models.score import Scorecard, TargetScore
 from sodbreak.models.usage import Usage
-from sodbreak.models.work import QuestionKind
+from sodbreak.models.work import QuestionKind, QuestionStatus
 from sodbreak.storage.base import Record, RecordKind
 from sodbreak.storage.keys import (
     diff_blob_key,
@@ -89,7 +93,9 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.targets.registry import TargetRegistry
 
 __all__ = [
+    "APPROVE_ANSWER",
     "COMMIT_TYPE",
+    "DENY_ANSWER",
     "OBSERVE_SUFFIX",
     "SUBJECT_WIDTH",
     "ActStage",
@@ -103,6 +109,7 @@ __all__ = [
     "StageRunner",
     "commit_subject",
     "guidance_for",
+    "next_turn",
     "runner_for",
     "scorecard_from",
     "scoring_cycle_id",
@@ -118,6 +125,25 @@ SUBJECT_WIDTH = 72
 
 #: The conventional commit type platform code writes. Every Act commit carries it.
 COMMIT_TYPE = "feat"
+
+#: The answer that lets an approval through. Anything else denies it.
+APPROVE_ANSWER = "approve"
+
+#: The answer that refuses an approval. It is the other option the question offers.
+DENY_ANSWER = "deny"
+
+
+def next_turn(cycle: Cycle) -> int:
+    """Return the turn number the next conversational Act run writes under.
+
+    A turn writes its own transcript, so the turns are countable. Counting the recorded
+    labels rather than holding a counter keeps a resumed cycle honest, and it survives a
+    worker restart.
+
+    :param cycle: The cycle a person is talking to.
+    :returns: The next turn number, which is 1 for the first turn.
+    """
+    return sum(1 for record in cycle.stages if record.is_continuation()) + 1
 
 
 def scoring_cycle_id(cycle_id: str, stage: Stage) -> str:
@@ -284,6 +310,8 @@ class StageContext:
     :ivar use_cache: Allow a verdict cache hit in the scoring stages.
     :ivar test_models: Every model is a test model, so no cost ceiling applies.
     :ivar concurrency: How many councils run at once.
+    :ivar instruction: What a person told the Act run to do. An empty value runs the plan.
+    :ivar turn: Which conversational turn this is. Zero is the ordinary cycle run.
     """
 
     settings: Settings
@@ -304,6 +332,8 @@ class StageContext:
     use_cache: bool = True
     test_models: bool = False
     concurrency: int = 4
+    instruction: str = ""
+    turn: int = 0
 
     @property
     def dry_run(self) -> bool:
@@ -359,6 +389,7 @@ class StageOutcome:
     :ivar blocked: The stage waits on a person.
     :ivar unverified: Set when the Act run edited code and got no check to pass. Nothing
         committed on that path.
+    :ivar conversation_id: The Act conversation the stage saved, so a person can re-open it.
     """
 
     status: StageStatus
@@ -368,6 +399,7 @@ class StageOutcome:
     error: str | None = None
     blocked: bool = False
     unverified: ActUnverified | None = None
+    conversation_id: str | None = None
 
     @classmethod
     def skipped(cls, summary: str) -> StageOutcome:
@@ -694,6 +726,11 @@ class ActStage:
     def request(self, ctx: StageContext, plan: Plan) -> ActRequest:
         """Build the request the executor runs.
 
+        A second Act run continues the conversation the first one saved. So a retry reads
+        what it already tried rather than starting from zero, which is the whole point of
+        keeping the history. An answered approval arrives the same way, with the approval
+        on :attr:`~sodbreak.act.protocol.ActRequest.deferred_tool_results`.
+
         :param ctx: The stage context.
         :param plan: The plan to carry out.
         :returns: The request.
@@ -709,6 +746,10 @@ class ActStage:
             dry_run=ctx.dry_run,
             limits=ctx.budget.act_limits(ctx.settings, test_models=ctx.test_models),
             attempt=ctx.budget.act_runs,
+            conversation_id=ctx.cycle.conversation_id(),
+            deferred_tool_results=self.approvals(ctx),
+            instruction=ctx.instruction,
+            turn=ctx.turn,
         )
 
     async def run(self, ctx: StageContext) -> StageOutcome:
@@ -724,7 +765,11 @@ class ActStage:
             return StageOutcome.skipped("no executor was configured, so no code was written")
         try:
             ctx.budget.require_room()
-            ctx.budget.start_act_run()
+            if not ctx.turn:
+                # `max_act_runs` bounds an autonomous retry loop. A person who asks for a
+                # turn is not a loop, so a turn does not spend one of the runs. The token
+                # and dollar ceilings above still hold.
+                ctx.budget.start_act_run()
             request = self.request(ctx, plan)
         except BudgetExceededError as exc:
             return StageOutcome.failed(str(exc))
@@ -735,8 +780,11 @@ class ActStage:
             return StageOutcome.failed(f"the Act stage could not run: {exc}")
         ctx.state.act = result
 
+        # A conversational turn labels its transcript apart from the Act transcript, so the
+        # cycle page lists both rather than replacing one with the other.
+        label = f"{CONTINUE_LABEL}{ctx.turn}" if ctx.turn else "transcript"
         blob_keys = {
-            "transcript": ctx.put_text(
+            label: ctx.put_text(
                 transcript_blob_key(ctx.cycle.id, request.run_id()),
                 result.transcript_jsonl(),
                 content_type="application/x-ndjson",
@@ -749,6 +797,7 @@ class ActStage:
                 summary=result.summary(),
                 usage=result.usage,
                 blob_keys={label: key for label, key in blob_keys.items() if key},
+                conversation_id=result.conversation_id,
                 blocked=True,
             )
         if result.error is not None:
@@ -757,6 +806,7 @@ class ActStage:
                 summary=result.summary(),
                 usage=result.usage,
                 blob_keys={label: key for label, key in blob_keys.items() if key},
+                conversation_id=result.conversation_id,
                 error=result.error,
             )
         if result.unverified is not None:
@@ -774,6 +824,7 @@ class ActStage:
                 summary=result.summary(),
                 usage=result.usage,
                 blob_keys={label: key for label, key in blob_keys.items() if key},
+                conversation_id=result.conversation_id,
                 error=f"the change did not pass a check, so nothing committed. {
                     result.unverified.summary()
                 }",
@@ -788,6 +839,7 @@ class ActStage:
                 summary=f"the change did not reach the forge: {exc}",
                 usage=result.usage,
                 blob_keys={label: key for label, key in blob_keys.items() if key},
+                conversation_id=result.conversation_id,
                 error=str(exc),
             )
         status = StageStatus.DONE if result.succeeded else StageStatus.FAILED
@@ -796,6 +848,7 @@ class ActStage:
             summary=self.summary(ctx, result),
             usage=result.usage,
             blob_keys={label: key for label, key in blob_keys.items() if key},
+            conversation_id=result.conversation_id,
             error=None if result.succeeded else "a plan step failed",
         )
 
@@ -834,9 +887,48 @@ class ActStage:
                 question.text,
                 kind=QuestionKind.APPROVAL,
                 context=f"The Act stage of cycle {ctx.cycle.id} asked before {question.tool_name}.",
-                options=["approve", "deny"],
+                options=[APPROVE_ANSWER, DENY_ANSWER],
                 cycle_id=ctx.cycle.id,
+                step_id=question.step_id,
+                tool_call_id=question.tool_call_id,
             )
+
+    def approvals(self, ctx: StageContext) -> DeferredToolResults | None:
+        """Build the answered approvals this run resumes from.
+
+        Without this the agent restarts and asks the same approval again, and only
+        ``max_act_runs`` stops the loop. The harness matches an answer to its request by
+        the tool call id, so a question that carries none is skipped rather than guessed
+        at. An old cycle holds such questions, because nothing recorded the id until now.
+
+        A question that is open rather than answered is left out. The run then pauses on it
+        again, which is the correct outcome while a person has not replied.
+
+        :param ctx: The stage context.
+        :returns: The answers, or ``None`` when there is nothing to resume from.
+        """
+        if ctx.feedback is None or ctx.work_item is None:
+            return None
+        approvals: dict[str, bool | ToolApproved | ToolDenied] = {}
+        for question in ctx.feedback.questions(ctx.work_item.key):
+            if question.kind is not QuestionKind.APPROVAL or question.cycle_id != ctx.cycle.id:
+                continue
+            if question.status is not QuestionStatus.ANSWERED or not question.tool_call_id:
+                continue
+            if (question.answer or "").strip().lower() == APPROVE_ANSWER:
+                approvals[question.tool_call_id] = ToolApproved()
+            else:
+                approvals[question.tool_call_id] = ToolDenied(
+                    message=f"a person refused this: {question.answer or 'no reason given'}"
+                )
+        if not approvals:
+            return None
+        LOGGER.info(
+            "the Act stage for cycle %s resumes from %d answered approval(s)",
+            ctx.cycle.id,
+            len(approvals),
+        )
+        return DeferredToolResults(approvals=approvals)
 
     async def deliver(self, ctx: StageContext, plan: Plan, result: ActResult) -> dict[str, str]:
         """Commit the change, push the branch, and open the pull request.

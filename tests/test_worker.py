@@ -3,9 +3,9 @@
 Every collaborator arrives already built, so this module hands the worker a fake queue and
 a fake engine. The loop then runs with no Jira, no git, no model, and no clock to wait on.
 
-Four behaviours carry a decision rather than an implementation detail, and each one has its
-own class below. A blocked issue keeps its lease. A failed cycle releases it. A long run
-renews it. One bad cycle does not stop the loop.
+Five behaviours carry a decision rather than an implementation detail, and each one has its
+own class below. A requested turn runs before a new issue. A blocked issue keeps its lease. A
+failed cycle releases it. A long run renews it. One bad cycle does not stop the loop.
 """
 
 from __future__ import annotations
@@ -18,12 +18,24 @@ import pytest
 
 from sodbreak.config import Settings, load_settings
 from sodbreak.llm.registry import ModelRegistry
+from sodbreak.loop.continuations import ContinuationQueue
 from sodbreak.loop.engine import CycleResult
-from sodbreak.loop.stages import CycleState
-from sodbreak.models.cycle import Cycle, CycleStatus, Stage, StageRecord, StageStatus
+from sodbreak.loop.stages import CycleState, StageOutcome
+from sodbreak.models.cycle import (
+    Continuation,
+    ContinuationStatus,
+    Cycle,
+    CycleStatus,
+    Stage,
+    StageRecord,
+    StageStatus,
+)
 from sodbreak.models.score import ProjectState
 from sodbreak.models.usage import Usage
 from sodbreak.models.work import Lease, WorkItem, WorkItemStatus
+from sodbreak.storage.base import Record, RecordKind
+from sodbreak.storage.keys import continuation_key, cycle_key
+from sodbreak.storage.memory import MemoryRecordStore
 from sodbreak.targets.registry import TargetRegistry
 from sodbreak.worker import Worker, WorkerReport, WorkerStop
 from sodbreak.worker.runner import MIN_HEARTBEAT_SECONDS, heartbeat_interval
@@ -90,6 +102,54 @@ def make_result(**overrides: Any) -> CycleResult:
     )
 
 
+def make_turn(
+    *,
+    status: StageStatus = StageStatus.DONE,
+    usd: float = 0.1,
+    error: str | None = None,
+) -> CycleResult:
+    """Build what a fake engine returns from one Act turn.
+
+    A turn carries exactly one outcome, and the worker reads the last one. A result with no
+    outcome would never come back from a real turn.
+
+    :param status: How the Act stage ended.
+    :param usd: What the turn cost.
+    :param error: Why the stage failed, when it did.
+    :returns: The result.
+    """
+    return CycleResult(
+        cycle=make_cycle(),
+        state=CycleState(),
+        project=ProjectState(project_id="sodbreak", maturity=1),
+        outcomes=[
+            StageOutcome(
+                status=status,
+                summary="the agent fixed the lint error",
+                usage=Usage(requests=2, input_tokens=100, output_tokens=20, usd=usd),
+                error=error,
+            )
+        ],
+    )
+
+
+def ask_turn(
+    records: MemoryRecordStore,
+    cycle_id: str = "cy-1",
+    message: str = "fix the lint error",
+) -> Continuation:
+    """Queue one requested turn the way the web process does.
+
+    :param records: The record store the worker reads.
+    :param cycle_id: The cycle to continue.
+    :param message: What the person said.
+    :returns: The queued turn.
+    """
+    pk, sk = cycle_key(cycle_id)
+    records.put(Record(pk=pk, sk=sk, kind=RecordKind.CYCLE, data={}))
+    return ContinuationQueue(records=records).ask(cycle_id, message)
+
+
 class FakeQueue:
     """Stand in for the work queue, and record every status change."""
 
@@ -104,6 +164,16 @@ class FakeQueue:
         self.renewals: list[str] = []
         self.renew_returns: WorkItem | None = make_item()
         self.jqls: list[str | None] = []
+        self.held: dict[str, WorkItem] = {}
+
+    def stored(self, issue_key: str) -> tuple[WorkItem, int] | None:
+        """Read one item the store already holds, with no Jira call.
+
+        :param issue_key: The Jira issue key.
+        :returns: The item and its version, or None when the store holds none.
+        """
+        found = self.held.get(issue_key)
+        return None if found is None else (found, 1)
 
     def next_item(self, jql: str | None = None) -> WorkItem | None:
         """Claim the next item the test scripted.
@@ -159,6 +229,9 @@ class FakeEngine:
         results: list[CycleResult | BaseException] | None = None,
         *,
         delay: float = 0.0,
+        records: MemoryRecordStore | None = None,
+        turns: list[CycleResult | BaseException] | None = None,
+        cycles: dict[str, Cycle] | None = None,
     ) -> None:
         """Hold the canned answers.
 
@@ -167,10 +240,18 @@ class FakeEngine:
 
         :param results: One entry per call. An exception entry raises instead.
         :param delay: How long each run takes, so a test can watch the heartbeat.
+        :param records: The record store the turn queue reads. ``None`` means the worker
+            runs no turn, which is the shape every cycle test wants.
+        :param turns: One entry per :meth:`continue_act` call.
+        :param cycles: What :meth:`load_cycle` returns, keyed by cycle id.
         """
         self.results = list(results or [make_result()])
         self.delay = delay
+        self.records = records
+        self.turns = list(turns or [make_result()])
+        self.cycles = dict(cycles or {})
         self.calls: list[dict[str, Any]] = []
+        self.said: list[dict[str, Any]] = []
 
     async def run(
         self,
@@ -191,6 +272,37 @@ class FakeEngine:
         if self.delay:
             await asyncio.sleep(self.delay)
         answer = self.results.pop(0) if self.results else make_result()
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    def load_cycle(self, cycle_id: str) -> Cycle | None:
+        """Return the stored cycle a turn continues.
+
+        :param cycle_id: The cycle id.
+        :returns: The cycle, or None when the test seeded none.
+        """
+        return self.cycles.get(cycle_id)
+
+    async def continue_act(
+        self,
+        cycle: Cycle,
+        *,
+        instruction: str,
+        work_item: WorkItem | None = None,
+    ) -> CycleResult:
+        """Return the next canned turn.
+
+        :param cycle: The cycle to continue.
+        :param instruction: What the person said.
+        :param work_item: The issue the cycle ran for.
+        :raises BaseException: The test scripted a failure.
+        :returns: The canned result.
+        """
+        self.said.append({"cycle": cycle, "instruction": instruction, "work_item": work_item})
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        answer = self.turns.pop(0) if self.turns else make_result()
         if isinstance(answer, BaseException):
             raise answer
         return answer
@@ -263,10 +375,26 @@ class TestTheReport:
         )
         assert report.usd() == pytest.approx(0.75)
 
+    def test_the_spend_adds_up_the_turn_outcomes(self) -> None:
+        """A turn reads its outcome rather than the stage records a cycle already carries."""
+        report = WorkerReport(turns=[make_turn(usd=0.1), make_turn(usd=0.2)])
+        assert report.usd() == pytest.approx(0.3)
+
+    def test_a_turn_changes_no_cycle_count(self) -> None:
+        """A turn appends a stage record to a finished cycle, so the cycle counts stay put."""
+        report = WorkerReport(cycles=[make_result()], turns=[make_turn()])
+        assert (report.done, report.blocked, report.failed) == (1, 0, 0)
+
+    def test_the_spend_counts_one_cycle_once(self) -> None:
+        """A turn runs on a cycle this worker may also have run, so a double read would drift."""
+        report = WorkerReport(cycles=[make_result(usd=0.25)], turns=[make_turn(usd=0.1)])
+        assert report.usd() == pytest.approx(0.35)
+
     def test_the_summary_names_every_count(self) -> None:
         report = WorkerReport(cycles=[make_result()], polls=3, stop=WorkerStop.MAX_CYCLES)
         line = report.summary()
         assert "1 cycles" in line
+        assert "0 turns" in line
         assert "3 polls" in line
         assert "stopped on max_cycles" in line
 
@@ -300,6 +428,164 @@ class TestRunningOneItem:
         queue, engine = FakeQueue(), FakeEngine([make_result(cycle_id="cy-42")])
         await make_worker(queue, engine).run_item(make_item())
         assert queue.final("SOD-1")[3] == "cy-42"
+
+
+class TestARequestedTurn:
+    """A person asked one cycle for another Act turn, and the worker runs it.
+
+    A turn runs one stage in a worktree a cycle already used. So two properties carry the
+    weight. The turn reaches the engine with the same work item, and a busy cycle leaves its
+    turn queued rather than starting a second agent in one worktree.
+    """
+
+    @staticmethod
+    def build(**overrides: Any) -> tuple[FakeQueue, FakeEngine, MemoryRecordStore]:
+        """Build a queue, an engine, and the store they share.
+
+        :param overrides: Anything a test replaces on the engine, such as ``turns``.
+        :returns: The queue, the engine, and the record store.
+        """
+        records = MemoryRecordStore()
+        options: dict[str, Any] = {
+            "records": records,
+            "cycles": {"cy-1": make_cycle()},
+            "turns": [make_turn()],
+        }
+        options.update(overrides)
+        return FakeQueue(), FakeEngine(**options), records
+
+    async def test_the_instruction_reaches_the_engine(self) -> None:
+        queue, engine, records = self.build()
+        ask = ask_turn(records)
+        await make_worker(queue, engine).run_turn(ask)
+        assert engine.said[0]["instruction"] == "fix the lint error"
+
+    async def test_the_stored_item_reaches_the_engine(self) -> None:
+        """The turn adopts the worktree the cycle used, and the item names it."""
+        queue, engine, records = self.build()
+        item = make_item()
+        queue.held["SOD-1"] = item
+        await make_worker(queue, engine).run_turn(ask_turn(records))
+        assert engine.said[0]["work_item"] is item
+
+    async def test_a_scheduled_cycle_passes_no_item(self) -> None:
+        """A cycle with no issue names its worktree after itself, so there is nothing to pass."""
+        cycle = make_cycle().model_copy(update={"work_item_key": None})
+        queue, engine, records = self.build(cycles={"cy-1": cycle})
+        await make_worker(queue, engine).run_turn(ask_turn(records))
+        assert engine.said[0]["work_item"] is None
+
+    async def test_a_finished_turn_reads_done(self) -> None:
+        queue, engine, records = self.build()
+        ask = ask_turn(records)
+        await make_worker(queue, engine).run_turn(ask)
+        found = ContinuationQueue(records=records).for_cycle("cy-1")[0]
+        assert found.status is ContinuationStatus.DONE
+
+    async def test_a_finished_turn_records_its_number(self) -> None:
+        """The page links the transcript the turn wrote, and the number names it."""
+        queue, engine, records = self.build()
+        await make_worker(queue, engine).run_turn(ask_turn(records))
+        assert ContinuationQueue(records=records).for_cycle("cy-1")[0].turn == 1
+
+    async def test_a_failed_stage_records_the_reason(self) -> None:
+        """The person who asked reads the page, so the reason belongs on the ask."""
+        turn = make_turn(status=StageStatus.FAILED, error="make lint still fails")
+        queue, engine, records = self.build(turns=[turn])
+        await make_worker(queue, engine).run_turn(ask_turn(records))
+        found = ContinuationQueue(records=records).for_cycle("cy-1")[0]
+        assert found.status is ContinuationStatus.FAILED
+        assert found.error == "make lint still fails"
+
+    async def test_a_raising_engine_fails_the_turn_and_returns_nothing(self) -> None:
+        """The engine catches a failing stage. It does not catch git refusing a worktree."""
+        queue, engine, records = self.build(turns=[RuntimeError("git refused the worktree")])
+        result = await make_worker(queue, engine).run_turn(ask_turn(records))
+        assert result is None
+        found = ContinuationQueue(records=records).for_cycle("cy-1")[0]
+        assert found.status is ContinuationStatus.FAILED
+        assert "git refused the worktree" in (found.error or "")
+
+    async def test_an_absent_cycle_fails_the_turn(self) -> None:
+        """A turn on a cycle nobody can load must not sit queued forever."""
+        queue, engine, records = self.build(cycles={})
+        await make_worker(queue, engine).run_turn(ask_turn(records))
+        found = ContinuationQueue(records=records).for_cycle("cy-1")[0]
+        assert found.status is ContinuationStatus.FAILED
+        assert engine.said == []
+
+    async def test_a_busy_cycle_leaves_its_turn_queued(self) -> None:
+        """Two agents in one worktree would write over each other."""
+        queue, engine, records = self.build()
+        queue.held["SOD-1"] = make_item()
+        ask_turn(records)
+        report = await make_worker(queue, engine).run(max_polls=1)
+        assert report.turns == []
+        assert ContinuationQueue(records=records).waiting_for("cy-1") is not None
+
+    async def test_a_free_cycle_runs_its_turn(self) -> None:
+        """The same item, released, is what the next poll finds."""
+        queue, engine, records = self.build()
+        queue.held["SOD-1"] = make_item().model_copy(update={"status": WorkItemStatus.DONE})
+        ask_turn(records)
+        report = await make_worker(queue, engine).run(max_polls=1)
+        assert len(report.turns) == 1
+
+    async def test_a_turn_runs_before_a_new_issue(self) -> None:
+        """A person waiting on a page is worth more than the next issue in the queue."""
+        queue, engine, records = self.build()
+        queue.items = [make_item()]
+        ask_turn(records)
+        await make_worker(queue, engine).run(max_polls=1)
+        assert engine.said != []
+        assert queue.jqls == []
+
+    async def test_the_next_poll_takes_the_issue(self) -> None:
+        """One waiting turn must not hold the issue queue shut."""
+        queue, engine, records = self.build()
+        queue.items = [make_item()]
+        ask_turn(records)
+        report = await make_worker(queue, engine).run(max_polls=2)
+        assert len(report.turns) == 1
+        assert len(report.cycles) == 1
+
+    async def test_a_turn_counts_one_poll(self) -> None:
+        """``max_polls`` has to bound the whole run, turns included."""
+        queue, engine, records = self.build()
+        ask_turn(records)
+        report = await make_worker(queue, engine).run(max_polls=1)
+        assert report.stop is WorkerStop.MAX_POLLS
+        assert report.polls == 1
+
+    async def test_a_turn_counts_no_cycle(self) -> None:
+        """A turn is one stage on a finished cycle, so ``max_cycles`` must ignore it."""
+        queue, engine, records = self.build()
+        ask_turn(records)
+        report = await make_worker(queue, engine).run(max_polls=2, max_cycles=1)
+        assert report.cycles == []
+
+    async def test_a_worker_with_no_store_runs_no_turn(self) -> None:
+        """Nothing durable holds the ask, so there is nothing for this worker to claim."""
+        queue, engine = FakeQueue(), FakeEngine()
+        assert make_worker(queue, engine).turns is None
+
+    async def test_the_turn_reaches_the_log(self, caplog: pytest.LogCaptureFixture) -> None:
+        """An operator reads what a worker did on behalf of a person."""
+        queue, engine, records = self.build()
+        with caplog.at_level("INFO"):
+            await make_worker(queue, engine).run_turn(ask_turn(records))
+        assert "ran a turn for web" in caplog.text
+
+    async def test_a_deleted_ask_does_not_stop_the_worker(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A record that went away while the turn ran is not worth ending a worker for."""
+        queue, engine, records = self.build()
+        ask = ask_turn(records)
+        records.delete(*continuation_key("cy-1", ask.id))
+        with caplog.at_level("WARNING"):
+            await make_worker(queue, engine).run_turn(ask)
+        assert "could not record its end" in caplog.text
 
 
 class TestABlockedCycle:

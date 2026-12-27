@@ -46,6 +46,7 @@ from sodbreak.models.usage import Usage
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from pathlib import Path
 
+    from pydantic_ai import DeferredToolResults
     from pydantic_ai.usage import UsageLimits
 
     from sodbreak.models.plan import Plan, PlanStep
@@ -195,6 +196,14 @@ class ActRequest:
     :ivar dry_run: Change nothing outside the working tree, and make no model call.
     :ivar limits: The per run ceiling from :mod:`sodbreak.loop.budget`.
     :ivar attempt: Which attempt this is, counting from zero. A retry gets a fresh id.
+    :ivar conversation_id: The conversation this run continues. ``None`` starts one under
+        :meth:`run_id`. See :class:`~sodbreak.act.conversations.BlobConversationStore`.
+    :ivar instruction: What a person told the run to do. A value here replaces the built
+        prompt, because the history already carries the task.
+    :ivar deferred_tool_results: The approvals a person answered. The executor passes them
+        to ``agent.run``, so the run goes on from the tool call rather than from zero.
+    :ivar turn: Which conversational turn this is, counting from zero. A turn above zero
+        writes its own transcript beside the Act transcript.
     """
 
     cycle_id: str
@@ -207,6 +216,10 @@ class ActRequest:
     dry_run: bool = False
     limits: UsageLimits | None = None
     attempt: int = 0
+    conversation_id: str | None = None
+    instruction: str = ""
+    deferred_tool_results: DeferredToolResults | None = None
+    turn: int = 0
 
     def steps(self) -> list[PlanStep]:
         """Return the steps this run has to carry out, in plan order.
@@ -230,10 +243,13 @@ class ActRequest:
         """Build the id this run records its transcript under.
 
         The id is deterministic, so a resumed run writes over its own transcript rather
-        than adding a second one.
+        than adding a second one. A conversational turn gets its own id, so the turn a
+        person started sits beside the Act transcript rather than over it.
 
         :returns: The run id.
         """
+        if self.turn:
+            return f"{self.cycle_id}-act-c{self.turn}"
         if self.attempt:
             return f"{self.cycle_id}-act-r{self.attempt}"
         return f"{self.cycle_id}-act"
@@ -260,6 +276,9 @@ class ActResult:
     :ivar unverified: Set when the run edited code and got no check to pass. The Act stage
         commits nothing on that path. ``None`` means the gate was satisfied, or that the
         run edited nothing.
+    :ivar conversation_id: The conversation this run saved its messages under. A later run
+        passes it back on :attr:`ActRequest.conversation_id` to continue from here.
+        ``None`` means nothing was saved, which a dry run and a failed save both do.
     """
 
     cycle_id: str
@@ -274,6 +293,7 @@ class ActResult:
     error: str | None = None
     dry_run: bool = False
     unverified: ActUnverified | None = None
+    conversation_id: str | None = None
 
     @property
     def blocked(self) -> bool:

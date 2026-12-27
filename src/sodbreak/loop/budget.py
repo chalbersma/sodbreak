@@ -19,6 +19,12 @@ a tight limit rather than a full one, and the cycle total stays inside
 One default bites, so this module always sets it. ``UsageLimits.request_limit`` is 50 even
 when a caller passes nothing. A council of five members over two rounds plus an election is
 already close to that, so an unset limit would stop a legitimate council.
+
+A re-opened Act run needs one more adjustment, which :func:`turn_limits` makes. A run that
+carries a conversation counts on from the usage that conversation already holds, so a per
+run ceiling would cover the whole conversation rather than the turn. The second turn of a
+long conversation would then stop before its first request. See
+:class:`~sodbreak.act.conversations.BlobConversationStore`.
 """
 
 from __future__ import annotations
@@ -26,7 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.usage import RunUsage, UsageLimits
 
 from sodbreak.config import BudgetSettings, Settings
 from sodbreak.models.cycle import Cycle, Stage
@@ -37,6 +43,7 @@ __all__ = [
     "CycleBudget",
     "act_limits",
     "council_limits",
+    "turn_limits",
 ]
 
 
@@ -110,6 +117,51 @@ def act_limits(
     )
 
 
+def turn_limits(limits: UsageLimits | None, carried: RunUsage | None) -> UsageLimits | None:
+    """Raise one run's ceilings by the usage a carried conversation already holds.
+
+    pydantic-ai counts on from the conversation's usage, so an unadjusted ceiling covers
+    every turn together. A second turn would then stop before its first request, and the
+    run would report a limit it never reached. Adding the carried counts back makes the
+    ceiling cover this turn alone, which is what ``[budget]`` describes.
+
+    The cycle ceiling still holds. :meth:`CycleBudget.act_limits` sets the dollar allowance
+    from what the cycle has left, and this function raises it by what the conversation
+    already spent, so the two agree on the same total.
+
+    :param limits: The per run ceilings, or ``None`` for an unlimited run.
+    :param carried: The usage the conversation carries, or ``None`` for a fresh one.
+    :returns: The adjusted ceilings. The argument comes back unchanged when there is
+        nothing to adjust.
+    """
+    if limits is None or carried is None or not carried.has_values():
+        return limits
+    return UsageLimits(
+        request_limit=_raised(limits.request_limit, carried.requests),
+        tool_calls_limit=_raised(limits.tool_calls_limit, carried.tool_calls),
+        total_tokens_limit=_raised(limits.total_tokens_limit, carried.total_tokens),
+        input_tokens_limit=_raised(limits.input_tokens_limit, carried.input_tokens),
+        output_tokens_limit=_raised(limits.output_tokens_limit, carried.output_tokens),
+        cost_limit=(
+            None
+            if limits.cost_limit is None
+            else limits.cost_limit + (carried.cost or Decimal("0"))
+        ),
+        per_request_input_tokens_limit=limits.per_request_input_tokens_limit,
+        count_tokens_before_request=limits.count_tokens_before_request,
+    )
+
+
+def _raised(limit: int | None, carried: int) -> int | None:
+    """Add a carried count to one ceiling.
+
+    :param limit: The ceiling, or ``None`` when that dimension is unlimited.
+    :param carried: What the conversation already used.
+    :returns: The raised ceiling, or ``None``.
+    """
+    return None if limit is None else limit + carried
+
+
 @dataclass(slots=True)
 class CycleBudget:
     """What one cycle has spent, and what it may still spend.
@@ -137,6 +189,10 @@ class CycleBudget:
         The Act run count comes from the Act stage records rather than from a counter,
         because one cycle may run Act several times and each attempt writes its own record.
 
+        A turn a person started does not count. ``max_act_runs`` bounds an autonomous retry
+        loop, and a conversation is the opposite of one. The spend still counts, because the
+        turn spent it. See :meth:`~sodbreak.models.cycle.StageRecord.is_continuation`.
+
         :param cycle: The cycle to read.
         :param settings: The ``[budget]`` table.
         :returns: The budget, already charged for the recorded spend.
@@ -145,7 +201,7 @@ class CycleBudget:
         act_runs = 0
         for record in cycle.stages:
             total = total + record.usage
-            if record.stage is Stage.ACT:
+            if record.stage is Stage.ACT and not record.is_continuation():
                 act_runs += 1
         return cls(settings=settings, spent=total, act_runs=act_runs)
 

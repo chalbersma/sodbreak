@@ -5,9 +5,10 @@ template that raises, a ``url_for`` call that names a blueprint nobody registere
 field that no longer exists on a model. None of those show in a return value, and all three
 reach a person as a 500.
 
-Three pages write. The question page answers a question. The dashboard decides a maturity
-proposal. The work page and the cycle page both return a failed issue to the queue. Each one
-arrives as a form post, and :class:`TestCsrf` proves the token is checked.
+Four forms write. The question page answers a question. The dashboard decides a maturity
+proposal. The work page and the cycle page both return a failed issue to the queue. The cycle
+page also asks for another Act turn. Each one arrives as a form post, and :class:`TestCsrf`
+proves the token is checked.
 
 The application builder lives in ``tests/test_web_api.py``, so a page and an endpoint read
 one configuration and one seeded store.
@@ -20,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import time_machine
 
+from sodbreak.loop.continuations import MAX_MESSAGE, ContinuationQueue
 from sodbreak.models.cycle import CycleStatus, StageStatus
 from sodbreak.models.score import MaturityMove
 from sodbreak.models.usage import Usage
@@ -67,6 +69,7 @@ PAGES = (
     "/cycles/",
     f"/cycles/{CYCLE_ID}",
     f"/cycles/{CYCLE_ID}/stages/2/transcript",
+    f"/cycles/{CYCLE_ID}/turns",
     f"/councils/{COUNCIL_ID}",
     f"/councils/{COUNCIL_ID}/transcript",
     "/work/",
@@ -966,6 +969,168 @@ class TestTheTokenCeilingField:
         assert "as configured" in page(client, f"/work/{ISSUE_KEY}")
 
 
+class TestAnotherTurn:
+    """Cover the form that asks one cycle for another Act turn.
+
+    The form writes a record and returns. The worker runs the turn, so these tests assert
+    what a person sees and what lands in the store, never that an agent ran.
+    """
+
+    @staticmethod
+    def with_conversation(records: MemoryRecordStore) -> None:
+        """Make the seeded cycle carry a saved Act conversation.
+
+        The form appears only when one exists, because a turn with nothing to continue would
+        start Act from zero.
+
+        :param records: The record store.
+        """
+        stages = make_stages()
+        stages[2] = stages[2].model_copy(update={"conversation_id": "conv-1"})
+        put_cycle(records, make_cycle(stages=stages))
+
+    def test_a_saved_conversation_shows_the_form(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.with_conversation(records)
+        assert "Run another turn" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_cycle_with_no_conversation_says_so(self, client: FlaskClient) -> None:
+        """The seeded Act stage saved none, so the page explains rather than offering a form."""
+        body = page(client, f"/cycles/{CYCLE_ID}")
+        assert "there is nothing to continue" in body
+        assert "Run another turn" not in body
+
+    def test_the_post_queues_the_turn(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The worker claims it on its next poll, which is the whole point of the record."""
+        self.with_conversation(records)
+        response = client.post(
+            f"/cycles/{CYCLE_ID}/say",
+            data={"message": "fix the lint error", "say": "Run another turn"},
+        )
+        assert response.status_code == 302
+        assert ContinuationQueue(records=records).waiting_for(CYCLE_ID) is not None
+
+    def test_the_post_redirects_back_to_the_cycle(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.with_conversation(records)
+        response = client.post(
+            f"/cycles/{CYCLE_ID}/say",
+            data={"message": "fix the lint error", "say": "Run another turn"},
+        )
+        assert response.headers["Location"].endswith(f"/cycles/{CYCLE_ID}")
+
+    def test_it_flashes_what_happens_next(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Nothing visible happens for minutes, so the page has to say why."""
+        self.with_conversation(records)
+        client.post(
+            f"/cycles/{CYCLE_ID}/say",
+            data={"message": "fix the lint error", "say": "Run another turn"},
+        )
+        assert "the turn is queued" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_the_message_reads_on_the_page(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person needs to read back what they asked for."""
+        self.with_conversation(records)
+        client.post(
+            f"/cycles/{CYCLE_ID}/say",
+            data={"message": "fix the lint error", "say": "Run another turn"},
+        )
+        assert "fix the lint error" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_an_empty_message_is_refused(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The form validator catches this one, so the writer never sees it."""
+        self.with_conversation(records)
+        client.post(f"/cycles/{CYCLE_ID}/say", data={"message": "", "say": "Run another turn"})
+        assert "that message is empty or too long" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_long_message_is_refused(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The form and the writer refuse the same length, so this never reaches the store."""
+        self.with_conversation(records)
+        client.post(
+            f"/cycles/{CYCLE_ID}/say",
+            data={"message": "x" * (MAX_MESSAGE + 1), "say": "Run another turn"},
+        )
+        assert ContinuationQueue(records=records).waiting_for(CYCLE_ID) is None
+
+    def test_a_second_ask_flashes_the_reason(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """One cycle holds one waiting turn, and a stale page still carries the form."""
+        self.with_conversation(records)
+        data = {"message": "fix the lint error", "say": "Run another turn"}
+        client.post(f"/cycles/{CYCLE_ID}/say", data=data)
+        client.post(f"/cycles/{CYCLE_ID}/say", data={**data, "message": "and the test too"})
+        assert "a turn already waits" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_an_unknown_cycle_reads_404(self, client: FlaskClient) -> None:
+        """A redirect would land on a 404 page, so a flashed sentence would never be read."""
+        response = client.post(
+            "/cycles/cy-404/say",
+            data={"message": "fix the lint error", "say": "Run another turn"},
+        )
+        assert response.status_code == 404
+
+    def test_the_empty_panel_says_so(self, client: FlaskClient) -> None:
+        """An empty table with no sentence reads like a broken page."""
+        assert "Nobody has asked this cycle" in page(client, f"/cycles/{CYCLE_ID}/turns")
+
+    def test_the_panel_polls_while_a_turn_waits(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A queued turn changes without a page load, so the fragment has to refresh itself."""
+        self.with_conversation(records)
+        ContinuationQueue(records=records).ask(CYCLE_ID, "fix the lint error")
+        assert "hx-trigger" in page(client, f"/cycles/{CYCLE_ID}/turns")
+
+    def test_the_panel_stops_polling_once_the_turn_ran(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A page left open on an old cycle must cost the web process nothing."""
+        self.with_conversation(records)
+        queue = ContinuationQueue(records=records)
+        queue.ask(CYCLE_ID, "fix the lint error")
+        claimed = queue.claim()
+        assert claimed is not None
+        queue.finish(claimed, turn=1)
+        assert "hx-trigger" not in page(client, f"/cycles/{CYCLE_ID}/turns")
+
+    def test_the_panel_refuses_an_unknown_cycle(self, client: FlaskClient) -> None:
+        """A poll against a deleted cycle reads 404 rather than an empty table."""
+        assert client.get("/cycles/cy-404/turns").status_code == 404
+
+
 class TestQuestions:
     def test_the_listing_opens_on_the_open_questions(self, client: FlaskClient) -> None:
         """Those are the ones that hold a cycle."""
@@ -1281,6 +1446,7 @@ class TestCsrf:
             ("/project/proposal", {"confirm": "Confirm the change"}),
             (f"/questions/{ISSUE_KEY}/{OPEN_QUESTION_ID}/answer", {"answer": "yes"}),
             (f"/work/{ISSUE_KEY}/requeue", {"requeue": "Try again"}),
+            (f"/cycles/{CYCLE_ID}/say", {"message": "fix the lint error"}),
         ],
     )
     def test_a_post_with_no_token_is_refused(
@@ -1365,6 +1531,30 @@ class TestCsrf:
         item = reader.work_item(ISSUE_KEY)
         assert item is not None
         assert item.status is WorkItemStatus.FAILED
+
+    def test_the_say_form_checks_the_token_too(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """A stale token and a bad message fail one call, so each gets its own sentence.
+
+        A person told to reload a page whose message was merely too long reloads for nothing.
+        So this test asserts the stale sentence rather than the message one.
+        """
+        seed(records, blobs)
+        app = make_app(records, blobs, registry)
+        app.config.update(WTF_CSRF_ENABLED=True)
+        app.extensions["csrf"].exempt("sodbreak.web.views.cycles.say")
+        response = app.test_client().post(
+            f"/cycles/{CYCLE_ID}/say",
+            data={"message": "fix the lint error", "say": "Run another turn"},
+            follow_redirects=True,
+        )
+        assert "that form is stale" in response.text
+        assert ContinuationQueue(records=records).waiting_for(CYCLE_ID) is None
 
     def test_a_form_renders_its_token(self, guarded: FlaskClient) -> None:
         """A form with no token field could never be submitted."""

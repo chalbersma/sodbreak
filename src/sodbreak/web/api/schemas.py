@@ -424,6 +424,11 @@ class StageRecordSchema(_Base):
         load_default=None,
         metadata={"description": "Set when the Act run got no check to pass. Nothing committed."},
     )
+    conversation_id = ma.fields.String(
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "The Act conversation this stage saved, which a turn re-opens."},
+    )
 
 
 class CycleSchema(_Base):
@@ -512,6 +517,11 @@ class QuestionSchema(_Base):
     )
     cycle_id = ma.fields.String(allow_none=True, load_default=None)
     step_id = ma.fields.String(allow_none=True, load_default=None)
+    tool_call_id = ma.fields.String(
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "The harness tool call an approval answers. None otherwise."},
+    )
     status = ma.fields.Enum(QuestionStatus, by_value=True, load_default=QuestionStatus.OPEN)
     answer = ma.fields.String(allow_none=True, load_default=None)
     answered_by = ma.fields.String(allow_none=True, load_default=None)

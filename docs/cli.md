@@ -113,6 +113,13 @@ sweep columns.
 its stage records. `report` renders the verdicts of one cycle as a table, as JSON, or as a
 SARIF 2.1.0 document. See [the cycle loop](loop.md) for the stages and the records.
 
+`say` runs one more Act turn on a stored cycle, from what `--message` tells it. The turn
+continues the conversation the last Act run saved, so the agent reads its own earlier work.
+It runs in process, which suits an operator at a terminal. `say` always reads the configured
+stores, because only those hold the saved conversation. It refuses a cycle the store does not
+hold, and it refuses `--executor none`. See [a person can re-open a
+run](act.md#a-person-can-re-open-a-run).
+
 Three flags make a first run safe. `--models test` needs no key and opens no socket.
 `--dry-run` pushes nothing and opens no pull request. `--no-git` reads `--root` in place and
 commits nothing. `--strict` on a report returns exit code 3 when a target blocks, which

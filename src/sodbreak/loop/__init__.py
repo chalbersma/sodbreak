@@ -8,7 +8,18 @@ loop a person can leave alone.
 
 from __future__ import annotations
 
-from sodbreak.loop.budget import BudgetExceededError, CycleBudget, act_limits, council_limits
+from sodbreak.loop.budget import (
+    BudgetExceededError,
+    CycleBudget,
+    act_limits,
+    council_limits,
+    turn_limits,
+)
+from sodbreak.loop.continuations import (
+    ContinuationError,
+    ContinuationQueue,
+    continuation_record,
+)
 from sodbreak.loop.engine import (
     CycleEngine,
     CycleResult,
@@ -35,6 +46,8 @@ from sodbreak.loop.stages import (
 __all__ = [
     "ActStage",
     "BudgetExceededError",
+    "ContinuationError",
+    "ContinuationQueue",
     "CycleBudget",
     "CycleEngine",
     "CycleResult",
@@ -49,10 +62,12 @@ __all__ = [
     "advance_project",
     "apply_proposal",
     "commit_subject",
+    "continuation_record",
     "council_limits",
     "needs_fresh_scoring",
     "new_cycle_id",
     "runner_for",
     "scorecard_from",
     "scoring_cycle_id",
+    "turn_limits",
 ]

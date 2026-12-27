@@ -53,8 +53,10 @@ line. The transcript holds every tool call, every argument, and every answer the
 That is where the reason sits.
 
 Each stage labels its output differently, so the route takes the label as a query argument.
-Act writes `transcript`. Plan writes `transcript` and `plan`. Improve writes one
-`transcript:<target_id>` per target. The route refuses a label the stage does not hold, and
+Act writes `transcript`, plus one `transcript:continue:<n>` per requested turn. Plan writes
+`transcript` and `plan`. Improve writes one `transcript:<target_id>` per target. A turn
+transcript opens with the instruction the person gave, so it reads as a conversation rather
+than as a second run. The route refuses a label the stage does not hold, and
 it refuses a label that does not start with `transcript`. A plan is not JSON Lines, so
 rendering one here would report zero events rather than say the page cannot read it.
 
@@ -102,9 +104,9 @@ and Jinja escapes the result as ordinary text. No template on the transcript pag
 
 The API serves no twin of this page. `possible_todo.md` records it.
 
-## Three writes a person makes
+## Four writes a person makes
 
-The loop and the worker own almost every write to the store. Three decisions belong to a
+The loop and the worker own almost every write to the store. Four decisions belong to a
 person, and the loop cannot make any of them.
 
 A maturity change
@@ -122,9 +124,13 @@ A requeue
   worker skips it forever. The work detail page carries a button that puts the status back to
   `queued` and drops the lease.
 
-The first two arrive as a form post alone. A form carries a CSRF token, a token belongs to a
-session, and a session belongs to a browser. The API has no way to carry one. A `POST` to any
-read endpoint answers 405.
+Another Act turn
+: A run that stopped on a failed check or a token limit is not finished. The cycle page
+  carries a form that tells the run what to fix next. See the next section.
+
+Three of the four arrive as a form post alone. A form carries a CSRF token, a token belongs
+to a session, and a session belongs to a browser. The API has no way to carry one. A `POST`
+to any read endpoint answers 405.
 
 ## The requeue, and the one open write
 
@@ -201,6 +207,76 @@ port with no credential is not.
 record on its next poll. A deployment that serves the dashboard and runs no worker needs no
 Jira token at all.
 :::
+
+## Asking for another Act turn
+
+The cycle page carries a second form, and it writes nothing to the work queue. A requeue runs
+a **new** cycle from the start. A turn continues the Act run this cycle already recorded, so
+the agent reads what it already wrote and what already failed. [The Act stage](act.md#a-person-can-re-open-a-run)
+covers the conversation the turn continues.
+
+```console
+$ curl -X POST http://127.0.0.1:8080/cycles/cy-20261208-120000/say \
+    -d 'message=fix the lint error'
+```
+
+That call answers with the stale-form sentence, because the form needs a CSRF token. A person
+uses the page. There is no API twin, and `possible_todo.md` records it with the rest of the
+API work.
+
+The form appears only when the Act stage saved a conversation. A cycle from an older run
+carries no `conversation_id`, so the page shows a note that says there is nothing to continue
+rather than a button that cannot work.
+
+### The request queues the turn and returns
+
+The web process runs no agent. A turn runs for minutes and a request answers in milliseconds.
+So `StoreWriter.say` writes one `CONTINUATION#` record and returns, and the worker claims it
+on its next poll.
+
+Three rules in `ContinuationQueue` carry that handoff.
+
+A claimed turn leaves the status index
+: `WAITING` is the only status the queue ever writes. A claimed turn carries none, so the
+  index holds exactly the turns still waiting. The value is `continuation` rather than
+  `queued`, because `queued` already means a work item waiting for a cycle, and the index is
+  shared.
+
+One cycle holds one waiting turn
+: A second ask while one waits is refused. A person who presses the button twice would
+  otherwise queue two turns on one conversation, and the second one would run against a
+  history the first one changed.
+
+The claim is a conditional write
+: Two workers poll one index. `claim` writes with `put_if_unchanged`, so the loser reads
+  `None` and polls again rather than running the same turn twice.
+
+### The panel polls while a turn waits
+
+The page shows every turn this cycle holds, newest first, with its status and its message. A
+finished turn links the transcript it wrote.
+
+htmx swaps the `/cycles/<cycle id>/turns` fragment into the panel every `POLL_SECONDS`
+seconds, which is 10. The detail page and the fragment render one partial, so the list cannot
+drift between the two.
+
+The `hx-trigger` attribute appears only while a turn is unfinished. A page where every turn is
+`done` or `failed` stops polling, because nothing on it can change until a person asks again.
+
+### Refusals
+
+The route tells four failures apart, because the right answer differs for each one.
+
+| Failure | What the person reads |
+| --- | --- |
+| The cycle is absent | 404, rather than a flash. The redirect would land on a 404 page. |
+| The CSRF token is stale | Reload the page and try again. |
+| The message is empty or over `MAX_MESSAGE` | That message is empty or too long. |
+| A turn already waits | The sentence `ContinuationQueue` raised. |
+
+The second and third both fail one `validate_on_submit` call, so the route reads
+`form.message.errors` to pick the sentence. A person told to reload a page whose message was
+simply too long reloads for nothing.
 
 ## The settings page answers one question
 

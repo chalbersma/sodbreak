@@ -519,19 +519,28 @@ class TestTheExecutorChoice:
         """
         args, settings = resolved("--dry-run")
         registry = worker_cmd._registry(args, settings)
-        executor = worker_cmd._executor(args, settings, registry, test_models=False)
+        executor = worker_cmd._executor(
+            args, settings, registry, MemoryRecordStore(), MemoryBlobStore(), test_models=False
+        )
         assert isinstance(executor, DryRunExecutor)
 
     def test_none_skips_the_stage(self, no_config_file: Path) -> None:
         args, settings = resolved("--executor", "none", "--models", "test")
         registry = worker_cmd._registry(args, settings)
-        assert worker_cmd._executor(args, settings, registry, test_models=True) is None
+        assert (
+            worker_cmd._executor(
+                args, settings, registry, MemoryRecordStore(), MemoryBlobStore(), test_models=True
+            )
+            is None
+        )
 
     def test_the_harness_refuses_an_unanswered_request(self, no_config_file: Path) -> None:
         """A deferred question would stall the issue until the lease lapsed."""
         args, settings = resolved("--executor", "harness", "--models", "test")
         registry = worker_cmd._registry(args, settings)
-        executor = worker_cmd._executor(args, settings, registry, test_models=True)
+        executor = worker_cmd._executor(
+            args, settings, registry, MemoryRecordStore(), MemoryBlobStore(), test_models=True
+        )
         assert isinstance(executor, HarnessExecutor)
         assert executor.deny_unanswered is True
 

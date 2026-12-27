@@ -176,6 +176,7 @@ class FeedbackChannel:
         options: list[str] | None = None,
         cycle_id: str | None = None,
         step_id: str | None = None,
+        tool_call_id: str | None = None,
         expires_in: int | None = None,
         question_id: str | None = None,
     ) -> Question:
@@ -192,6 +193,9 @@ class FeedbackChannel:
         :param options: The allowed answers. Empty means free text.
         :param cycle_id: The cycle that raised the question.
         :param step_id: The plan step that raised the question.
+        :param tool_call_id: The harness tool call an approval answers. The resumed run
+            matches the answer to its request by this id, so an approval that drops it
+            cannot resume and the agent asks again.
         :param expires_in: Seconds until an unanswered question becomes a denial. ``None``
             makes it wait.
         :param question_id: An explicit id. ``None`` generates one.
@@ -207,6 +211,7 @@ class FeedbackChannel:
             options=list(options or []),
             cycle_id=cycle_id,
             step_id=step_id,
+            tool_call_id=tool_call_id,
             created_at=now,
             expires_at=None if expires_in is None else now + dt.timedelta(seconds=expires_in),
         )

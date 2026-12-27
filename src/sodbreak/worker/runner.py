@@ -1,11 +1,16 @@
 """The polling loop.
 
-The worker holds three jobs. It claims one issue from the queue, it runs one cycle against
-that issue, and it reports the outcome back to the queue. Everything else arrives already
-built, so this module holds no construction logic and no stage logic.
+The worker holds four jobs. It claims one issue from the queue, it runs one cycle against
+that issue, it reports the outcome back to the queue, and it runs the Act turns people ask
+for. Everything else arrives already built, so this module holds no construction logic and
+no stage logic.
 
-Four behaviours in here need stating, because each one is a decision rather than an
+Five behaviours in here need stating, because each one is a decision rather than an
 implementation detail.
+
+A requested turn runs before a new issue
+    A person waiting on a page is worth more than the next issue in the queue. A turn also
+    runs one stage rather than four, so it finishes far sooner. See :meth:`Worker.run_turn`.
 
 A blocked issue keeps its lease
     A blocked cycle waits on a person. Releasing the lease would make the issue claimable
@@ -38,8 +43,10 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from sodbreak.loop.continuations import ContinuationError, ContinuationQueue
 from sodbreak.loop.engine import CycleEngine
-from sodbreak.models.cycle import CycleStatus
+from sodbreak.loop.stages import next_turn
+from sodbreak.models.cycle import CycleStatus, StageStatus
 from sodbreak.models.work import WorkItemStatus
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
@@ -53,6 +60,7 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.jira.queue import WorkQueue
     from sodbreak.llm.registry import ModelRegistry
     from sodbreak.loop.engine import CycleResult
+    from sodbreak.models.cycle import Continuation
     from sodbreak.models.work import WorkItem
     from sodbreak.storage.base import BlobStore, RecordStore
     from sodbreak.targets.registry import TargetRegistry
@@ -83,12 +91,14 @@ class WorkerReport:
     """What one worker run produced.
 
     :ivar cycles: One result per cycle that ran, in run order.
+    :ivar turns: One result per requested Act turn that ran, in run order.
     :ivar polls: How many times the worker asked the queue for work.
     :ivar idle_polls: How many of those polls claimed nothing.
     :ivar stop: Why the loop ended.
     """
 
     cycles: list[CycleResult] = field(default_factory=list)
+    turns: list[CycleResult] = field(default_factory=list)
     polls: int = 0
     idle_polls: int = 0
     stop: WorkerStop = WorkerStop.IDLE
@@ -118,13 +128,18 @@ class WorkerReport:
         return sum(1 for result in self.cycles if result.failed)
 
     def usd(self) -> float:
-        """Add up what every cycle spent.
+        """Add up what every cycle and every turn spent.
 
-        The stage records carry the usage, because the engine charges the budget there.
+        A cycle reads its stage records, because the engine charges the budget there. A
+        turn reads its one outcome instead. The turn appends its stage record to a cycle
+        this worker may also have run, so reading the records twice would count that cycle
+        twice.
 
         :returns: The total, in US dollars.
         """
-        return sum(record.usage.usd for result in self.cycles for record in result.cycle.stages)
+        cycles = sum(record.usage.usd for result in self.cycles for record in result.cycle.stages)
+        turns = sum(outcome.usage.usd for result in self.turns for outcome in result.outcomes)
+        return cycles + turns
 
     def summary(self) -> str:
         """Render the run as one line, for a log entry or the CLI.
@@ -133,8 +148,8 @@ class WorkerReport:
         """
         return (
             f"{len(self.cycles)} cycles, {self.done} done, {self.blocked} blocked, "
-            f"{self.failed} failed, {self.polls} polls, {self.usd():.4f} usd, "
-            f"stopped on {self.stop}"
+            f"{self.failed} failed, {len(self.turns)} turns, {self.polls} polls, "
+            f"{self.usd():.4f} usd, stopped on {self.stop}"
         )
 
 
@@ -259,6 +274,134 @@ class Worker:
             result.stage_summary(),
         )
 
+    # --- one requested turn --------------------------------------------------------------
+
+    @property
+    def turns(self) -> ContinuationQueue | None:
+        """Return the queue of Act turns people asked for.
+
+        :returns: One queue over the engine's record store, or None when the engine holds
+            no store. A worker with no store runs nothing a person asked for, because
+            nothing durable holds the ask.
+        """
+        if self.engine.records is None:
+            return None
+        return ContinuationQueue(records=self.engine.records)
+
+    async def run_turn(self, ask: Continuation) -> CycleResult | None:
+        """Run one Act turn a person asked for.
+
+        The turn runs Act alone and leaves the worktree in place. It spends no retry from
+        ``max_act_runs``, because that ceiling bounds an autonomous loop rather than a
+        person. The dollar and token ceilings still hold.
+
+        A turn that raises records the reason on the ask rather than on the work item. The
+        cycle is history by now, and the person who asked reads the page rather than the
+        queue.
+
+        :param ask: The claimed turn.
+        :returns: What the turn produced, or None when it could not run.
+        """
+        queue = self.turns
+        if queue is None:  # pragma: no cover - claim() cannot return a turn without a store
+            return None
+        cycle = self.engine.load_cycle(ask.cycle_id)
+        if cycle is None:
+            self._finish_turn(queue, ask, error=f"no cycle {ask.cycle_id!r} is in the store")
+            return None
+        # Read the turn number before the run. The engine numbers the turn the same way, and
+        # a run that fails before it writes a transcript records no label to count.
+        number = next_turn(cycle)
+        try:
+            result = await self.engine.continue_act(
+                cycle,
+                instruction=ask.message,
+                work_item=self._stored_item(cycle.work_item_key),
+            )
+        except Exception as exc:
+            LOGGER.exception("turn on cycle %s raised", ask.cycle_id)
+            self._finish_turn(queue, ask, error=f"{type(exc).__name__}: {exc}")
+            return None
+        outcome = result.outcomes[-1]
+        self._finish_turn(
+            queue,
+            ask,
+            turn=number,
+            error=outcome.error if outcome.status is StageStatus.FAILED else None,
+        )
+        LOGGER.info(
+            "cycle %s ran a turn for %s: %s",
+            ask.cycle_id,
+            ask.asked_by,
+            result.stage_summary(),
+        )
+        return result
+
+    def _claim_turn(self) -> Continuation | None:
+        """Take one waiting turn, skipping a cycle another worker still runs.
+
+        A turn and a cycle work in one worktree, so two agents in one worktree would write
+        over each other. A busy issue therefore leaves its turn queued, and the next poll
+        tries again once the lease clears.
+
+        :returns: The claimed turn, or None when nothing is ready.
+        """
+        queue = self.turns
+        if queue is None:
+            return None
+        return queue.claim(accept=self._cycle_is_free)
+
+    def _cycle_is_free(self, ask: Continuation) -> bool:
+        """Report whether nothing else is working in this cycle's worktree.
+
+        :param ask: The waiting turn.
+        :returns: True when the turn may run now.
+        """
+        cycle = self.engine.load_cycle(ask.cycle_id)
+        if cycle is None:
+            return True
+        item = self._stored_item(cycle.work_item_key)
+        if item is None:
+            return True
+        return item.status not in (WorkItemStatus.LEASED, WorkItemStatus.RUNNING)
+
+    def _stored_item(self, issue_key: str | None) -> WorkItem | None:
+        """Read one work item from the store, with no Jira call.
+
+        A turn needs the issue key to adopt the same worktree the cycle used. The queue
+        holds the item already, so a turn costs no request to Jira.
+
+        :param issue_key: The Jira issue key, or None for a scheduled cycle.
+        :returns: The item, or None when there is none.
+        """
+        if issue_key is None:
+            return None
+        found = self.queue.stored(issue_key)
+        return None if found is None else found[0]
+
+    def _finish_turn(
+        self,
+        queue: ContinuationQueue,
+        ask: Continuation,
+        *,
+        turn: int = 0,
+        error: str | None = None,
+    ) -> None:
+        """Record how one turn ended, and never raise doing it.
+
+        A lost conditional write means a person deleted or retried the ask while it ran.
+        That is not worth ending the worker for, so this logs it and returns.
+
+        :param queue: The continuation queue.
+        :param ask: The claimed turn.
+        :param turn: Which turn number the Act stage ran.
+        :param error: Why the turn failed, when it did.
+        """
+        try:
+            queue.finish(ask, turn=turn, error=error)
+        except ContinuationError as exc:
+            LOGGER.warning("the turn on cycle %s could not record its end: %s", ask.cycle_id, exc)
+
     def _start_heartbeat(self, issue_key: str) -> asyncio.Task[None] | None:
         """Start the lease renewal task for one issue.
 
@@ -296,6 +439,13 @@ class Worker:
     ) -> WorkerReport:
         """Poll the queue until a stop condition holds.
 
+        Each poll reads two queues. It takes one requested Act turn first, and it asks Jira
+        for an issue only when no turn waits. A person waiting on a page is worth more than
+        the next issue, and a turn runs one stage rather than four.
+
+        A turn does not count toward ``max_cycles``, because it is not a cycle. It does
+        count one poll, so ``max_polls`` still bounds the whole run.
+
         :param max_cycles: Stop after this many cycles. ``0`` means no limit.
         :param max_polls: Stop after this many polls. ``0`` means no limit.
         :param stop_when_idle: Stop on the first poll that claims nothing, rather than
@@ -308,6 +458,15 @@ class Worker:
         try:
             while True:
                 report.polls += 1
+                ask = self._claim_turn()
+                if ask is not None:
+                    turn = await self.run_turn(ask)
+                    if turn is not None:
+                        report.turns.append(turn)
+                    if 0 < max_polls <= report.polls:
+                        report.stop = WorkerStop.MAX_POLLS
+                        break
+                    continue
                 item = self.queue.next_item(jql)
                 if item is None:
                     report.idle_polls += 1

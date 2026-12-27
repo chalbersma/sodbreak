@@ -60,10 +60,13 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, DeferredToolRequests, capture_run_messages
+from pydantic_ai.conversation import Conversation
+from pydantic_ai.conversation_store import ConversationConflict
 from pydantic_ai.exceptions import AgentRunError, UsageLimitExceeded
 from pydantic_ai.messages import RetryPromptPart, ToolCallPart, ToolReturnPart
 
 from sodbreak.act.checks import RepoChecks, discover
+from sodbreak.act.conversations import ConversationStores
 from sodbreak.act.protocol import (
     ActError,
     ActEvent,
@@ -85,6 +88,7 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from collections.abc import Sequence
 
     from pydantic_ai import RunContext
+    from pydantic_ai.agent import AgentRunResult
 
     from sodbreak.llm.registry import ModelRegistry
     from sodbreak.models.plan import PlanStep
@@ -700,6 +704,7 @@ class HarnessExecutor:
         deny_unanswered: bool = False,
         step_store_dir: Path | None = None,
         retries: int = 3,
+        conversations: ConversationStores | None = None,
     ) -> None:
         """Set up the executor.
 
@@ -720,6 +725,8 @@ class HarnessExecutor:
             instead. At 1 the second refusal ended the whole run with no commit, after zero
             tool calls. 3 gives the model room to learn the shape of the allowlist.
             ``ToolBudgets`` and ``DetectLoops`` still bound a model that never learns.
+        :param conversations: Where to keep the message history, so a person can re-open
+            the run. ``None`` keeps none, and a later run then starts from zero.
         """
         self.settings = settings
         self.registry = registry
@@ -728,6 +735,7 @@ class HarnessExecutor:
         self.deny_unanswered = deny_unanswered
         self.step_store_dir = step_store_dir
         self.retries = retries
+        self.conversations = conversations
 
     async def discover_checks(self, request: ActRequest) -> RepoChecks | None:
         """Find the check commands this repository answers.
@@ -830,6 +838,54 @@ class HarnessExecutor:
 
         return agent
 
+    async def conversation(self, request: ActRequest) -> Conversation | None:
+        """Load the history this run continues, or start one.
+
+        :param request: The run.
+        :returns: The conversation, or ``None`` when this executor keeps none.
+        """
+        if self.conversations is None:
+            return None
+        store = self.conversations.for_cycle(request.cycle_id)
+        conversation_id = request.conversation_id or request.run_id()
+        held = await store.load(conversation_id)
+        if held is not None:
+            LOGGER.info(
+                "the Act run for cycle %s continues conversation %s, which holds %d messages",
+                request.cycle_id,
+                conversation_id,
+                len(held.messages),
+            )
+            return held
+        return Conversation(conversation_id=conversation_id)
+
+    async def save(self, request: ActRequest, result: AgentRunResult[Any]) -> str | None:
+        """Store the messages this run added, so a person can re-open it.
+
+        A lost save is not a lost run. The code is written, the checks ran, and the stage
+        can still commit. Only the re-open path breaks, so a conflict logs a warning and
+        the run reports no conversation id.
+
+        :param request: The run.
+        :param result: What ``agent.run`` returned.
+        :returns: The conversation id a later run passes back, or ``None`` when nothing
+            was saved.
+        """
+        if self.conversations is None:
+            return None
+        store = self.conversations.for_cycle(request.cycle_id)
+        try:
+            await store.save(result)
+        except ConversationConflict as exc:
+            LOGGER.warning(
+                "the Act run for cycle %s could not save its conversation, so it cannot be "
+                "re-opened: %s",
+                request.cycle_id,
+                exc,
+            )
+            return None
+        return result.conversation.conversation_id
+
     async def run(self, request: ActRequest) -> ActResult:
         """Carry out the requested steps with one agent run.
 
@@ -837,11 +893,21 @@ class HarnessExecutor:
         to finish first, and a hard stop after that still leaves committed work behind. So
         the ceiling becomes a stop reason rather than an exception.
 
+        A run that carries a conversation saves it as soon as ``agent.run`` returns, before
+        anything reads the output. The blocked path saves too, because the approval the run
+        waits on is exactly what a resumed run needs. A run that raised saves nothing, since
+        the exception carries no result and the loaded conversation is unchanged.
+
         :param request: The work, the working tree, and the ceilings.
         :raises ActError: The working tree is absent, the plan holds no step, or the role
             is not configured.
         :returns: What the run produced.
         """
+        # A late import, because `sodbreak.loop` imports `sodbreak.act`. The two modules
+        # need each other, and this is the one direction that would be a cycle at import
+        # time. `build_agent` imports `UnknownRoleError` the same way.
+        from sodbreak.loop.budget import turn_limits
+
         root = Path(request.root)
         if not root.is_dir():
             raise ActError(f"the working tree {root} does not exist, so Act cannot run")
@@ -868,11 +934,26 @@ class HarnessExecutor:
         ]
         if checks is not None:
             events.append(ActEvent(type="checks", at=_now(), payload=checks.event_payload()))
-        prompt = act_prompt(
+        if request.instruction:
+            events.append(
+                ActEvent(
+                    type="instruction",
+                    at=_now(),
+                    payload={"text": request.instruction, "turn": request.turn},
+                )
+            )
+        # A person's instruction replaces the built prompt. The history already holds the
+        # plan, the shell rules, and the checks, so repeating them would spend tokens on
+        # text the model has read and would bury the one new sentence.
+        prompt = request.instruction or act_prompt(
             request,
             rules=shell_rules(self.settings),
             checks="" if checks is None else checks.prompt_section(),
         )
+        held = await self.conversation(request)
+        # A carried conversation counts on from its own usage, so an unadjusted ceiling
+        # would cover every turn together and the second turn would stop at once.
+        limits = turn_limits(request.limits, None if held is None else held.usage)
         started = time.monotonic()
         # `capture_run_messages` fills this list as the run proceeds, so it holds the
         # messages even when the run raises. `result.all_messages()` is unreachable on
@@ -882,7 +963,12 @@ class HarnessExecutor:
         # could not tell anybody which command it refused.
         with capture_run_messages() as captured:
             try:
-                result = await agent.run(prompt, usage_limits=request.limits)
+                result = await agent.run(
+                    prompt,
+                    conversation=held,
+                    deferred_tool_results=request.deferred_tool_results,
+                    usage_limits=limits,
+                )
             except UsageLimitExceeded as exc:
                 LOGGER.warning(
                     "the Act run for cycle %s stopped on a limit: %s", request.cycle_id, exc
@@ -897,6 +983,7 @@ class HarnessExecutor:
                 )
 
         elapsed = time.monotonic() - started
+        conversation_id = await self.save(request, result)
         usage = usage_from_run(result, model=model, seconds=elapsed)
         messages = list(result.all_messages())
         calls = _tool_calls(messages)
@@ -930,6 +1017,7 @@ class HarnessExecutor:
                 tool_calls=calls,
                 questions=questions,
                 stopped=StopReason.BLOCKED,
+                conversation_id=conversation_id,
             )
 
         outcomes = outcomes_for(output, steps)
@@ -971,6 +1059,7 @@ class HarnessExecutor:
             tool_calls=calls,
             stopped=StopReason.FINISHED,
             unverified=verdict,
+            conversation_id=conversation_id,
         )
 
     def _stopped(

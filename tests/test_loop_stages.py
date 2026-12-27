@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic_ai import ToolApproved, ToolDenied
 from pydantic_ai.models.test import TestModel
 
 from sodbreak.act.protocol import (
@@ -45,7 +46,9 @@ from sodbreak.forges.workspace import Commit, GitError, Workspace
 from sodbreak.llm.registry import ModelRegistry
 from sodbreak.loop.budget import CycleBudget
 from sodbreak.loop.stages import (
+    APPROVE_ANSWER,
     COMMIT_TYPE,
+    DENY_ANSWER,
     OBSERVE_SUFFIX,
     SUBJECT_WIDTH,
     ActStage,
@@ -58,16 +61,17 @@ from sodbreak.loop.stages import (
     StageOutcome,
     commit_subject,
     guidance_for,
+    next_turn,
     runner_for,
     scoring_cycle_id,
 )
 from sodbreak.models.council import Verdict
-from sodbreak.models.cycle import Cycle, Stage, StageStatus
+from sodbreak.models.cycle import CONTINUE_LABEL, Cycle, Stage, StageRecord, StageStatus
 from sodbreak.models.plan import Plan, PlanStep
 from sodbreak.models.score import ComplianceStatus, Direction, Exemption, Scorecard, TargetScore
 from sodbreak.models.target import EvidenceSpec, Target
 from sodbreak.models.usage import Usage
-from sodbreak.models.work import QuestionKind, WorkItem
+from sodbreak.models.work import Question, QuestionKind, QuestionStatus, WorkItem
 from sodbreak.storage.base import Record, RecordKind
 from sodbreak.storage.keys import plan_key, target_state_key
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
@@ -190,6 +194,38 @@ def make_result(
     )
 
 
+def make_question(
+    *,
+    question_id: str = "q-1",
+    kind: QuestionKind = QuestionKind.APPROVAL,
+    cycle_id: str | None = "cy-1",
+    tool_call_id: str | None = "call-1",
+    status: QuestionStatus = QuestionStatus.ANSWERED,
+    answer: str | None = APPROVE_ANSWER,
+) -> Question:
+    """Build one stored question on the demo issue.
+
+    :param question_id: The question id.
+    :param kind: What kind of question it is.
+    :param cycle_id: The cycle that asked it.
+    :param tool_call_id: The harness tool call it answers.
+    :param status: Whether a person has answered it.
+    :param answer: What the person said.
+    :returns: The question.
+    """
+    return Question(
+        id=question_id,
+        issue_key="SOD-412",
+        kind=kind,
+        text="run git push?",
+        options=[APPROVE_ANSWER, DENY_ANSWER],
+        cycle_id=cycle_id,
+        tool_call_id=tool_call_id,
+        status=status,
+        answer=answer,
+    )
+
+
 class FakeExecutor:
     """Stand in for the harness, and record what it was asked to do."""
 
@@ -304,9 +340,14 @@ class FakeForge:
 class FakeFeedback:
     """Stand in for the question channel."""
 
-    def __init__(self) -> None:
-        """Start with no question."""
+    def __init__(self, answered: list[Question] | None = None) -> None:
+        """Start with no question, and with the answers a test supplies.
+
+        :param answered: The questions the store already holds, which the Act stage reads
+            to build its deferred results.
+        """
         self.asked: list[dict[str, Any]] = []
+        self.held: list[Question] = list(answered or [])
 
     def ask(self, issue_key: str, text: str, **options: Any) -> None:
         """Record one question.
@@ -316,6 +357,14 @@ class FakeFeedback:
         :param options: Everything else the stage passed.
         """
         self.asked.append({"issue_key": issue_key, "text": text, **options})
+
+    def questions(self, issue_key: str) -> list[Question]:
+        """Return every question raised on one issue.
+
+        :param issue_key: The Jira issue key.
+        :returns: The held questions.
+        """
+        return [question for question in self.held if question.issue_key == issue_key]
 
 
 @pytest.fixture
@@ -1095,6 +1144,27 @@ class TestABlockedActStage:
         assert feedback.asked[0]["options"] == ["approve", "deny"]
         assert feedback.asked[0]["cycle_id"] == "cy-1"
 
+    async def test_the_question_carries_the_tool_call_id(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """Without the id an answer cannot resume the run it came from."""
+        feedback = FakeFeedback()
+        item = WorkItem(key="SOD-412", summary="Add the sink")
+        executor = FakeExecutor(make_result(questions=[self.question()]))
+        state = CycleState(plan=make_plan())
+        ctx = make_context(
+            settings,
+            registry,
+            targets,
+            tmp_path,
+            state=state,
+            executor=executor,
+            feedback=feedback,
+            work_item=item,
+        )
+        await ActStage().run(ctx)
+        assert feedback.asked[0]["tool_call_id"] == "call-1"
+
     async def test_no_channel_still_blocks_the_cycle(
         self,
         settings: Settings,
@@ -1132,6 +1202,288 @@ class TestABlockedActStage:
         )
         await ActStage().run(ctx)
         assert git.messages == []
+
+
+class TestTheApprovalResume:
+    """An answered approval resumes the run it came from, rather than starting a new one.
+
+    Without this the agent runs from zero, repeats its own work, and asks the same approval
+    again. Only ``max_act_runs`` then stops the loop.
+    """
+
+    def context(
+        self,
+        settings: Settings,
+        registry: ModelRegistry,
+        targets: TargetRegistry,
+        root: Path,
+        questions: list[Question],
+        **overrides: Any,
+    ) -> StageContext:
+        """Build a context whose question channel already holds answers.
+
+        :param settings: The resolved settings.
+        :param registry: The role to model mapping.
+        :param targets: The target library.
+        :param root: The tree the stage reads.
+        :param questions: The questions the channel holds.
+        :param overrides: Anything a test replaces.
+        :returns: The context.
+        """
+        options: dict[str, Any] = {
+            "feedback": FakeFeedback(questions),
+            "work_item": WorkItem(key="SOD-412", summary="Add the sink"),
+            "state": CycleState(plan=make_plan()),
+        }
+        options.update(overrides)
+        return make_context(settings, registry, targets, root, **options)
+
+    def test_an_answered_approval_becomes_an_approval(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        ctx = self.context(settings, registry, targets, tmp_path, [make_question()])
+        results = ActStage().approvals(ctx)
+        assert results is not None
+        assert isinstance(results.approvals["call-1"], ToolApproved)
+
+    def test_a_refusal_becomes_a_denial_carrying_the_reason(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The agent reads the message, so the reason has to reach it."""
+        question = make_question(answer=DENY_ANSWER)
+        ctx = self.context(settings, registry, targets, tmp_path, [question])
+        results = ActStage().approvals(ctx)
+        assert results is not None
+        denial = results.approvals["call-1"]
+        assert isinstance(denial, ToolDenied)
+        assert DENY_ANSWER in denial.message
+
+    def test_an_answer_the_options_do_not_offer_denies(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """Only the approve answer approves. Everything else is a refusal."""
+        question = make_question(answer="not now")
+        ctx = self.context(settings, registry, targets, tmp_path, [question])
+        results = ActStage().approvals(ctx)
+        assert results is not None
+        assert isinstance(results.approvals["call-1"], ToolDenied)
+
+    def test_a_mixed_case_answer_still_approves(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A Jira comment arrives as a person typed it."""
+        question = make_question(answer=" Approve ")
+        ctx = self.context(settings, registry, targets, tmp_path, [question])
+        results = ActStage().approvals(ctx)
+        assert results is not None
+        assert isinstance(results.approvals["call-1"], ToolApproved)
+
+    @pytest.mark.parametrize(
+        "question",
+        [
+            pytest.param(make_question(tool_call_id=None), id="no tool call id"),
+            pytest.param(make_question(status=QuestionStatus.OPEN, answer=None), id="still open"),
+            pytest.param(make_question(cycle_id="cy-9"), id="another cycle"),
+            pytest.param(make_question(kind=QuestionKind.CLARIFICATION), id="not an approval"),
+        ],
+    )
+    def test_a_question_that_cannot_resume_is_skipped(
+        self,
+        settings: Settings,
+        registry: ModelRegistry,
+        targets: TargetRegistry,
+        tmp_path: Path,
+        question: Question,
+    ) -> None:
+        """An old cycle holds a question with no id, and a sibling cycle holds its own."""
+        ctx = self.context(settings, registry, targets, tmp_path, [question])
+        assert ActStage().approvals(ctx) is None
+
+    def test_one_usable_answer_survives_three_unusable_ones(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        held = [
+            make_question(question_id="q-1", tool_call_id=None),
+            make_question(question_id="q-2", status=QuestionStatus.OPEN, answer=None),
+            make_question(question_id="q-3", cycle_id="cy-9", tool_call_id="call-9"),
+            make_question(question_id="q-4", tool_call_id="call-4"),
+        ]
+        ctx = self.context(settings, registry, targets, tmp_path, held)
+        results = ActStage().approvals(ctx)
+        assert results is not None
+        assert list(results.approvals) == ["call-4"]
+
+    def test_no_question_channel_resumes_from_nothing(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A scheduled cycle has no issue, so it has no stored answer either."""
+        ctx = self.context(settings, registry, targets, tmp_path, [], feedback=None)
+        assert ActStage().approvals(ctx) is None
+
+    def test_no_work_item_resumes_from_nothing(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        ctx = self.context(settings, registry, targets, tmp_path, [make_question()], work_item=None)
+        assert ActStage().approvals(ctx) is None
+
+    async def test_the_request_carries_the_answers(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The whole point is that the executor sees them."""
+        executor = FakeExecutor()
+        ctx = self.context(
+            settings, registry, targets, tmp_path, [make_question()], executor=executor
+        )
+        await ActStage().run(ctx)
+        results = executor.requests[0].deferred_tool_results
+        assert results is not None
+        assert isinstance(results.approvals["call-1"], ToolApproved)
+
+
+class TestAConversationalActRun:
+    """A turn a person asked for is not a retry, so two rules read it apart from one."""
+
+    def context(
+        self,
+        settings: Settings,
+        registry: ModelRegistry,
+        targets: TargetRegistry,
+        root: Path,
+        **overrides: Any,
+    ) -> StageContext:
+        """Build a context for one turn, with a blob store to write a transcript to.
+
+        :param settings: The resolved settings.
+        :param registry: The role to model mapping.
+        :param targets: The target library.
+        :param root: The tree the stage reads.
+        :param overrides: Anything a test replaces.
+        :returns: The context.
+        """
+        options: dict[str, Any] = {
+            "state": CycleState(plan=make_plan()),
+            "executor": FakeExecutor(),
+            "blobs": MemoryBlobStore(),
+            "turn": 1,
+            "instruction": "fix the lint error",
+        }
+        options.update(overrides)
+        return make_context(settings, registry, targets, root, **options)
+
+    async def test_the_turn_labels_its_own_transcript(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A shared label would replace the Act transcript with the turn's one."""
+        ctx = self.context(settings, registry, targets, tmp_path)
+        outcome = await ActStage().run(ctx)
+        assert list(outcome.blob_keys) == [f"{CONTINUE_LABEL}1"]
+
+    async def test_an_ordinary_run_keeps_the_plain_label(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        ctx = self.context(settings, registry, targets, tmp_path, turn=0, instruction="")
+        outcome = await ActStage().run(ctx)
+        assert list(outcome.blob_keys) == ["transcript"]
+
+    async def test_the_instruction_reaches_the_request(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The history carries the plan, so the instruction replaces the built prompt."""
+        executor = FakeExecutor()
+        ctx = self.context(settings, registry, targets, tmp_path, executor=executor)
+        await ActStage().run(ctx)
+        assert executor.requests[0].instruction == "fix the lint error"
+        assert executor.requests[0].turn == 1
+
+    async def test_the_turn_spends_no_retry(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """``max_act_runs`` bounds an autonomous loop, and a person is not a loop."""
+        budget = CycleBudget(settings=settings.budget, act_runs=settings.budget.max_act_runs)
+        ctx = self.context(settings, registry, targets, tmp_path, budget=budget)
+        outcome = await ActStage().run(ctx)
+        assert outcome.status is StageStatus.DONE
+        assert budget.act_runs == settings.budget.max_act_runs
+
+    async def test_an_ordinary_run_still_spends_one(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        budget = CycleBudget(settings=settings.budget, act_runs=settings.budget.max_act_runs)
+        ctx = self.context(
+            settings, registry, targets, tmp_path, turn=0, instruction="", budget=budget
+        )
+        outcome = await ActStage().run(ctx)
+        assert outcome.status is StageStatus.FAILED
+        assert "max_act_runs" in (outcome.error or "")
+
+    async def test_a_spent_cycle_still_refuses_a_turn(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The dollar ceiling holds whoever asked for the run."""
+        budget = CycleBudget(settings=settings.budget)
+        budget.record(Usage(usd=settings.budget.max_cycle_usd))
+        ctx = self.context(settings, registry, targets, tmp_path, budget=budget)
+        outcome = await ActStage().run(ctx)
+        assert outcome.status is StageStatus.FAILED
+        assert "max_cycle_usd" in (outcome.error or "")
+
+    async def test_the_saved_conversation_reaches_the_request(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The turn continues what the last Act run saved, or it starts from zero."""
+        executor = FakeExecutor()
+        cycle = Cycle(id="cy-1", project_id="sodbreak", maturity=1)
+        cycle.stages.append(
+            StageRecord(cycle_id="cy-1", index=0, stage=Stage.ACT, conversation_id="conv-1")
+        )
+        ctx = self.context(settings, registry, targets, tmp_path, executor=executor, cycle=cycle)
+        await ActStage().run(ctx)
+        assert executor.requests[0].conversation_id == "conv-1"
+
+    async def test_the_outcome_carries_the_saved_conversation(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A further turn reads the record, so the record has to hold the id."""
+        result = make_result()
+        result.conversation_id = "conv-2"
+        ctx = self.context(settings, registry, targets, tmp_path, executor=FakeExecutor(result))
+        outcome = await ActStage().run(ctx)
+        assert outcome.conversation_id == "conv-2"
+
+
+class TestTheTurnNumber:
+    """A turn counts the records rather than a counter, so a restart cannot lose count."""
+
+    def record(self, index: int, *, label: str) -> StageRecord:
+        """Build one Act record under one transcript label.
+
+        :param index: Its position in the cycle.
+        :param label: What the transcript is labeled with.
+        :returns: The record.
+        """
+        return StageRecord(
+            cycle_id="cy-1",
+            index=index,
+            stage=Stage.ACT,
+            blob_keys={label: f"transcripts/cy-1/{index}.jsonl"},
+        )
+
+    def test_a_cycle_with_no_turn_starts_at_one(self) -> None:
+        cycle = Cycle(id="cy-1", project_id="sodbreak", maturity=1)
+        assert next_turn(cycle) == 1
+
+    def test_an_ordinary_act_run_is_not_a_turn(self) -> None:
+        cycle = Cycle(id="cy-1", project_id="sodbreak", maturity=1)
+        cycle.stages.append(self.record(0, label="transcript"))
+        assert next_turn(cycle) == 1
+
+    def test_each_turn_raises_the_number(self) -> None:
+        cycle = Cycle(id="cy-1", project_id="sodbreak", maturity=1)
+        cycle.stages.append(self.record(0, label="transcript"))
+        cycle.stages.append(self.record(1, label=f"{CONTINUE_LABEL}1"))
+        assert next_turn(cycle) == 2
+        cycle.stages.append(self.record(2, label=f"{CONTINUE_LABEL}2"))
+        assert next_turn(cycle) == 3
 
 
 class TestTheActDelivery:

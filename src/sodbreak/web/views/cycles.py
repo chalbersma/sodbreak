@@ -17,25 +17,60 @@ tool calls and failed two steps. It cannot say which command the model ran, what
 or which call the sandbox refused. The transcript holds that, and a person reading a failure
 needs it. See :func:`transcript`.
 
+The page also holds the form that asks for another Act turn. See :func:`say`. The turn runs
+in a worker rather than in the request, so the panel polls until the status moves. The
+council transcript page already holds that pattern.
+
 :var TRANSCRIPT_LABEL: The blob key label a transcript carries, and the prefix the page
     accepts.
+:var POLL_SECONDS: How often the requested turns panel refreshes.
 """
 
 from __future__ import annotations
 
-from flask import Blueprint, abort, render_template, request
+from flask import Blueprint, abort, flash, redirect, render_template, request, url_for
+from werkzeug.wrappers import Response
 
+from sodbreak.loop.continuations import ContinuationError
 from sodbreak.models.cycle import CycleStatus, Stage
 from sodbreak.web.context import context
-from sodbreak.web.forms import RequeueForm
+from sodbreak.web.forms import RequeueForm, SayForm
 
-__all__ = ["TRANSCRIPT_LABEL", "bp"]
+__all__ = ["POLL_SECONDS", "TRANSCRIPT_LABEL", "bp"]
 
 #: The label the Plan and Act stages store their transcript under. Improve stores one per
 #: target, as ``transcript:<target_id>``, so the page matches on the prefix.
 TRANSCRIPT_LABEL = "transcript"
 
+#: How often the requested turns panel refreshes, in seconds.
+#:
+#: A turn runs an agent for minutes, so this is slower than the council poll. A council
+#: transcript grows line by line and a reader watches it. A turn moves through three
+#: statuses and nothing else.
+POLL_SECONDS = 10
+
 bp = Blueprint("cycles", __name__, url_prefix="/cycles")
+
+
+def _turn_panel(cycle_id: str) -> dict[str, object]:
+    """Build what the requested turns panel renders from.
+
+    The detail page and the poll route render one partial, so both supply one mapping. A
+    Jinja filter cannot call :meth:`~sodbreak.models.cycle.Continuation.is_finished`, because
+    ``selectattr`` takes the bound method rather than its result. So the pending flag is
+    computed here. :meth:`~sodbreak.models.cycle.Cycle.limited_stages` exists for the same
+    reason.
+
+    :param cycle_id: The cycle id.
+    :returns: The template arguments.
+    """
+    found = context().writer.said(cycle_id)
+    return {
+        "cycle_id": cycle_id,
+        "turns": found,
+        "pending": any(not one.is_finished() for one in found),
+        "poll_seconds": POLL_SECONDS,
+    }
 
 
 @bp.route("/")
@@ -75,8 +110,63 @@ def detail(cycle_id: str) -> str:
         verdicts=ctx.reader.verdicts(cycle_id, Stage.IMPROVE),
         pass_level=ctx.reader.pass_level,
         form=RequeueForm(),
+        say_form=SayForm(),
         transcript_label=TRANSCRIPT_LABEL,
+        **_turn_panel(cycle_id),
     )
+
+
+@bp.route("/<cycle_id>/turns")
+def turns(cycle_id: str) -> str:
+    """Render the requested turns alone, for the page to poll.
+
+    htmx swaps this fragment into the panel, so a queued turn shows ``running`` and then
+    ``done`` with no page reload. The fragment is the same partial the detail page includes,
+    which keeps one list rather than two.
+
+    :param cycle_id: The cycle id.
+    :raises HTTPException: 404 when the store holds no such cycle.
+    :returns: The fragment.
+    """
+    if context().reader.cycle(cycle_id) is None:
+        abort(404)
+    return render_template("cycles/_turns.html", **_turn_panel(cycle_id))
+
+
+@bp.route("/<cycle_id>/say", methods=["POST"])
+def say(cycle_id: str) -> Response:
+    """Ask one cycle to run one more Act turn.
+
+    The request queues the turn and returns. It runs no agent, because a turn takes minutes
+    and a request answers in milliseconds. The worker claims the turn on its next poll.
+
+    An absent cycle aborts rather than flashing. The redirect lands on the detail page, and
+    that page answers 404 for the same cycle, so a flashed sentence would never be read.
+    :meth:`~sodbreak.loop.continuations.ContinuationQueue.ask` still carries its own check,
+    which covers a cycle deleted between these two reads.
+
+    A missing token and a bad message both fail one call, so the two get their own sentence.
+    A person told to reload a page whose message was simply too long reloads for nothing.
+
+    :param cycle_id: The cycle id.
+    :returns: A redirect back to the cycle.
+    """
+    if context().reader.cycle(cycle_id) is None:
+        abort(404)
+    form = SayForm()
+    if not form.validate_on_submit():
+        if form.message.errors:
+            flash("that message is empty or too long. Try again.", "error")
+        else:
+            flash("that form is stale. Reload the page and try again.", "error")
+        return redirect(url_for("cycles.detail", cycle_id=cycle_id))
+    try:
+        context().writer.say(cycle_id, form.message.data or "")
+    except ContinuationError as exc:
+        flash(str(exc), "error")
+    else:
+        flash("the turn is queued. The worker takes it on the next poll.", "ok")
+    return redirect(url_for("cycles.detail", cycle_id=cycle_id))
 
 
 @bp.route("/<cycle_id>/stages/<int:index>/transcript")

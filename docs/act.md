@@ -450,6 +450,93 @@ and a resumed cycle returns to Act.
 An unattended worker adds `DenyUnanswered`, so the run refuses the command rather than
 waiting for a person who is asleep.
 
+### An answered approval resumes the run
+
+An answered approval used to restart Act from zero. The agent then repeated its own work and
+asked the same approval again, and only `max_act_runs` stopped it.
+
+`ActStage.approvals` closes that. It reads the answered questions on the work item, keys each
+one by its `tool_call_id`, and builds a `DeferredToolResults` mapping. A `yes` becomes
+`ToolApproved`. Anything else becomes `ToolDenied` carrying the answer, so the model reads
+why a person refused. `ActRequest.deferred_tool_results` carries the mapping, and
+`HarnessExecutor.run` passes it to `agent.run`.
+
+A question with no `tool_call_id` contributes nothing. An unanswered one contributes nothing
+either. So a resumed run carries only the decisions a person actually made.
+
+This works because the run also carries its conversation. The next section covers that.
+
+## A person can re-open a run
+
+A run that stopped on a failed check, a token limit, or a refused command is not finished. A
+person reads the transcript, sees what went wrong, and tells the run what to fix. That is one
+more turn on the same conversation rather than a new cycle.
+
+### The conversation lives in both stores
+
+`BlobConversationStore` implements the `pydantic_ai.conversation_store.ConversationStore`
+contract over the two stores sodbreak already runs. The split follows the project rule. The
+record store holds the small item, and the blob store holds the log.
+
+| Piece | Where it goes |
+| --- | --- |
+| One `ConversationRecord` | `CYCLE#<cycle_id>` / `CONVERSATION#<conversation_id>` |
+| Every `ConversationEntry` | `conversations/<cycle_id>/entries.jsonl` |
+
+One entries file holds every conversation in one cycle, rather than one file per
+conversation. The reason is in the contract. `read_entry` and `read_history` take an entry id
+and no conversation id, so a per conversation layout would scan every file in the cycle to
+find one entry. A per cycle file costs one read, and a cycle holds few conversations.
+
+Three behaviors follow from that layout, and the module docstring states each one.
+
+A write appends the entries first, then the record
+: An orphan entry is harmless. A record pointing at a missing entry is a broken history, and
+  `read_history` reports it as a `LookupError`.
+
+`expected_revision` maps onto `put_if_unchanged`
+: That is the same compare-and-set the lease claim uses. Two writers cannot both win, and the
+  loser reads `ConversationConflict`.
+
+A delete leaves the entries
+: One file holds every conversation in the cycle, so a delete cannot tell this
+  conversation's entries from a sibling's. `MongoConversationStore` documents the same
+  behavior for the same reason.
+
+Every run saves a conversation, not only a re-opened one. A first run has to write a history,
+or there is nothing to re-open. `StageRecord.conversation_id` names it, and the cycle page
+reads that field to decide whether the say form appears.
+
+### A turn differs from a retry in four ways
+
+`CycleEngine.continue_act` runs the turn.
+
+1. It runs Act alone. Improve, Plan, and Observe do not run again.
+2. It spends none of `max_act_runs`. That ceiling bounds an autonomous loop rather than a
+   person. The dollar and token ceilings still hold.
+3. It writes its own transcript, under the `transcript:continue:<n>` label. The instruction
+   is the first event in it, so the log reads as a conversation.
+4. It leaves the worktree in place. A person who talks once usually talks twice, and a
+   removed worktree would end the conversation.
+
+The instruction replaces the built Act prompt. The history already carries the plan, the
+shell rules, and the check list, so sending them again would cost tokens and say nothing new.
+`MAX_MESSAGE` bounds the instruction, because it costs those tokens on every request of the
+turn.
+
+### Two entry points
+
+```
+sodbreak cycle say --cycle <cycle_id> --message "fix the lint error"
+```
+
+The CLI runs the turn in process. That suits an operator at a terminal, and it needs no
+worker.
+
+The web process cannot do that. A turn runs an agent for minutes and a request answers in
+milliseconds. So the cycle page writes the ask to `ContinuationQueue` and returns, and a
+worker claims it on the next poll. [The web UI](web.md) covers the form and the panel.
+
 ## The human gate
 
 The gate sits outside the agent, so no prompt can talk its way past it.

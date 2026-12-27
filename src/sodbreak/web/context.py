@@ -42,7 +42,7 @@ class WebContext:
     :ivar registry: The loaded target library.
     :ivar feedback: The question channel. It writes an answer and never posts to Jira,
         because the web process holds no Jira credential.
-    :ivar writer: The two project writes a person makes.
+    :ivar writer: The project writes a person makes.
     """
 
     settings: Settings

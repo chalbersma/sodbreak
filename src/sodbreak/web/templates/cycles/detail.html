@@ -146,6 +146,35 @@
   </section>
 
   <section>
+    <h2>Another turn</h2>
+    <p class="note">
+      Tell the agent what to do next. The turn re-opens the saved Act conversation, so the
+      agent keeps what it already knows about this work. It writes its own transcript, which
+      appears in the Stages table above.
+    </p>
+    <p class="note">
+      The turn runs in a worker rather than in this request, because it takes minutes. One
+      cycle holds one waiting turn, so the form refuses a second ask until this one runs.
+    </p>
+    {% if cycle.conversation_id() %}
+      <form method="post" action="{{ url_for('cycles.say', cycle_id=cycle.id) }}">
+        {{ say_form.hidden_tag() }}
+        <p class="field">
+          {{ say_form.message.label }}
+          {{ say_form.message(rows=3) }}
+          <span class="meta">{{ say_form.message.description }}</span>
+        </p>
+        {{ say_form.say(class="button primary") }}
+      </form>
+    {% else %}
+      <p class="note warn">
+        No Act run on this cycle saved a conversation, so there is nothing to continue.
+      </p>
+    {% endif %}
+    {% include "cycles/_turns.html" %}
+  </section>
+
+  <section>
     <h2>Scorecards</h2>
     <p class="note">
       Observe records under its own cycle id, so its councils never overwrite what Improve

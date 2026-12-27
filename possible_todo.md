@@ -233,6 +233,20 @@ the package is Alpha.
 - Note that `WorkspaceManager.commit` disables the target repository's git hooks, with
   `--no-verify` and `-c core.hooksPath=/dev/null`. A hook is a script inside the working tree,
   and the agent can write one. It would then run on the host rather than inside the sandbox.
+- Bound the stored conversation. `BlobConversationStore` appends every entry and prunes
+  nothing, so each requested turn re-sends a longer history and costs more than the one
+  before. `ToolOutputLimits` bounds one message and not the count. Three options exist, and
+  the right one needs a measurement first: cap the entries a turn loads, summarize the older
+  entries into one, or start a new conversation after a set number of turns. Measure the
+  token cost per turn on a real cycle before choosing.
+- Note that `BlobConversationStore` does not implement `write_details`, so no conversation
+  carries a title. The method is optional in the contract. sodbreak names a conversation by
+  its cycle, and a stored title would be one more thing a save has to preserve.
+- Note that a delete leaves the entries behind. One file holds every conversation in a cycle,
+  so a delete cannot tell this conversation's entries from a sibling's.
+  `MongoConversationStore` documents the same behavior for the same reason. A per
+  conversation file would fix it and break `read_entry`, which takes an entry id and no
+  conversation id.
 
 ## The loop and the worker
 
@@ -303,6 +317,10 @@ Work worth doing, then notes from the phase 6 build.
   deployment sets `SODBREAK_WEB_HTMX_URL` and `SODBREAK_WEB_HTMX_INTEGRITY`, or it drops the
   file into `src/sodbreak/web/static/`. An empty default beats a public CDN default, because
   an unchecked third party script is the failure `owasp-a08-integrity-failures` scores.
+- Ask for an Act turn through the API. The cycle page posts to `/cycles/<id>/say`, and the
+  API serves no twin. This one waits on the authentication entry above rather than on a
+  design decision. A turn spends model money, so an unauthenticated write endpoint for it is
+  worse than the requeue endpoint, which only moves a status.
 - Serve a stage transcript through the API. The web UI renders one at
   `/cycles/<id>/stages/<n>/transcript`, and the API serves no twin. A client that wanted the
   account of an Act run has to read the blob store itself, so it needs the bucket name and

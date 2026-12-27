@@ -13,6 +13,7 @@ Submodules
    :maxdepth: 4
 
    sodbreak.act.checks
+   sodbreak.act.conversations
    sodbreak.act.dry_run
    sodbreak.act.harness
    sodbreak.act.protocol

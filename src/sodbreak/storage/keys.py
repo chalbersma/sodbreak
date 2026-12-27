@@ -13,6 +13,8 @@ Partition key          Sort key                       Holds
 ``CYCLE#<cycle_id>``   ``STAGE#<n>#<stage>``          One stage record
 ``CYCLE#<cycle_id>``   ``VERDICT#<target_id>``        One verdict
 ``CYCLE#<cycle_id>``   ``PLAN``                       The plan the meta council wrote
+``CYCLE#<cycle_id>``   ``CONVERSATION#<id>``          One re-openable Act conversation
+``CYCLE#<cycle_id>``   ``CONTINUATION#<id>``          One Act turn a person asked for
 ``COUNCIL#<id>``       ``META``                       One council run
 ``COUNCIL#<id>``       ``BALLOT#<round>#<member>``    One ballot
 ``WORK#<issue_key>``   ``META``                       The Jira issue, its lease and branch
@@ -37,6 +39,11 @@ __all__ = [
     "SEPARATOR",
     "ballot_key",
     "ballot_round_prefix",
+    "continuation_key",
+    "continuation_prefix",
+    "conversation_blob_key",
+    "conversation_key",
+    "conversation_prefix",
     "council_key",
     "cycle_key",
     "diff_blob_key",
@@ -152,6 +159,52 @@ def plan_key(cycle_id: str) -> tuple[str, str]:
     return f"CYCLE{SEPARATOR}{cycle_id}", "PLAN"
 
 
+def conversation_key(cycle_id: str, conversation_id: str) -> tuple[str, str]:
+    """Return the key of one re-openable Act conversation.
+
+    The conversation sits in the cycle partition, so one query returns a cycle and every
+    conversation it holds.
+
+    :param cycle_id: The cycle id.
+    :param conversation_id: The conversation id.
+    :returns: The partition key and the sort key.
+    """
+    return f"CYCLE{SEPARATOR}{cycle_id}", f"CONVERSATION{SEPARATOR}{conversation_id}"
+
+
+def conversation_prefix() -> str:
+    """Return the sort key prefix that selects conversations.
+
+    One query with this prefix returns every conversation of one cycle, and it leaves the
+    ``META`` record out.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"CONVERSATION{SEPARATOR}"
+
+
+def continuation_key(cycle_id: str, continuation_id: str) -> tuple[str, str]:
+    """Return the key of one requested Act turn.
+
+    The turn sits in the cycle partition, so one query returns a cycle and every turn a
+    person has asked it for. ``CONTINUATION`` and ``CONVERSATION`` share three letters and
+    no more, so neither prefix query reads the other kind.
+
+    :param cycle_id: The cycle id.
+    :param continuation_id: The continuation id.
+    :returns: The partition key and the sort key.
+    """
+    return f"CYCLE{SEPARATOR}{cycle_id}", f"CONTINUATION{SEPARATOR}{continuation_id}"
+
+
+def continuation_prefix() -> str:
+    """Return the sort key prefix that selects requested turns.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"CONTINUATION{SEPARATOR}"
+
+
 def council_key(council_id: str) -> tuple[str, str]:
     """Return the key of one council run.
 
@@ -265,6 +318,19 @@ def plan_blob_key(cycle_id: str) -> str:
     :returns: The object key.
     """
     return f"plans/{cycle_id}/plan.json"
+
+
+def conversation_blob_key(cycle_id: str) -> str:
+    """Return the blob key of one cycle's conversation entries.
+
+    One file holds every conversation in the cycle, because
+    :class:`~sodbreak.act.conversations.BlobConversationStore` reads an entry by its id with
+    no conversation id in hand. That module's docstring carries the whole argument.
+
+    :param cycle_id: The cycle id.
+    :returns: The object key.
+    """
+    return f"conversations/{cycle_id}/entries.jsonl"
 
 
 def diff_blob_key(cycle_id: str, step_id: str) -> str:

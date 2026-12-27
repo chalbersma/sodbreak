@@ -43,7 +43,14 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from sodbreak.loop.budget import CycleBudget
-from sodbreak.loop.stages import CycleState, ImproveStage, StageContext, StageOutcome, runner_for
+from sodbreak.loop.stages import (
+    CycleState,
+    ImproveStage,
+    StageContext,
+    StageOutcome,
+    next_turn,
+    runner_for,
+)
 from sodbreak.models.council import Verdict
 from sodbreak.models.cycle import Cycle, CycleStatus, Stage, StageRecord, StageStatus
 from sodbreak.models.plan import Plan
@@ -495,6 +502,8 @@ class CycleEngine:
         work_item: WorkItem | None = None,
         workspace: Workspace | None = None,
         state: CycleState | None = None,
+        instruction: str = "",
+        turn: int = 0,
     ) -> StageContext:
         """Build the context every stage reads.
 
@@ -503,6 +512,8 @@ class CycleEngine:
         :param work_item: The Jira issue, when one supplied the work.
         :param workspace: The worktree. ``None`` works in :attr:`root`.
         :param state: What the stages hand each other. ``None`` starts empty.
+        :param instruction: What a person told the Act run to do. Empty runs the plan.
+        :param turn: Which conversational turn this is. Zero is an ordinary cycle run.
         :returns: The context.
         """
         return StageContext(
@@ -524,6 +535,8 @@ class CycleEngine:
             use_cache=self.use_cache,
             test_models=self.test_models,
             concurrency=self.concurrency,
+            instruction=instruction,
+            turn=turn,
         )
 
     def budget_for(self, work_item: WorkItem | None) -> BudgetSettings:
@@ -645,6 +658,61 @@ class CycleEngine:
         )
         return CycleResult(cycle=cycle, state=ctx.state, project=project, outcomes=outcomes)
 
+    async def continue_act(
+        self,
+        cycle: Cycle,
+        *,
+        instruction: str,
+        work_item: WorkItem | None = None,
+    ) -> CycleResult:
+        """Run one more Act turn on a cycle, from what a person said.
+
+        This is how a person converses with a run. The turn continues the conversation the
+        last Act run saved, so the agent reads what it already wrote and what already
+        failed. The instruction replaces the built prompt, because the history carries the
+        plan already.
+
+        Four things make a turn different from a retry.
+
+        1. It runs Act alone. Improve, Plan, and Observe do not run again.
+        2. It does not spend one of ``max_act_runs``. See
+           :meth:`~sodbreak.loop.budget.CycleBudget.from_cycle`.
+        3. It writes its own transcript, labeled by the turn number.
+        4. It leaves the worktree alone. A person who talks once usually talks twice, and a
+           removed worktree would end the conversation.
+
+        The dollar and token ceilings still hold. A cycle with nothing left refuses the turn
+        and says so in the stage record.
+
+        :param cycle: The cycle to continue. It needs a stored plan, which
+            :meth:`rehydrate` reads back.
+        :param instruction: What the person told the run to do.
+        :param work_item: The Jira issue, when one supplied the work.
+        :raises GitError: The worktree could not be adopted.
+        :returns: What the turn produced.
+        """
+        project = self.project_state()
+        budget = CycleBudget.from_cycle(cycle, self.budget_for(work_item))
+        workspace = self.workspace_for(cycle, work_item)
+        ctx = self.context(
+            cycle,
+            budget,
+            work_item=work_item,
+            workspace=workspace,
+            instruction=instruction,
+            turn=next_turn(cycle),
+        )
+        self.rehydrate(ctx)
+
+        cycle.status = CycleStatus.RUNNING
+        self._save_cycle(cycle)
+        LOGGER.info("cycle %s starts turn %d: %s", cycle.id, ctx.turn, instruction)
+        outcome = await self._run_stage(ctx, Stage.ACT, project, budget)
+        self._save_stage(cycle.stages[-1])
+        self._finish(ctx, [outcome])
+        self._save_cycle(cycle)
+        return CycleResult(cycle=cycle, state=ctx.state, project=project, outcomes=[outcome])
+
     async def _run_stage(
         self,
         ctx: StageContext,
@@ -719,6 +787,7 @@ class CycleEngine:
             error=outcome.error,
             token_limit=token_limit,
             unverified=outcome.unverified,
+            conversation_id=outcome.conversation_id,
         )
         cycle.stages.append(record)
         return record

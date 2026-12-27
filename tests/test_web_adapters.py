@@ -152,13 +152,14 @@ INSTANCES: dict[type[BaseModel], BaseModel] = {
             "error": "nothing went wrong",
             "token_limit": 2_000_000,
             "unverified": ActUnverified(attempts=2, failed_commands=["make lint"]),
+            "conversation_id": "conv-1",
         },
     ),
     Cycle: make_cycle(stages=make_stages()),
     Lease: Lease(owner="worker-1", acquired_at=_NOW, expires_at=_NOW + dt.timedelta(hours=1)),
     WorkItem: make_work_item().model_copy(update={"token_multiplier": 2.0}),
     Question: make_question(options=["yes", "no"], answer="yes").model_copy(
-        update={"jira_comment_id": "10042"},
+        update={"jira_comment_id": "10042", "tool_call_id": "call-1"},
     ),
 }
 

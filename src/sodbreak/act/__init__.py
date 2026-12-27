@@ -8,12 +8,17 @@ The contract is the blast wall. ``pydantic-ai-harness`` is Alpha, and its own do
 says the API may move between minor releases. The cycle engine imports
 :class:`~sodbreak.act.protocol.ActExecutor` and never the harness, so a breaking release
 changes one module.
+
+:mod:`sodbreak.act.conversations` keeps the message history, so a person can re-open a run
+and tell it what to fix. :mod:`sodbreak.act.checks` finds the ``make`` targets the run has
+to pass before the stage commits anything.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from sodbreak.act.conversations import BlobConversationStore, ConversationStores
 from sodbreak.act.dry_run import NOTE_DIR, DryRunExecutor
 from sodbreak.act.harness import ACTOR_ROLE, ActReport, HarnessExecutor, StepReport
 from sodbreak.act.protocol import (
@@ -49,6 +54,8 @@ __all__ = [
     "ActResult",
     "ActStepOutcome",
     "ActStepStatus",
+    "BlobConversationStore",
+    "ConversationStores",
     "DryRunExecutor",
     "HarnessExecutor",
     "SandboxUnavailableError",
@@ -65,6 +72,7 @@ def executor_for(
     dry_run: bool = False,
     deny_unanswered: bool = False,
     step_store_dir: Path | None = None,
+    conversations: ConversationStores | None = None,
 ) -> ActExecutor:
     """Build the executor one cycle uses.
 
@@ -74,6 +82,9 @@ def executor_for(
     :param deny_unanswered: Refuse an approval request rather than deferring it. An
         unattended worker sets this.
     :param step_store_dir: Where to persist the steps, for a resumable run.
+    :param conversations: Where to keep the message history, so a person can re-open the
+        run with ``sodbreak cycle say``. ``None`` keeps none. The dry run executor makes
+        no model call, so it has no history to keep and ignores this.
     :returns: The executor.
     """
     if dry_run:
@@ -83,4 +94,5 @@ def executor_for(
         registry=registry,
         deny_unanswered=deny_unanswered,
         step_store_dir=step_store_dir,
+        conversations=conversations,
     )

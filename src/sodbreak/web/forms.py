@@ -16,13 +16,14 @@ not be. ``possible_todo.md`` records the authentication work that exemption stil
 from __future__ import annotations
 
 from flask_wtf import FlaskForm
-from wtforms import SelectField, StringField, SubmitField
+from wtforms import SelectField, StringField, SubmitField, TextAreaField
 from wtforms.fields.choices import SelectChoice
 from wtforms.validators import DataRequired, Length
 
+from sodbreak.loop.continuations import MAX_MESSAGE
 from sodbreak.web.writer import TOKEN_MULTIPLIERS
 
-__all__ = ["MAX_ANSWER", "AnswerForm", "ProposalForm", "RequeueForm"]
+__all__ = ["MAX_ANSWER", "AnswerForm", "ProposalForm", "RequeueForm", "SayForm"]
 
 #: How long a free text answer may be.
 MAX_ANSWER = 2000
@@ -55,6 +56,25 @@ class ProposalForm(FlaskForm):
 
     confirm = SubmitField("Confirm the change")
     reject = SubmitField("Leave the maturity alone")
+
+
+class SayForm(FlaskForm):
+    """Tell one cycle to run one more Act turn.
+
+    The route reads the cycle id from the path, so the form names no cycle.
+
+    A text area rather than a text box. The message is an instruction to an agent, and a
+    person writes more than one line of it. The length bound matches
+    :data:`~sodbreak.loop.continuations.MAX_MESSAGE`, so the form and the writer refuse the
+    same thing rather than two different things.
+    """
+
+    message = TextAreaField(
+        "Tell the agent what to do",
+        validators=[DataRequired(), Length(max=MAX_MESSAGE)],
+        description="One instruction. The agent keeps what it already knows about the work.",
+    )
+    say = SubmitField("Run another turn")
 
 
 class RequeueForm(FlaskForm):

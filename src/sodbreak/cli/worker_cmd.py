@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sodbreak.act import ACTOR_ROLE, executor_for
+from sodbreak.act import ACTOR_ROLE, ConversationStores, executor_for
 from sodbreak.cli.common import (
     EXIT_OK,
     EXIT_POLICY,
@@ -44,7 +44,7 @@ from sodbreak.worker import Worker, WorkerStop
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.act.protocol import ActExecutor
     from sodbreak.config import Settings
-    from sodbreak.storage.base import RecordStore
+    from sodbreak.storage.base import BlobStore, RecordStore
     from sodbreak.targets.registry import TargetRegistry
     from sodbreak.worker.runner import WorkerReport
 
@@ -281,6 +281,7 @@ def _worker(
     """
     client = JiraClient.from_settings(settings)
     registry = _registry(args, settings)
+    blobs = blob_store(settings)
     return Worker.from_settings(
         settings,
         queue=WorkQueue.from_settings(settings, client=client, records=records, owner=args.owner),
@@ -288,8 +289,8 @@ def _worker(
         targets=targets,
         root=args.root if args.root is not None else Path.cwd(),
         records=records,
-        blobs=blob_store(settings),
-        executor=_executor(args, settings, registry, test_models=test_models),
+        blobs=blobs,
+        executor=_executor(args, settings, registry, records, blobs, test_models=test_models),
         git=None if args.no_git else WorkspaceManager.from_settings(settings),
         forge=None if args.dry_run else forge_for(settings),
         feedback=FeedbackChannel.from_settings(settings, client=client, records=records),
@@ -320,6 +321,8 @@ def _executor(
     args: argparse.Namespace,
     settings: Settings,
     registry: ModelRegistry,
+    records: RecordStore,
+    blobs: BlobStore,
     *,
     test_models: bool,
 ) -> ActExecutor | None:
@@ -329,9 +332,15 @@ def _executor(
     person, and nobody watches an unattended worker. A refusal shows up in the stage record
     instead, where the next cycle can read it.
 
+    The two stores become the conversation store. An unattended run saves its history too,
+    because the history is exactly what a person needs when they read a failed cycle in the
+    morning and tell it what to fix.
+
     :param args: The parsed arguments.
     :param settings: The resolved settings.
     :param registry: The role to model mapping.
+    :param records: Where the conversation records go.
+    :param blobs: Where the conversation entries go.
     :param test_models: Every role answers with a test model.
     :returns: The executor, or None to skip the Act stage.
     """
@@ -345,6 +354,7 @@ def _executor(
         registry,
         dry_run=choice == "dry-run",
         deny_unanswered=True,
+        conversations=ConversationStores(records, blobs),
     )
 
 

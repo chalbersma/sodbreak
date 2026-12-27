@@ -1,7 +1,9 @@
-"""Cover the maturity decision and the requeue.
+"""Cover the maturity decision, the requeue, and the requested turn.
 
-The web process reads almost everything and writes three things. The answer path belongs to
-:class:`~sodbreak.jira.feedback.FeedbackChannel`, so this module covers the other two.
+The web process reads almost everything and writes four things. The answer path belongs to
+:class:`~sodbreak.jira.feedback.FeedbackChannel`, so this module covers the other three.
+:mod:`tests.test_loop_continuations` covers the turn queue itself, so :class:`TestSay` covers
+only the delegation.
 
 Each refusal gets its own test, because each one shows a person a different sentence and a
 form has nowhere else to say why.
@@ -11,6 +13,7 @@ from __future__ import annotations
 
 import pytest
 
+from sodbreak.loop.continuations import ContinuationError
 from sodbreak.loop.engine import project_record
 from sodbreak.models.score import MaturityMove, ProjectState
 from sodbreak.models.work import WorkItem, WorkItemStatus
@@ -26,11 +29,14 @@ from sodbreak.web.writer import (
     StoreWriter,
 )
 from test_web_reader import (
+    CYCLE_ID,
     ISSUE_KEY,
     PROJECT_ID,
     SEEDED_NOW,
+    make_cycle,
     make_state,
     make_work_item,
+    put_cycle,
     put_work,
 )
 
@@ -570,3 +576,69 @@ class TestTheTokenMultiplier:
     def test_the_first_choice_changes_nothing(self) -> None:
         """A select renders its first choice by default, so that one must be the plain retry."""
         assert TOKEN_MULTIPLIERS[0][0] == 1.0
+
+
+class TestSay:
+    def test_a_turn_is_queued(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        put_cycle(records, make_cycle())
+        assert writer.say(CYCLE_ID, "fix the lint error").is_waiting()
+
+    def test_the_turn_records_who_asked(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The API and the form both write here, so the record says which one did."""
+        put_cycle(records, make_cycle())
+        assert writer.say(CYCLE_ID, "fix the lint error", by="api").asked_by == "api"
+
+    def test_the_default_says_the_form_asked(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        put_cycle(records, make_cycle())
+        assert writer.say(CYCLE_ID, "fix the lint error").asked_by == "web"
+
+    def test_a_refusal_reaches_the_caller(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The view flashes this sentence, so the writer must not swallow it."""
+        put_cycle(records, make_cycle())
+        writer.say(CYCLE_ID, "fix the lint error")
+        with pytest.raises(ContinuationError):
+            writer.say(CYCLE_ID, "and the test too")
+
+    def test_the_queue_starts_empty(self, writer: StoreWriter) -> None:
+        assert writer.said(CYCLE_ID) == []
+
+    def test_said_reads_the_queued_turn(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        put_cycle(records, make_cycle())
+        asked = writer.say(CYCLE_ID, "fix the lint error")
+        assert [one.id for one in writer.said(CYCLE_ID)] == [asked.id]
+
+    def test_said_bounds_the_list(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        put_cycle(records, make_cycle())
+        writer.say(CYCLE_ID, "fix the lint error")
+        assert len(writer.said(CYCLE_ID, limit=1)) == 1
+
+    def test_two_readers_share_one_queue(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The worker builds its own queue over the same store, so the records must match."""
+        put_cycle(records, make_cycle())
+        asked = writer.say(CYCLE_ID, "fix the lint error")
+        other = StoreWriter(records=records, project_id=PROJECT_ID)
+        assert [one.id for one in other.said(CYCLE_ID)] == [asked.id]

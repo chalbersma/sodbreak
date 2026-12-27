@@ -195,6 +195,10 @@ class Question(BaseModel):
     An answer arrives either through the web UI or through a Jira comment, and the poller
     reads both. ``DenyUnanswered`` covers the unattended path, so a worker never blocks
     forever on an unanswered approval.
+
+    :attr:`tool_call_id` is what makes an approval applicable. The harness matches a
+    deferred result to its request by that id, so an approval that loses it cannot resume
+    the run it came from. See :meth:`~sodbreak.loop.stages.ActStage.approvals`.
     """
 
     id: str = Field(min_length=1)
@@ -208,6 +212,10 @@ class Question(BaseModel):
     )
     cycle_id: str | None = None
     step_id: str | None = None
+    tool_call_id: str | None = Field(
+        default=None,
+        description="The harness tool call an approval answers. None for every other kind.",
+    )
     status: QuestionStatus = QuestionStatus.OPEN
     answer: str | None = None
     answered_by: str | None = None

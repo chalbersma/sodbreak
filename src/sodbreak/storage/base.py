@@ -70,6 +70,8 @@ class RecordKind(enum.StrEnum):
     PROJECT = "project"
     TARGET_STATE = "target_state"
     CYCLE = "cycle"
+    CONVERSATION = "conversation"
+    CONTINUATION = "continuation"
     STAGE = "stage"
     VERDICT = "verdict"
     PLAN = "plan"
