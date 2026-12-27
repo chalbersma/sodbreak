@@ -68,6 +68,11 @@ $ make sandbox-build
 to exist on the host daemon, because the worker runs `docker run` against the mounted
 socket.
 
+A bare `docker compose up` skips this image, because the profile keeps it out. The worker
+reads the image before its first poll and refuses to start when it is absent, so that
+mistake costs one message rather than one cycle. See [the worker reads the image before it
+polls](act.md#the-worker-reads-the-image-before-it-polls).
+
 Every command in `act.allowed_commands` has to resolve inside that image. A name that
 resolves nowhere costs a plan step, and the failure is quiet: the agent writes a correct
 change and then reports that it could not run the tests. See

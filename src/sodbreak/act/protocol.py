@@ -85,6 +85,10 @@ class SandboxUnavailableError(ActError):
     ``KubernetesSandbox`` needs the ``kubernetes`` extra, which pulls a gRPC stack. A
     missing extra raises an ``ImportError`` deep inside the harness, so this wraps it with
     the command that fixes it.
+
+    :mod:`sodbreak.act.sandbox` reports the same fault for a host that holds no sandbox
+    image, and ``sodbreak worker`` raises this error at startup rather than one cycle
+    later. Both faults stop every Act run, and both name one command that repairs them.
     """
 
 

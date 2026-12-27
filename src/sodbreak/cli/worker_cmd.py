@@ -11,6 +11,10 @@ of them the worker runs until a signal stops it, which is what a cluster wants.
 The worker refuses an approval request rather than deferring it. A deferred request waits on
 a person, and nobody is watching an unattended worker. See
 :class:`~sodbreak.act.protocol.ActExecutor` and the ``deny_unanswered`` option.
+
+Setup reads the Act sandbox image before the first poll. An absent image fails every Act
+run, and it fails on the third stage, so a worker that starts anyway spends the Improve and
+Plan budget to learn it. See :mod:`sodbreak.act.sandbox`.
 """
 
 from __future__ import annotations
@@ -21,7 +25,8 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sodbreak.act import ACTOR_ROLE, ConversationStores, executor_for
+from sodbreak.act import ACTOR_ROLE, ConversationStores, SandboxUnavailableError, executor_for
+from sodbreak.act.sandbox import sandbox_problem
 from sodbreak.cli.common import (
     EXIT_OK,
     EXIT_POLICY,
@@ -201,6 +206,15 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "the host name and the process id."
         ),
     )
+    parser.add_argument(
+        "--skip-sandbox-check",
+        action="store_true",
+        help=(
+            "Start even when the Act sandbox image is absent. The check reads the local "
+            "daemon before the first poll, because an absent image fails every Act run "
+            "after Improve and Plan have already spent their budget."
+        ),
+    )
     parser.set_defaults(handler=run)
     return parser
 
@@ -231,7 +245,13 @@ def run(args: argparse.Namespace) -> int:
     records = record_store(settings)
     try:
         worker = _worker(args, settings, records, targets, test_models=test_models)
-    except (ForgeError, GitError, JiraError, UnreachableRolesError) as exc:
+    except (
+        ForgeError,
+        GitError,
+        JiraError,
+        SandboxUnavailableError,
+        UnreachableRolesError,
+    ) as exc:
         print(f"worker setup error: {exc}", file=sys.stderr)
         return EXIT_USAGE
     if args.poll_seconds is not None:
@@ -277,8 +297,10 @@ def _worker(
     :raises ForgeError: ``forge.kind`` names no implementation, or its token is absent.
     :raises GitError: The mirror directory is unusable.
     :raises JiraError: The Jira credential is absent.
+    :raises SandboxUnavailableError: The Act sandbox image is absent from this host.
     :returns: The worker.
     """
+    _refuse_absent_sandbox(args, settings, test_models=test_models)
     client = JiraClient.from_settings(settings)
     registry = _registry(args, settings)
     blobs = blob_store(settings)
@@ -317,6 +339,42 @@ def _registry(args: argparse.Namespace, settings: Settings) -> ModelRegistry:
     return ModelRegistry.for_testing(sorted(roles))
 
 
+def _executor_choice(args: argparse.Namespace, *, test_models: bool) -> str:
+    """Resolve what the Act stage runs, before anything builds it.
+
+    :func:`_refuse_absent_sandbox` and :func:`_executor` both read this. The sandbox check
+    applies to the harness choice alone, so resolving the flags twice would let the check
+    and the executor disagree about what is going to run.
+
+    :param args: The parsed arguments.
+    :param test_models: Every role answers with a test model.
+    :returns: One of the ``EXECUTORS`` names, with ``auto`` already resolved.
+    """
+    if args.executor != "auto":
+        return str(args.executor)
+    return "dry-run" if args.dry_run or test_models else "harness"
+
+
+def _refuse_absent_sandbox(
+    args: argparse.Namespace, settings: Settings, *, test_models: bool
+) -> None:
+    """Refuse to start when the Act stage has no sandbox image to run in.
+
+    The worker learns at boot rather than one cycle later. Act is the third stage, so a run
+    that finds out for itself has already spent the Improve and Plan budget.
+
+    :param args: The parsed arguments.
+    :param settings: The resolved settings.
+    :param test_models: Every role answers with a test model.
+    :raises SandboxUnavailableError: The sandbox cannot start, and the message says why.
+    """
+    if args.skip_sandbox_check or _executor_choice(args, test_models=test_models) != "harness":
+        return
+    problem = sandbox_problem(settings)
+    if problem is not None:
+        raise SandboxUnavailableError(problem)
+
+
 def _executor(
     args: argparse.Namespace,
     settings: Settings,
@@ -344,9 +402,7 @@ def _executor(
     :param test_models: Every role answers with a test model.
     :returns: The executor, or None to skip the Act stage.
     """
-    choice = args.executor
-    if choice == "auto":
-        choice = "dry-run" if args.dry_run or test_models else "harness"
+    choice = _executor_choice(args, test_models=test_models)
     if choice == "none":
         return None
     return executor_for(

@@ -3,7 +3,7 @@
 The worker is the unattended half of the platform, so the tests here cover the bounds
 rather than the loop. :mod:`tests.test_worker` covers the loop itself.
 
-Four properties carry the weight.
+Five properties carry the weight.
 
 1. **A missing Jira site refuses rather than polls nothing.** A worker with no queue would
    otherwise sit in a sleep loop and look healthy.
@@ -12,6 +12,8 @@ Four properties carry the weight.
 3. **The worker refuses an approval request.** Nobody watches an unattended worker, so a
    deferred question would stall the issue until a lease lapsed.
 4. **A failed cycle is an exit code.** A scheduled job reads it.
+5. **An absent sandbox image stops the worker at boot.** Act is the third stage, so a worker
+   that starts anyway pays for Improve and Plan to learn what one read answers.
 
 The bounded run tests replace :func:`sodbreak.cli.worker_cmd._worker` with a fake. The real
 builder needs a Jira site, a forge token, and a git mirror, and none of those teach anything
@@ -25,7 +27,12 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from sodbreak.act import ACTOR_ROLE, DryRunExecutor, HarnessExecutor
+from sodbreak.act import (
+    ACTOR_ROLE,
+    DryRunExecutor,
+    HarnessExecutor,
+    SandboxUnavailableError,
+)
 from sodbreak.cli import main, worker_cmd
 from sodbreak.cli.common import EXIT_OK, EXIT_POLICY, EXIT_USAGE, settings_from_args
 from sodbreak.forges import ForgeError
@@ -543,6 +550,144 @@ class TestTheExecutorChoice:
         )
         assert isinstance(executor, HarnessExecutor)
         assert executor.deny_unanswered is True
+
+
+class TestTheSandboxCheck:
+    """An absent sandbox image must stop the worker at boot, not on the third stage.
+
+    Act is the third stage. A cycle that reaches it has already paid for Improve and Plan,
+    so a worker that starts anyway spends money to learn what one read answers.
+
+    No test here reaches a docker daemon. :func:`sodbreak.act.sandbox.sandbox_problem` gets
+    replaced, because what the worker does with the answer is the part under test.
+    """
+
+    @pytest.fixture
+    def asked(self, monkeypatch: pytest.MonkeyPatch) -> list[Settings]:
+        """Record every settings object the check read, and find no problem.
+
+        :param monkeypatch: The pytest patcher.
+        :returns: One entry per call.
+        """
+        seen: list[Settings] = []
+
+        def record(settings: Settings) -> None:
+            """Record one call and answer that the image is present.
+
+            :param settings: The resolved settings.
+            :returns: ``None``, which means no problem.
+            """
+            seen.append(settings)
+            return None
+
+        monkeypatch.setattr(worker_cmd, "sandbox_problem", record)
+        return seen
+
+    @pytest.fixture
+    def absent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Answer that the sandbox image is not on this host.
+
+        :param monkeypatch: The pytest patcher.
+        """
+        monkeypatch.setattr(
+            worker_cmd,
+            "sandbox_problem",
+            lambda _: "the Act sandbox image is not on this host. Run `make sandbox-build`",
+        )
+
+    def test_the_harness_choice_reads_the_image(
+        self, no_config_file: Path, asked: list[Settings]
+    ) -> None:
+        args, settings = resolved("--executor", "harness")
+        worker_cmd._refuse_absent_sandbox(args, settings, test_models=False)
+        assert asked == [settings]
+
+    def test_an_absent_image_refuses_the_build(self, no_config_file: Path, absent: None) -> None:
+        args, settings = resolved("--executor", "harness")
+        with pytest.raises(SandboxUnavailableError, match="make sandbox-build"):
+            worker_cmd._refuse_absent_sandbox(args, settings, test_models=False)
+
+    def test_the_flag_starts_anyway(self, no_config_file: Path, absent: None) -> None:
+        """An operator who knows better must be able to start, so the check is not a wall."""
+        args, settings = resolved("--executor", "harness", "--skip-sandbox-check")
+        worker_cmd._refuse_absent_sandbox(args, settings, test_models=False)
+
+    def test_the_flag_defaults_to_off(self, no_config_file: Path) -> None:
+        """A check nobody enables is a check nobody gets."""
+        assert namespace().skip_sandbox_check is False
+
+    def test_a_dry_run_reads_no_image(self, no_config_file: Path, asked: list[Settings]) -> None:
+        """A dry run writes a note and starts no container."""
+        args, settings = resolved("--dry-run")
+        worker_cmd._refuse_absent_sandbox(args, settings, test_models=False)
+        assert asked == []
+
+    def test_test_models_read_no_image(self, no_config_file: Path, asked: list[Settings]) -> None:
+        args, settings = resolved("--models", "test")
+        worker_cmd._refuse_absent_sandbox(args, settings, test_models=True)
+        assert asked == []
+
+    def test_no_act_stage_reads_no_image(self, no_config_file: Path, asked: list[Settings]) -> None:
+        """No image is needed to run no Act stage."""
+        args, settings = resolved("--executor", "none")
+        worker_cmd._refuse_absent_sandbox(args, settings, test_models=False)
+        assert asked == []
+
+    def test_the_command_prints_one_line_and_exits_two(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        absent: None,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """This is a configuration problem, so it reads like every other setup refusal."""
+        code, _, err = run(capsys, "--once", "--library", str(library))
+        assert code == EXIT_USAGE
+        assert "worker setup error" in err
+        assert "make sandbox-build" in err
+        assert "Traceback" not in err
+
+    def test_the_check_runs_before_the_queue(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        absent: None,
+        fake: FakeWorker,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A faked builder skips the check, which proves the check lives in the builder.
+
+        The real builder reaches Jira, a forge, and a git mirror. The check sits ahead of
+        all three on purpose, so an operator learns about the image without a credential.
+        """
+        code, _, _ = run(capsys, "--once", "--library", str(library))
+        assert code == EXIT_OK
+        assert len(fake.calls) == 1
+
+
+class TestTheResolvedExecutor:
+    """What the Act stage will run, read once so the check and the builder agree."""
+
+    def test_auto_resolves_to_the_harness(self, no_config_file: Path) -> None:
+        assert worker_cmd._executor_choice(namespace(), test_models=False) == "harness"
+
+    def test_a_dry_run_resolves_to_the_dry_run_executor(self, no_config_file: Path) -> None:
+        assert worker_cmd._executor_choice(namespace("--dry-run"), test_models=False) == "dry-run"
+
+    def test_test_models_resolve_to_the_dry_run_executor(self, no_config_file: Path) -> None:
+        """A test model answers with no key, so a sandbox would cost a start for nothing."""
+        args = namespace("--models", "test")
+        assert worker_cmd._executor_choice(args, test_models=True) == "dry-run"
+
+    def test_an_explicit_choice_beats_the_other_flags(self, no_config_file: Path) -> None:
+        """``--executor harness --dry-run`` runs the agent and pushes nothing."""
+        args = namespace("--executor", "harness", "--dry-run")
+        assert worker_cmd._executor_choice(args, test_models=True) == "harness"
+
+    def test_none_stays_none(self, no_config_file: Path) -> None:
+        assert worker_cmd._executor_choice(namespace("--executor", "none"), test_models=False) == (
+            "none"
+        )
 
 
 class TestBuildingTheWorker:

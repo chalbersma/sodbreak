@@ -174,6 +174,37 @@ $ make sandbox-build
 image has to exist on the host daemon rather than inside the worker. The worker runs
 `docker run` against the mounted socket, so the host is where the daemon looks.
 
+### The worker reads the image before it polls
+
+A bare `docker compose up` skips the sandbox, because the `sandbox` entry sits behind a
+compose profile. That is how a host loses the image while every other service starts.
+
+The failure that follows is accurate and useless. The harness quotes the whole `docker run`
+failure, which ends in `pull access denied for sodbreak-sandbox` and
+`Run 'docker run --help'`. None of that says `make sandbox-build`, so a reader reasonably
+concludes the image lives in a registry they cannot reach.
+
+The cost of learning late is the real problem. Act is the third stage, so a cycle that
+reaches it has already paid for Improve and Plan.
+
+So `sodbreak worker` reads the image once, before its first poll, and refuses to start when
+it is absent. `sodbreak.act.sandbox.sandbox_problem` holds the check, and three properties
+keep it cheap.
+
+1. It reads rather than pulls. `docker image inspect` asks the local daemon and opens no
+   socket to a registry.
+2. It checks only the mode that needs it. `act.sandbox = "local"` starts no container, and
+   `act.sandbox = "kubernetes"` pulls in the cluster.
+3. It skips a worker that runs no agent. `--executor none`, `--executor dry-run`,
+   `--dry-run`, and `--models test` all need no image.
+
+Each fault gets its own message, because each one has its own repair. An absent image names
+`make sandbox-build`. An absent `docker` command names the `local` sandbox. A daemon that
+never answers says to start Docker, and it does not suggest a build that would not help.
+
+`--skip-sandbox-check` starts anyway. An operator who knows the host better than the check
+does needs a way past it.
+
 ### Every allowed command has to resolve inside it
 
 This is the one rule the image exists to satisfy, and breaking it costs a cycle with no
