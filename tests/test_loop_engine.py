@@ -121,6 +121,7 @@ class ScriptedRunner:
         self.script.cache_flags[self.stage] = ctx.use_cache
         self.script.instructions[self.stage] = ctx.instruction
         self.script.turns[self.stage] = ctx.turn
+        self.script.budgets[self.stage] = ctx.budget
         if self.stage is Stage.OBSERVE and self.script.observed is not None:
             ctx.state.observed = self.script.observed
         if self.stage is Stage.ACT and self.script.pull_request_url:
@@ -143,6 +144,7 @@ class Script:
     :ivar cache_flags: The cache flag each stage read.
     :ivar instructions: What a person told each stage to do.
     :ivar turns: Which conversational turn each stage read.
+    :ivar budgets: The budget each stage ran under. A turn gets a different one.
     """
 
     outcomes: dict[Stage, StageOutcome] = field(default_factory=dict)
@@ -153,6 +155,7 @@ class Script:
     cache_flags: dict[Stage, bool] = field(default_factory=dict)
     instructions: dict[Stage, str] = field(default_factory=dict)
     turns: dict[Stage, int] = field(default_factory=dict)
+    budgets: dict[Stage, CycleBudget] = field(default_factory=dict)
 
     def __call__(self, stage: Stage) -> ScriptedRunner:
         """Build the runner for one stage.
@@ -943,16 +946,58 @@ class TestTheConversationalTurn:
         result = await engine.continue_act(cycle, instruction="fix the lint error")
         assert result.cycle.usage().usd == pytest.approx(0.25)
 
-    async def test_a_spent_cycle_refuses_the_turn(
+    async def test_a_token_exhausted_cycle_still_answers(
         self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
     ) -> None:
-        """The ceiling still holds, and the stage record says which one stopped it."""
+        """This is the failure the turn exists for.
+
+        A run that stopped at the cycle token ceiling is the one a person most wants to
+        continue. Reading ``max_cycle_tokens`` refused exactly that turn, because a cycle
+        that reached the ceiling has nothing left by definition.
+        """
         engine, cycle, script = await self.finished(settings, registry, targets, tmp_path)
-        cycle.stages[0].usage = Usage(usd=settings.budget.max_cycle_usd)
-        result = await engine.continue_act(cycle, instruction="fix the lint error")
-        assert script.seen == []
+        cycle.stages[0].usage = Usage(input_tokens=settings.budget.max_cycle_tokens)
+        result = await engine.continue_act(cycle, instruction="keep going")
+        assert script.seen == [Stage.ACT]
+        assert result.cycle.stages[-1].status is StageStatus.DONE
+
+    async def test_the_turn_runs_under_the_turn_ceiling(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A fresh allowance is not an absent one. ``turn_tokens`` bounds the run."""
+        engine, cycle, script = await self.finished(settings, registry, targets, tmp_path)
+        cycle.stages[0].usage = Usage(input_tokens=settings.budget.max_cycle_tokens)
+        await engine.continue_act(cycle, instruction="keep going")
+        budget = script.budgets[Stage.ACT]
+        assert budget.remaining_tokens() == settings.budget.turn_tokens
+        assert budget.act_limits(settings).total_tokens_limit == settings.budget.turn_tokens
+
+    async def test_a_turn_never_rewrites_a_finished_cycle(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """Asking a question must not rewrite the answer to an earlier one.
+
+        A turn that fails used to mark the finished cycle ``failed`` and move its
+        ``finished_at``, because :meth:`_finish` read one turn as the whole cycle. The
+        record of a cycle that succeeded then said it had not.
+        """
+        engine, cycle, script = await self.finished(settings, registry, targets, tmp_path)
+        assert cycle.status is CycleStatus.DONE
+        finished = cycle.finished_at
+        script.outcomes[Stage.ACT] = StageOutcome.failed("the agent gave up")
+        result = await engine.continue_act(cycle, instruction="keep going")
         assert result.cycle.stages[-1].status is StageStatus.FAILED
-        assert "max_cycle_usd" in (result.cycle.stages[-1].error or "")
+        assert result.cycle.status is CycleStatus.DONE
+        assert result.cycle.finished_at == finished
+
+    async def test_a_blocked_turn_blocks_the_cycle(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """One outcome still moves it. A cycle waiting on an approval is blocked."""
+        engine, cycle, script = await self.finished(settings, registry, targets, tmp_path)
+        script.outcomes[Stage.ACT] = StageOutcome(status=StageStatus.RUNNING, blocked=True)
+        result = await engine.continue_act(cycle, instruction="keep going")
+        assert result.cycle.status is CycleStatus.BLOCKED
 
     async def test_the_turn_writes_the_cycle_record(
         self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path

@@ -442,10 +442,23 @@ class BudgetSettings(BaseModel):
 
     Note that ``UsageLimits.request_limit`` defaults to 50 even when a caller passes
     nothing. :attr:`act_request_limit` therefore sets it on purpose.
+
+    :attr:`turn_tokens` is the one ceiling a person's turn reads instead of
+    ``max_cycle_tokens``. A cycle that used its whole token ceiling would otherwise refuse
+    every turn, so a run that stopped mid plan could never be told to continue. See
+    :meth:`~sodbreak.loop.budget.CycleBudget.for_turn`.
     """
 
     max_cycle_tokens: int = Field(default=6_000_000, gt=0)
     max_cycle_usd: float = Field(default=25.0, gt=0.0)
+    turn_tokens: int = Field(
+        default=2_000_000,
+        gt=0,
+        description=(
+            "Tokens one Act turn a person asked for may use. It replaces max_cycle_tokens "
+            "for that turn, because that ceiling bounds the unattended loop."
+        ),
+    )
     max_act_runs: int = Field(default=3, ge=1)
     act_request_limit: int = Field(default=200, gt=0)
     act_tool_calls_limit: int = Field(default=400, gt=0)

@@ -507,22 +507,49 @@ Every run saves a conversation, not only a re-opened one. A first run has to wri
 or there is nothing to re-open. `StageRecord.conversation_id` names it, and the cycle page
 reads that field to decide whether the say form appears.
 
-### A turn differs from a retry in four ways
+### A turn differs from a retry in six ways
 
 `CycleEngine.continue_act` runs the turn.
 
 1. It runs Act alone. Improve, Plan, and Observe do not run again.
 2. It spends none of `max_act_runs`. That ceiling bounds an autonomous loop rather than a
-   person. The dollar and token ceilings still hold.
-3. It writes its own transcript, under the `transcript:continue:<n>` label. The instruction
+   person.
+3. It reads `budget.turn_tokens` rather than `max_cycle_tokens`. The next section covers why.
+4. It writes its own transcript, under the `transcript:continue:<n>` label. The instruction
    is the first event in it, so the log reads as a conversation.
-4. It leaves the worktree in place. A person who talks once usually talks twice, and a
+5. It leaves the worktree in place. A person who talks once usually talks twice, and a
    removed worktree would end the conversation.
+6. It does not change the cycle status. A turn that fails leaves a finished cycle finished,
+   because asking a question must not rewrite the answer to an earlier one. One outcome
+   still moves the cycle. A blocked turn waits on an approval, so the cycle reads `blocked`
+   until a person answers.
 
 The instruction replaces the built Act prompt. The history already carries the plan, the
 shell rules, and the check list, so sending them again would cost tokens and say nothing new.
 `MAX_MESSAGE` bounds the instruction, because it costs those tokens on every request of the
 turn.
+
+### A turn gets its own token allowance
+
+A cycle that stopped at `max_cycle_tokens` is the one a person most wants to continue. It
+also has nothing left by definition, so reading that ceiling refused exactly the turn that
+matters. The stage record then named the ceiling and Act never started.
+
+So `CycleBudget.for_turn` reads `budget.turn_tokens` in place of `max_cycle_tokens`, and it
+counts no earlier spend against the turn. This extends the reasoning `max_act_runs` already
+follows. Both ceilings bound an unattended loop, and a person who types an instruction is
+not a loop.
+
+The turn is still bounded, in three ways.
+
+1. `turn_tokens` caps the tokens this turn may use. The provider enforces it, through
+   `UsageLimits.total_tokens_limit`.
+2. `act_run_usd` caps the dollars the run inside the turn may spend.
+3. Nothing starts a turn except a person. Ten turns need ten deliberate asks.
+
+The spend still lands on the stage record, so the cycle total a dashboard reads stays honest.
+Only the ceiling this turn is measured against changes. See [the budget
+table](configuration.md) for both values.
 
 ### Two entry points
 

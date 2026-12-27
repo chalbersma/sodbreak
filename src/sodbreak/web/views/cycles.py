@@ -111,6 +111,7 @@ def detail(cycle_id: str) -> str:
         pass_level=ctx.reader.pass_level,
         form=RequeueForm(),
         say_form=SayForm(),
+        turn_tokens=ctx.settings.budget.turn_tokens,
         transcript_label=TRANSCRIPT_LABEL,
         **_turn_panel(cycle_id),
     )

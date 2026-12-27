@@ -20,11 +20,18 @@ One default bites, so this module always sets it. ``UsageLimits.request_limit`` 
 when a caller passes nothing. A council of five members over two rounds plus an election is
 already close to that, so an unset limit would stop a legitimate council.
 
-A re-opened Act run needs one more adjustment, which :func:`turn_limits` makes. A run that
-carries a conversation counts on from the usage that conversation already holds, so a per
-run ceiling would cover the whole conversation rather than the turn. The second turn of a
-long conversation would then stop before its first request. See
+A re-opened Act run needs two more adjustments, and they fix two different failures.
+
+:func:`turn_limits` raises the per run ceilings. A run that carries a conversation counts on
+from the usage that conversation already holds, so an unadjusted ceiling would cover the
+whole conversation rather than the turn. The second turn of a long conversation would then
+stop before its first request. See
 :class:`~sodbreak.act.conversations.BlobConversationStore`.
+
+:meth:`CycleBudget.for_turn` replaces the cycle token ceiling. A cycle that stopped at
+``max_cycle_tokens`` has nothing left, so :meth:`CycleBudget.from_cycle` would refuse the
+turn before it started. That is the one case a person most wants to continue, so a turn
+reads ``budget.turn_tokens`` instead.
 """
 
 from __future__ import annotations
@@ -204,6 +211,42 @@ class CycleBudget:
             if record.stage is Stage.ACT and not record.is_continuation():
                 act_runs += 1
         return cls(settings=settings, spent=total, act_runs=act_runs)
+
+    @classmethod
+    def for_turn(cls, cycle: Cycle, settings: BudgetSettings) -> CycleBudget:
+        """Build the budget for one Act turn a person asked for.
+
+        A turn reads ``budget.turn_tokens`` in place of ``max_cycle_tokens``, and it counts
+        no earlier spend against itself. :meth:`from_cycle` would refuse the turn outright,
+        because a cycle that stopped at its token ceiling has nothing left by definition.
+        That is the one case a person most wants to continue, so a turn that cannot start
+        there is a turn that cannot do its job.
+
+        This extends the reasoning :meth:`from_cycle` already applies to ``max_act_runs``.
+        Those ceilings bound an unattended loop. A person who types an instruction is not a
+        loop, and nothing spends a turn except a person asking for one.
+
+        The turn is still bounded, in three ways.
+
+        1. :attr:`BudgetSettings.turn_tokens` caps this turn.
+        2. ``max_cycle_usd`` caps the dollars, counted fresh for the turn, and
+           ``act_run_usd`` caps the run inside it. :meth:`act_limits` passes the smaller.
+        3. Nothing starts a turn except a person. Ten turns need ten deliberate asks.
+
+        The spend still lands on the cycle. :meth:`record` charges this budget, and the
+        engine writes the usage onto the stage record, so the cycle total a dashboard reads
+        stays honest. Only the ceiling this turn is measured against changes.
+
+        :param cycle: The cycle to continue. Read for the Act run count alone.
+        :param settings: The ``[budget]`` table.
+        :returns: The budget for one turn, charged for nothing.
+        """
+        counted = cls.from_cycle(cycle, settings)
+        return cls(
+            settings=settings.model_copy(update={"max_cycle_tokens": settings.turn_tokens}),
+            spent=Usage(),
+            act_runs=counted.act_runs,
+        )
 
     def record(self, usage: Usage) -> None:
         """Charge the budget for one stage or one run.

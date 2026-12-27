@@ -672,17 +672,20 @@ class CycleEngine:
         failed. The instruction replaces the built prompt, because the history carries the
         plan already.
 
-        Four things make a turn different from a retry.
+        Six things make a turn different from a retry.
 
         1. It runs Act alone. Improve, Plan, and Observe do not run again.
         2. It does not spend one of ``max_act_runs``. See
            :meth:`~sodbreak.loop.budget.CycleBudget.from_cycle`.
-        3. It writes its own transcript, labeled by the turn number.
-        4. It leaves the worktree alone. A person who talks once usually talks twice, and a
+        3. It reads ``budget.turn_tokens`` rather than ``max_cycle_tokens``. See
+           :meth:`~sodbreak.loop.budget.CycleBudget.for_turn`.
+        4. It writes its own transcript, labeled by the turn number.
+        5. It leaves the worktree alone. A person who talks once usually talks twice, and a
            removed worktree would end the conversation.
+        6. It does not change the cycle status. See :meth:`_finish_turn`.
 
-        The dollar and token ceilings still hold. A cycle with nothing left refuses the turn
-        and says so in the stage record.
+        The dollar ceiling still holds, and so does the turn token ceiling. A turn with
+        nothing left is refused, and the stage record names the ceiling that stopped it.
 
         :param cycle: The cycle to continue. It needs a stored plan, which
             :meth:`rehydrate` reads back.
@@ -692,7 +695,7 @@ class CycleEngine:
         :returns: What the turn produced.
         """
         project = self.project_state()
-        budget = CycleBudget.from_cycle(cycle, self.budget_for(work_item))
+        budget = CycleBudget.for_turn(cycle, self.budget_for(work_item))
         workspace = self.workspace_for(cycle, work_item)
         ctx = self.context(
             cycle,
@@ -704,12 +707,13 @@ class CycleEngine:
         )
         self.rehydrate(ctx)
 
+        was = cycle.status
         cycle.status = CycleStatus.RUNNING
         self._save_cycle(cycle)
         LOGGER.info("cycle %s starts turn %d: %s", cycle.id, ctx.turn, instruction)
         outcome = await self._run_stage(ctx, Stage.ACT, project, budget)
         self._save_stage(cycle.stages[-1])
-        self._finish(ctx, [outcome])
+        self._finish_turn(ctx, outcome, was)
         self._save_cycle(cycle)
         return CycleResult(cycle=cycle, state=ctx.state, project=project, outcomes=[outcome])
 
@@ -833,6 +837,35 @@ class CycleEngine:
             cycle.status = CycleStatus.RUNNING
             return
         cycle.finished_at = _now()
+
+    @staticmethod
+    def _finish_turn(ctx: StageContext, outcome: StageOutcome, was: CycleStatus) -> None:
+        """Close one turn out without rewriting the cycle it continued.
+
+        :meth:`_finish` reads the outcomes of a whole cycle, so handing it one turn makes
+        that turn speak for every stage. A refused turn then marked a finished cycle
+        ``failed`` and moved its ``finished_at``, which destroyed the record of a cycle that
+        had succeeded. Asking a question must not rewrite the answer to an earlier one.
+
+        So a turn restores the status the cycle already held. The turn's own account lives
+        on its stage record and on its
+        :class:`~sodbreak.models.cycle.Continuation` record, which is where the person who
+        asked reads it.
+
+        One outcome still moves the cycle. A blocked turn means the agent waits on an
+        approval, and a cycle that waits on a person is genuinely blocked. Answering the
+        question resumes it.
+
+        :param ctx: The context the turn wrote to.
+        :param outcome: What the turn reported.
+        :param was: The status the cycle held before the turn started.
+        """
+        cycle = ctx.cycle
+        if ctx.state.pull_request_url:
+            cycle.pull_request_url = ctx.state.pull_request_url
+        if ctx.workspace is not None:
+            cycle.branch = ctx.workspace.branch
+        cycle.status = CycleStatus.BLOCKED if outcome.blocked else was
 
     def _cleanup(self, ctx: StageContext) -> None:
         """Remove the worktree, when the configuration asks and the cycle finished.

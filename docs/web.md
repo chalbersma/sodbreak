@@ -228,6 +228,12 @@ The form appears only when the Act stage saved a conversation. A cycle from an o
 carries no `conversation_id`, so the page shows a note that says there is nothing to continue
 rather than a button that cannot work.
 
+The form carries no multiplier, and the status does not gate it. A turn runs under
+`budget.turn_tokens` rather than `max_cycle_tokens`, so a cycle that spent its whole token
+ceiling still answers. A finished cycle answers too, and it stays finished whatever the turn
+reports. See [a turn gets its own token
+allowance](act.md#a-turn-gets-its-own-token-allowance).
+
 ### The request queues the turn and returns
 
 The web process runs no agent. A turn runs for minutes and a request answers in milliseconds.

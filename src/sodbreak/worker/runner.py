@@ -292,8 +292,9 @@ class Worker:
         """Run one Act turn a person asked for.
 
         The turn runs Act alone and leaves the worktree in place. It spends no retry from
-        ``max_act_runs``, because that ceiling bounds an autonomous loop rather than a
-        person. The dollar and token ceilings still hold.
+        ``max_act_runs``, and it reads ``budget.turn_tokens`` rather than
+        ``max_cycle_tokens``. Both of those ceilings bound an autonomous loop rather than a
+        person. See :meth:`~sodbreak.loop.budget.CycleBudget.for_turn`.
 
         A turn that raises records the reason on the ask rather than on the work item. The
         cycle is history by now, and the person who asked reads the page rather than the

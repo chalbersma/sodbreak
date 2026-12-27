@@ -540,6 +540,7 @@ ceilings on top of those.
 max_cycle_tokens = 6000000   # the whole cycle, across every stage
 max_cycle_usd = 25.0         # the whole cycle, across every stage
 max_act_runs = 3             # how many times Act may retry
+turn_tokens = 2000000        # one Act turn a person asked for
 act_request_limit = 200      # one Act run, model requests
 act_tool_calls_limit = 400   # one Act run, tool calls
 act_run_usd = 5.0            # one Act run, dollars
@@ -555,6 +556,12 @@ The cycle ceiling and the run ceilings do not overlap. `CycleBudget.act_limits` 
 smaller of the per run ceiling and what the cycle has left. So Plan and Improve consumption
 shrinks the ceiling Act gets. See [the budget section](loop.md#the-budget-in-two-layers) for
 how a stage records what it was allowed, and how a retry raises it for one cycle.
+
+`turn_tokens` is the one ceiling a person's turn reads instead of `max_cycle_tokens`. A cycle
+that used its whole token ceiling would otherwise refuse every turn, so a run that stopped
+mid plan could never be told to continue. Nothing starts a turn except a person, so this
+ceiling bounds one deliberate ask rather than an unattended loop. See [a turn gets its own
+token allowance](act.md#a-turn-gets-its-own-token-allowance).
 
 ## AWS endpoints
 

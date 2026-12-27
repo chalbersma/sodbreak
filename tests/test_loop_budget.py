@@ -266,6 +266,58 @@ class TestResumingACycle:
         assert budget.spent.total_tokens == 500
 
 
+class TestTheBudgetForOneTurn:
+    """A person's turn reads its own ceiling, because the cycle ceiling refused it.
+
+    ``max_cycle_tokens`` bounds the unattended loop. A cycle that stopped at that ceiling is
+    the one a person most wants to continue, so reading it would refuse exactly the turn
+    that matters. :meth:`CycleBudget.for_turn` reads ``turn_tokens`` instead.
+
+    The turn is still bounded. ``turn_tokens`` caps it, ``act_run_usd`` caps the run inside
+    it, and nothing starts a turn except a person asking for one.
+    """
+
+    def test_a_spent_cycle_leaves_the_turn_room(self, settings: Settings) -> None:
+        """This is the whole point. A cycle at its ceiling still answers a turn."""
+        cycle = cycle_with(stage(Stage.ACT, tokens=settings.budget.max_cycle_tokens))
+        budget = CycleBudget.for_turn(cycle, settings.budget)
+        assert budget.overspend() is None
+        assert budget.remaining_tokens() == settings.budget.turn_tokens
+
+    def test_the_turn_ceiling_replaces_the_cycle_ceiling(self, settings: Settings) -> None:
+        """A turn gets ``turn_tokens``, not ``max_cycle_tokens``, on a clean cycle too."""
+        budget = CycleBudget.for_turn(cycle_with(), settings.budget)
+        assert budget.settings.max_cycle_tokens == settings.budget.turn_tokens
+
+    def test_the_earlier_spend_does_not_count(self, settings: Settings) -> None:
+        """Counting it would mean the ceiling covered every turn together."""
+        cycle = cycle_with(stage(Stage.ACT, usd=4.0, tokens=500))
+        assert CycleBudget.for_turn(cycle, settings.budget).spent == Usage()
+
+    def test_a_spent_cycle_leaves_the_turn_dollars(self, settings: Settings) -> None:
+        """A dollar ceiling reached by the loop would refuse the turn at the second wall."""
+        cycle = cycle_with(stage(Stage.ACT, usd=settings.budget.max_cycle_usd))
+        budget = CycleBudget.for_turn(cycle, settings.budget)
+        assert budget.overspend() is None
+        assert budget.remaining_usd() == pytest.approx(settings.budget.max_cycle_usd)
+
+    def test_the_run_inside_the_turn_stays_capped(self, settings: Settings) -> None:
+        """``act_run_usd`` is what actually bounds the dollars one turn may spend."""
+        limits = CycleBudget.for_turn(cycle_with(), settings.budget).act_limits(settings)
+        assert limits.cost_limit == Decimal(str(settings.budget.act_run_usd))
+        assert limits.total_tokens_limit == settings.budget.turn_tokens
+
+    def test_the_act_run_count_still_comes_across(self, settings: Settings) -> None:
+        """A turn runs Act, so the count has to stay right for a later retry."""
+        cycle = cycle_with(stage(Stage.ACT), stage(Stage.ACT, index=1))
+        assert CycleBudget.for_turn(cycle, settings.budget).act_runs == 2
+
+    def test_a_turn_does_not_count_toward_the_retries(self, settings: Settings) -> None:
+        """It reads :meth:`from_cycle`, so the continuation rule holds here too."""
+        cycle = cycle_with(stage(Stage.ACT), stage(Stage.ACT, index=1, turn=1))
+        assert CycleBudget.for_turn(cycle, settings.budget).act_runs == 1
+
+
 class TestTheTurnLimits:
     """A carried conversation counts on from its own usage, so a ceiling has to rise.
 

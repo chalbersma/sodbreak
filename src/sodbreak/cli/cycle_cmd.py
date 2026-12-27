@@ -243,7 +243,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help=(
             "What to tell the Act run. The turn continues the conversation the last Act "
             "run saved, so the agent reads what it already wrote and what already failed. "
-            "This replaces the built prompt, because the history carries the plan already."
+            "This replaces the built prompt, because the history carries the plan already. "
+            "The turn runs under budget.turn_tokens, so a cycle that spent its whole token "
+            "ceiling still answers, and the cycle keeps the status it already had."
         ),
     )
     report_group = parser.add_argument_group("report options", "Flags the report action reads.")
