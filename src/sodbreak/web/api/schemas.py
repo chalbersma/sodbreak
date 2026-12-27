@@ -396,6 +396,12 @@ class StageRecordSchema(_Base):
     )
     summary = ma.fields.String(load_default="")
     error = ma.fields.String(allow_none=True, load_default=None)
+    token_limit = ma.fields.Integer(
+        allow_none=True,
+        load_default=None,
+        validate=ma.validate.Range(min=0),
+        metadata={"description": "The tokens this stage was allowed, from the cycle ceiling."},
+    )
 
 
 class CycleSchema(_Base):
@@ -461,6 +467,11 @@ class WorkItemSchema(_Base):
     branch = ma.fields.String(allow_none=True, load_default=None)
     workspace = ma.fields.String(allow_none=True, load_default=None)
     cycle_ids = ma.fields.List(ma.fields.String(), load_default=list)
+    token_multiplier = ma.fields.Float(
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "The token ceiling scale the next cycle runs under."},
+    )
     updated_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
 
 

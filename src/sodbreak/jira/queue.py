@@ -269,6 +269,14 @@ class WorkQueue:
     ) -> WorkItem | None:
         """Move one issue to a new sodbreak status.
 
+        A released item also loses its token multiplier. That value raises the cycle token
+        ceiling for one attempt, and the attempt is over once the lease drops. Leaving it
+        set would raise the ceiling for every later cycle, which is a standing spend rise
+        that nobody asked for.
+
+        A blocked item keeps the multiplier, because it keeps its lease. The same cycle
+        resumes after a person answers, and it needs the ceiling it started with.
+
         :param issue_key: The Jira issue key.
         :param status: The new status.
         :param release: Drop the lease as well. A finished item needs no claim.
@@ -283,6 +291,7 @@ class WorkQueue:
         changes: dict[str, object] = {"status": status}
         if release:
             changes["lease"] = None
+            changes["token_multiplier"] = None
         if cycle_id is not None and cycle_id not in item.cycle_ids:
             changes["cycle_ids"] = [*item.cycle_ids, cycle_id]
         updated = item.model_copy(update=changes)

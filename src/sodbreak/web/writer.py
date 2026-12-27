@@ -20,6 +20,8 @@ request must answer in milliseconds and a cycle runs for minutes. The worker pic
 up on its next poll.
 
 :var REJECTED: What a rejected proposal records as its reason prefix.
+:var TOKEN_MULTIPLIERS: The token multipliers a requeue may ask for.
+:var MAX_TOKEN_MULTIPLIER: The largest multiplier the writer accepts.
 """
 
 from __future__ import annotations
@@ -38,12 +40,57 @@ from sodbreak.storage.keys import project_key, work_key
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.storage.base import RecordStore
 
-__all__ = ["REJECTED", "ProposalError", "RequeueError", "StoreWriter"]
+__all__ = [
+    "MAX_TOKEN_MULTIPLIER",
+    "REJECTED",
+    "TOKEN_MULTIPLIERS",
+    "ProposalError",
+    "RequeueError",
+    "StoreWriter",
+]
 
 LOGGER = get_logger(__name__)
 
 #: What a rejected proposal records as its reason prefix.
 REJECTED = "rejected by"
+
+#: The token multipliers a requeue may ask for, with the label a form shows.
+#:
+#: The form offers these four and nothing else. A person who retries a run that hit the
+#: ceiling wants a bigger ceiling, not an arithmetic exercise, so the choices are coarse.
+TOKEN_MULTIPLIERS: tuple[tuple[float, str], ...] = (
+    (1.0, "the configured ceiling"),
+    (1.5, "1.5 times the ceiling"),
+    (2.0, "2 times the ceiling"),
+    (3.0, "3 times the ceiling"),
+)
+
+#: The largest multiplier the writer accepts.
+#:
+#: The form cannot send anything else, but the API takes a number and an API caller is not a
+#: form. A cycle that may spend three times its configured tokens is already a decision worth
+#: making on purpose. So the writer refuses more than that rather than trusting the caller.
+MAX_TOKEN_MULTIPLIER = 3.0
+
+
+def _checked_multiplier(value: float | None) -> float | None:
+    """Return the multiplier to store, or refuse it.
+
+    ``1.0`` stores as ``None``. The two mean the same thing, and one representation keeps
+    :meth:`sodbreak.loop.engine.CycleEngine.budget_for` from carrying two cases.
+
+    :param value: What the caller asked for.
+    :raises RequeueError: The value is at or below zero, or above
+        :data:`MAX_TOKEN_MULTIPLIER`.
+    :returns: The multiplier, or None for the configured ceiling.
+    """
+    if value is None or value == 1.0:
+        return None
+    if value <= 0.0:
+        raise RequeueError("a token multiplier must be above zero")
+    if value > MAX_TOKEN_MULTIPLIER:
+        raise RequeueError(f"a token multiplier above {MAX_TOKEN_MULTIPLIER:g} is refused")
+    return value
 
 
 class ProposalError(Exception):
@@ -139,7 +186,13 @@ class StoreWriter:
         )
         return moved
 
-    def requeue(self, issue_key: str, *, by: str = "web") -> WorkItem:
+    def requeue(
+        self,
+        issue_key: str,
+        *,
+        by: str = "web",
+        token_multiplier: float | None = None,
+    ) -> WorkItem:
         """Return one failed issue to the queue.
 
         A cycle that raises leaves the item in ``failed`` with no lease, and
@@ -155,12 +208,20 @@ class StoreWriter:
         belongs to a worker, and clearing its status would let a second worker claim it
         while the first one still writes.
 
+        A retry may also ask for more tokens. An Act run that reached the cycle token
+        ceiling stops mid plan and reports the steps it did not reach, so running it again
+        under the same ceiling reaches the same place. :attr:`token_multiplier` scales the
+        ceiling for the next cycle alone.
+
         :param issue_key: The Jira issue key.
         :param by: Who asked. It goes into the log line.
+        :param token_multiplier: Scale ``budget.max_cycle_tokens`` for the next cycle.
+            ``None`` and ``1.0`` both leave the configured ceiling alone.
         :raises RequeueError: The store holds no such item, the status is not ``failed``,
-            or another writer changed the item first.
+            the multiplier is out of range, or another writer changed the item first.
         :returns: The queued item.
         """
+        multiplier = _checked_multiplier(token_multiplier)
         pk, sk = work_key(issue_key)
         found = self.records.get(pk, sk)
         if found is None:
@@ -172,6 +233,7 @@ class StoreWriter:
             update={
                 "status": WorkItemStatus.QUEUED,
                 "lease": None,
+                "token_multiplier": multiplier,
                 "updated_at": dt.datetime.now(tz=dt.UTC),
             }
         )
@@ -182,7 +244,12 @@ class StoreWriter:
             raise RequeueError(f"another writer changed {issue_key}. Reload and try again")
         LOGGER.info(
             "a person returned a failed item to the queue",
-            extra={"project": self.project_id, "issue": issue_key, "by": by},
+            extra={
+                "project": self.project_id,
+                "issue": issue_key,
+                "by": by,
+                "token_multiplier": multiplier,
+            },
         )
         return queued
 

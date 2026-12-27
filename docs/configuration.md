@@ -530,6 +530,32 @@ the exempt state is for.
 
 Demotion is a proposal too, never automatic.
 
+## Budget
+
+A cycle shares one token ceiling and one dollar ceiling. Each agent run gets its own
+ceilings on top of those.
+
+```toml
+[budget]
+max_cycle_tokens = 6000000   # the whole cycle, across every stage
+max_cycle_usd = 25.0         # the whole cycle, across every stage
+max_act_runs = 3             # how many times Act may retry
+act_request_limit = 200      # one Act run, model requests
+act_tool_calls_limit = 400   # one Act run, tool calls
+act_run_usd = 5.0            # one Act run, dollars
+```
+
+`max_cycle_tokens` is the value to watch. Act reads files and runs commands, and every
+result stays in the message history for every later request. So the token count grows with
+the square of the work rather than with the work. One observed run spent 1.95 million tokens
+across 33 requests, which is about 59,000 input tokens per request, and it stopped with two
+plan steps of five finished.
+
+The cycle ceiling and the run ceilings do not overlap. `CycleBudget.act_limits` passes the
+smaller of the per run ceiling and what the cycle has left. So Plan and Improve consumption
+shrinks the ceiling Act gets. See [the budget section](loop.md#the-budget-in-two-layers) for
+how a stage records what it was allowed, and how a retry raises it for one cycle.
+
 ## AWS endpoints
 
 The code never passes `endpoint_url` to boto3. Two environment variables do the whole local

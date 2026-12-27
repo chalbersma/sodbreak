@@ -252,6 +252,13 @@ The harness answers most of this, so sodbreak writes almost no limit logic.
 answer rather than raising, so the stage records what the agent did reach rather than losing
 it. `ActResult.stopped` says why the run ended.
 
+That graceful stop has one cost. A token ceiling reached under `WrapUpAtLimits` raises
+nothing, so the stage reads `failed` only because the plan steps it did not reach failed.
+Nothing in the report says the ceiling was the reason. So the engine writes
+`StageRecord.token_limit`, which holds what the stage was allowed, and
+`StageRecord.hit_token_limit` compares it against what the stage used. See [the budget
+section](loop.md#every-stage-records-what-it-was-allowed).
+
 See [configuration](configuration.md) for the `[act]` and `[budget]` tables, and [the cycle
 loop](loop.md) for how `CycleBudget` narrows a per run ceiling to what the cycle has left.
 

@@ -16,8 +16,11 @@ not be. ``possible_todo.md`` records the authentication work that exemption stil
 from __future__ import annotations
 
 from flask_wtf import FlaskForm
-from wtforms import StringField, SubmitField
+from wtforms import SelectField, StringField, SubmitField
+from wtforms.fields.choices import SelectChoice
 from wtforms.validators import DataRequired, Length
+
+from sodbreak.web.writer import TOKEN_MULTIPLIERS
 
 __all__ = ["MAX_ANSWER", "AnswerForm", "ProposalForm", "RequeueForm"]
 
@@ -57,9 +60,27 @@ class ProposalForm(FlaskForm):
 class RequeueForm(FlaskForm):
     """Return one failed work item to the queue.
 
-    One submit field and nothing else. The route reads the issue key from the path, so the
-    form carries no field a person could edit. A replayed post is harmless, because
-    :meth:`~sodbreak.web.writer.StoreWriter.requeue` refuses an item that is not failed.
+    The route reads the issue key from the path, so the form names no issue. A replayed post
+    is harmless, because :meth:`~sodbreak.web.writer.StoreWriter.requeue` refuses an item
+    that is not failed.
+
+    One field a person edits: the token multiplier. A run that reached the cycle token
+    ceiling stops mid plan, so a retry under the same ceiling reaches the same place. The
+    stage table marks that case, which is how a person knows to raise it.
+
+    The choices come from :data:`~sodbreak.web.writer.TOKEN_MULTIPLIERS`, and ``coerce``
+    makes the submitted value a float. A value outside the list fails validation, so the
+    writer's own range check covers the API route alone.
+
+    ``SelectChoice`` rather than a plain tuple. wtforms 3.3 deprecated the tuple form, and
+    it removes it in 3.4.
     """
 
+    token_multiplier = SelectField(
+        "Token ceiling",
+        choices=[SelectChoice(value=str(value), label=label) for value, label in TOKEN_MULTIPLIERS],
+        coerce=float,
+        default=1.0,
+        description="Raise the cycle token ceiling for this attempt alone.",
+    )
     requeue = SubmitField("Try this issue again")

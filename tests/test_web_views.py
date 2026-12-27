@@ -20,12 +20,14 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import time_machine
 
-from sodbreak.models.cycle import CycleStatus
+from sodbreak.models.cycle import CycleStatus, StageStatus
 from sodbreak.models.score import MaturityMove
+from sodbreak.models.usage import Usage
 from sodbreak.models.work import QuestionStatus, WorkItemStatus
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
 from sodbreak.web.reader import StoreReader
 from sodbreak.web.views import VIEW_MODULES
+from sodbreak.web.writer import TOKEN_MULTIPLIERS
 from test_web_api import make_app
 from test_web_reader import (
     ANSWERED_QUESTION_ID,
@@ -40,6 +42,7 @@ from test_web_reader import (
     TARGET_IDS,
     make_cycle,
     make_registry,
+    make_stages,
     make_state,
     make_work_item,
     put_cycle,
@@ -394,6 +397,80 @@ class TestCycles:
         assert client.get("/cycles/nope").status_code == 404
 
 
+class TestTheStageTokenColumn:
+    """The stages pane is where a person learns a ceiling stopped the run.
+
+    ``WrapUpAtLimits`` makes a limited Act run return normally. No ``stopped`` event lands,
+    the stage reads ``failed`` because plan steps failed, and the error text names the
+    steps rather than the ceiling. So the page has to derive it and say so.
+    """
+
+    @staticmethod
+    def limited(records: MemoryRecordStore) -> None:
+        """Make the Act stage of the seeded cycle read as out of tokens.
+
+        :param records: The record store.
+        """
+        stages = make_stages()
+        stages[2] = stages[2].model_copy(
+            update={
+                "status": StageStatus.FAILED,
+                "token_limit": 1_966_505,
+                "usage": Usage(input_tokens=1_952_359),
+                "error": "steps 3 to 5 failed",
+            }
+        )
+        put_cycle(records, make_cycle(status=CycleStatus.FAILED, stages=stages))
+
+    def test_a_stage_shows_what_it_used(self, client: FlaskClient) -> None:
+        """The seeded stages each used 1200 tokens."""
+        assert "1200" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_stage_with_no_allowance_shows_no_share(self, client: FlaskClient) -> None:
+        """An old record carries no allowance, and a zero share would read as a real one."""
+        assert "% of" not in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_limited_stage_carries_the_badge(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.limited(records)
+        assert "token limit" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_limited_stage_shows_its_share(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """99% of 1966505 says more than the raw count does."""
+        body = page(client, f"/cycles/{CYCLE_ID}")
+        self.limited(records)
+        assert "% of 1966505" in page(client, f"/cycles/{CYCLE_ID}")
+        assert "% of 1966505" not in body
+
+    def test_a_limited_cycle_explains_itself(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The badge alone does not tell a reader that a retry needs a bigger ceiling."""
+        self.limited(records)
+        assert "used its whole token allowance" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_cycle_inside_its_ceiling_explains_nothing(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A banner on every page would stop meaning anything."""
+        stages = [record.model_copy(update={"token_limit": 1_000_000}) for record in make_stages()]
+        put_cycle(records, make_cycle(stages=stages))
+        body = page(client, f"/cycles/{CYCLE_ID}")
+        assert "token limit" not in body
+        assert "used its whole token allowance" not in body
+
+
 class TestCouncils:
     def test_the_detail_page_shows_both_rounds(self, client: FlaskClient) -> None:
         """Round one is the honest signal, and the final round shows what talk moved."""
@@ -626,6 +703,131 @@ class TestRequeue:
         item = reader.work_item(ISSUE_KEY)
         assert item is not None
         assert item.status is WorkItemStatus.QUEUED
+
+
+class TestTheTokenCeilingField:
+    """The retry form can raise the cycle token ceiling for one attempt.
+
+    A run that reached the ceiling stops mid plan. A retry under the same ceiling reaches
+    the same place, so the retry needs this field to be worth pressing.
+    """
+
+    @staticmethod
+    def fail(records: MemoryRecordStore) -> None:
+        """Make the seeded issue read failed, with no lease.
+
+        :param records: The record store.
+        """
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+
+    def test_the_failed_item_page_offers_the_field(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        assert "token_multiplier" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_the_failed_cycle_page_offers_it_too(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Both pages carry the retry form, so a field on one alone would surprise a reader."""
+        self.fail(records)
+        put_cycle(records, make_cycle(status=CycleStatus.FAILED))
+        assert "token_multiplier" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_every_offered_choice_renders(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        body = page(client, f"/work/{ISSUE_KEY}")
+        for _value, label in TOKEN_MULTIPLIERS:
+            assert label in body
+
+    def test_a_post_with_no_choice_still_queues_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """An API style post carries no select value, and the default has to cover it."""
+        self.fail(records)
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.token_multiplier is None
+
+    def test_a_chosen_multiplier_reaches_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "token_multiplier": "2.0"},
+        )
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.token_multiplier == 2.0
+
+    def test_the_flash_names_the_raise(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person who picked a raise needs to read that it took."""
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "token_multiplier": "3.0"},
+        )
+        assert "3x tokens" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_plain_retry_flashes_no_raise(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert "tokens" not in page(client, f"/work/{ISSUE_KEY}").split("back in the queue")[1][:80]
+
+    def test_a_choice_outside_the_list_is_refused(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """The form validates the choice, so the writer's range check covers the API alone."""
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "token_multiplier": "50"},
+        )
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.status is WorkItemStatus.FAILED
+
+    def test_a_pending_raise_reads_on_the_item_page(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A second person must see that the next cycle already carries a raised ceiling."""
+        put_work(records, make_work_item().model_copy(update={"token_multiplier": 2.0}))
+        assert "2x" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_an_item_with_no_raise_says_so(self, client: FlaskClient) -> None:
+        assert "as configured" in page(client, f"/work/{ISSUE_KEY}")
 
 
 class TestQuestions:

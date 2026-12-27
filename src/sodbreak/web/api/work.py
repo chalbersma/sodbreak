@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any
 from flask.views import MethodView
 from flask_smorest import Blueprint, abort
 
-from sodbreak.web.api.args import WorkListArgs
+from sodbreak.web.api.args import RequeueArgs, WorkListArgs
 from sodbreak.web.api.schemas import QuestionSchema, WorkItemSchema
 from sodbreak.web.context import context
 from sodbreak.web.writer import RequeueError
@@ -80,19 +80,26 @@ class WorkDetail(MethodView):
 class WorkRequeue(MethodView):
     """Return one failed work item to the queue."""
 
+    @blp.arguments(RequeueArgs, location="json", required=False)
     @blp.response(200, WorkItemSchema)
     @blp.alt_response(404, description="No work item carries that key.")
     @blp.alt_response(409, description="The item is not failed, or another writer won.")
-    def post(self, issue_key: str) -> WorkItem:
+    def post(self, args: dict[str, Any], issue_key: str) -> WorkItem:
         """Put one failed item back in the queue.
 
         The worker claims the item on its next poll and runs a new cycle. The failed cycle
         stays recorded, so the item carries both runs in its history.
 
+        The body may carry ``token_multiplier``. A run that reached the cycle token ceiling
+        stops mid plan, so a retry under the same ceiling reaches the same place. The
+        multiplier applies to the next cycle alone, and the queue clears it when that cycle
+        releases the lease.
+
         A missing item answers 404. An item that is not failed answers 409, because the
         request names a real item and asks for a change the item cannot take. A lost race
         answers 409 too, for the same reason.
 
+        :param args: The request body. An absent body is an empty mapping.
         :param issue_key: The Jira issue key, such as ``SOD-412``.
         :returns: The queued item.
         """
@@ -100,7 +107,11 @@ class WorkRequeue(MethodView):
         if ctx.reader.work_item(issue_key) is None:
             abort(404, message=f"no work item {issue_key!r} is recorded")
         try:
-            return ctx.writer.requeue(issue_key, by="api")
+            return ctx.writer.requeue(
+                issue_key,
+                by="api",
+                token_multiplier=args.get("token_multiplier"),
+            )
         except RequeueError as exc:
             abort(409, message=str(exc))
 

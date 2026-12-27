@@ -136,6 +136,11 @@ class WorkItem(BaseModel):
         description="The worktree path, while one exists.",
     )
     cycle_ids: list[str] = Field(default_factory=list)
+    token_multiplier: float | None = Field(
+        default=None,
+        gt=0.0,
+        description="Scale the cycle token ceiling for the next cycle alone, then clear.",
+    )
     updated_at: datetime | None = None
 
     def is_claimable(self, now: datetime) -> bool:

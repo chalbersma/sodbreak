@@ -147,10 +147,12 @@ INSTANCES: dict[type[BaseModel], BaseModel] = {
     ),
     PlanStep: make_plan().steps[1],
     Plan: make_plan(),
-    StageRecord: make_stages()[0].model_copy(update={"error": "nothing went wrong"}),
+    StageRecord: make_stages()[0].model_copy(
+        update={"error": "nothing went wrong", "token_limit": 2_000_000},
+    ),
     Cycle: make_cycle(stages=make_stages()),
     Lease: Lease(owner="worker-1", acquired_at=_NOW, expires_at=_NOW + dt.timedelta(hours=1)),
-    WorkItem: make_work_item(),
+    WorkItem: make_work_item().model_copy(update={"token_multiplier": 2.0}),
     Question: make_question(options=["yes", "no"], answer="yes").model_copy(
         update={"jira_comment_id": "10042"},
     ),

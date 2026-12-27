@@ -444,7 +444,7 @@ class BudgetSettings(BaseModel):
     nothing. :attr:`act_request_limit` therefore sets it on purpose.
     """
 
-    max_cycle_tokens: int = Field(default=2_000_000, gt=0)
+    max_cycle_tokens: int = Field(default=6_000_000, gt=0)
     max_cycle_usd: float = Field(default=25.0, gt=0.0)
     max_act_runs: int = Field(default=3, ge=1)
     act_request_limit: int = Field(default=200, gt=0)

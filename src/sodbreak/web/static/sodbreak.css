@@ -304,6 +304,31 @@ select {
   font-size: 0.75rem;
 }
 
+/* A tag carrying warn is a chip, not a block. So it overrides the block rules that .warn
+   sets for a paragraph, and it keeps the color alone. */
+.tag.warn {
+  padding: 0 0.4em;
+  border: 1px solid var(--warn);
+  background: #fff8e8;
+  color: var(--warn);
+  white-space: nowrap;
+}
+
+/* One form field with its label, its control, and its hint stacked. */
+.field {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+  flex-wrap: wrap;
+  margin-bottom: 0.75rem;
+}
+
+.field .meta,
+td .meta {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
 /* --- long text and transcripts ---------------------------------------------------- */
 
 pre.body {

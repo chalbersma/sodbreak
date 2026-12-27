@@ -41,8 +41,19 @@
         and runs a new cycle. This record stays as it is, so the failure and the retry read
         beside each other.
       </p>
+      {% if cycle.limited_stages() %}
+        <p class="note warn">
+          A stage above used its whole token allowance. Raise the ceiling, or the next
+          attempt stops in the same place.
+        </p>
+      {% endif %}
       <form method="post" action="{{ url_for('work.requeue', issue_key=cycle.work_item_key) }}">
         {{ form.hidden_tag() }}
+        <p class="field">
+          {{ form.token_multiplier.label }}
+          {{ form.token_multiplier() }}
+          <span class="meta">{{ form.token_multiplier.description }}</span>
+        </p>
         {{ form.requeue(class="button primary") }}
       </form>
     </section>
@@ -50,6 +61,14 @@
 
   <section>
     <h2>Stages</h2>
+    {% if cycle.limited_stages() %}
+      <p class="note warn">
+        One stage used its whole token allowance, so it stopped rather than finished. A run
+        that reaches the ceiling returns the work it did reach and reports the rest as
+        failed. Running it again under the same ceiling reaches the same place. The retry
+        form raises the ceiling for one attempt.
+      </p>
+    {% endif %}
     <table>
       <thead>
         <tr>
@@ -57,6 +76,7 @@
           <th>Status</th>
           <th>Summary</th>
           <th>Seconds</th>
+          <th>Tokens</th>
           <th>Output</th>
         </tr>
       </thead>
@@ -64,9 +84,20 @@
         {% for record in cycle.stages %}
           <tr class="status-{{ record.status }}">
             <td>{{ record.stage }}</td>
-            <td>{{ record.status }}</td>
+            <td>
+              {{ record.status }}
+              {% if record.hit_token_limit() %}
+                <span class="tag warn" title="This stage used its whole token allowance.">token limit</span>
+              {% endif %}
+            </td>
             <td>{{ record.error or record.summary }}</td>
             <td>{{ '%.1f'|format(record.elapsed_seconds()) if record.elapsed_seconds() is not none else '' }}</td>
+            <td>
+              {{ record.usage.total_tokens }}
+              {% if record.token_share() is not none %}
+                <span class="meta">{{ '%.0f%%'|format(record.token_share() * 100) }} of {{ record.token_limit }}</span>
+              {% endif %}
+            </td>
             <td>
               {% for label in record.blob_keys | sort %}
                 <code>{{ label }}</code>{% if not loop.last %}, {% endif %}
@@ -74,7 +105,7 @@
             </td>
           </tr>
         {% else %}
-          <tr><td colspan="5">No stage has run yet.</td></tr>
+          <tr><td colspan="6">No stage has run yet.</td></tr>
         {% endfor %}
       </tbody>
     </table>

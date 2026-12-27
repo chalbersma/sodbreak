@@ -24,6 +24,7 @@ from sodbreak.models.work import WorkItemStatus
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
 from sodbreak.web.api import API_NAME_PREFIX, BLUEPRINT_MODULES, CSRF_EXEMPT, register_api
 from sodbreak.web.app import create_app
+from sodbreak.web.writer import MAX_TOKEN_MULTIPLIER
 from test_web_reader import (
     ANSWERED_QUESTION_ID,
     COUNCIL_ID,
@@ -587,6 +588,107 @@ class TestWorkRequeue:
     def test_the_document_says_the_api_is_not_read_only(self, client: FlaskClient) -> None:
         """The description claimed every endpoint was a read. One is not."""
         assert "requeue" in get(client, "/openapi.json")["info"]["description"]
+
+
+class TestTheRequeueTokenMultiplier:
+    """The body may raise the token ceiling for the next cycle alone."""
+
+    @staticmethod
+    def fail(records: MemoryRecordStore) -> None:
+        """Make the seeded issue read failed, with no lease.
+
+        :param records: The record store.
+        """
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+
+    def test_an_absent_body_still_works(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The field is an addition, so every caller that predates it keeps working."""
+        self.fail(records)
+        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["token_multiplier"] is None
+
+    def test_an_empty_body_still_works(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue", json={})
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["token_multiplier"] is None
+
+    def test_a_multiplier_lands_on_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"token_multiplier": 2.0},
+        )
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["token_multiplier"] == 2.0
+
+    def test_one_times_the_ceiling_reads_back_as_absent(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """One representation keeps the engine from carrying two cases."""
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"token_multiplier": 1.0},
+        )
+        assert response.get_json()["token_multiplier"] is None
+
+    def test_a_multiplier_above_the_ceiling_is_a_422(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The schema range catches it before the writer does, so the error names the field."""
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"token_multiplier": MAX_TOKEN_MULTIPLIER + 1},
+        )
+        assert response.status_code == 422
+
+    def test_a_multiplier_below_one_is_a_422(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Lowering the ceiling is not what this field is for."""
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"token_multiplier": 0.5},
+        )
+        assert response.status_code == 422
+
+    def test_a_refused_body_leaves_the_item_failed(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A 422 must not queue the item under the old ceiling."""
+        self.fail(records)
+        client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue", json={"token_multiplier": 99})
+        assert get(client, f"/work/{ISSUE_KEY}")["status"] == "failed"
+
+    def test_the_field_appears_in_the_document(self, client: FlaskClient) -> None:
+        """A caller reads the ceiling from the document rather than from a 422."""
+        schemas = get(client, "/openapi.json")["components"]["schemas"]
+        field = schemas["RequeueArgs"]["properties"]["token_multiplier"]
+        assert field["maximum"] == MAX_TOKEN_MULTIPLIER
 
 
 class TestTheCsrfExemption:

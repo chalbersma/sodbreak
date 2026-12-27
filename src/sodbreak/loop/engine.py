@@ -69,7 +69,7 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from pathlib import Path
 
     from sodbreak.act.protocol import ActExecutor
-    from sodbreak.config import ProjectSettings, Settings
+    from sodbreak.config import BudgetSettings, ProjectSettings, Settings
     from sodbreak.forges.base import Forge
     from sodbreak.forges.workspace import Workspace, WorkspaceManager
     from sodbreak.jira.feedback import FeedbackChannel
@@ -526,6 +526,34 @@ class CycleEngine:
             concurrency=self.concurrency,
         )
 
+    def budget_for(self, work_item: WorkItem | None) -> BudgetSettings:
+        """Return the ceilings this cycle runs under.
+
+        A person who requeues a failed item may ask for more tokens, and
+        ``WorkItem.token_multiplier`` carries that request. The multiplier scales
+        ``max_cycle_tokens`` alone. It leaves the dollar ceiling and the run ceilings as
+        configured, because a token ceiling is the one that stopped the last attempt.
+
+        The multiplier applies to one cycle. :meth:`sodbreak.jira.queue.WorkQueue.set_status`
+        clears it when the lease drops, so a later cycle runs under the configured ceiling
+        again.
+
+        :param work_item: The Jira issue, when one supplied the work.
+        :returns: The configured budget, scaled when the item asked for it.
+        """
+        budget = self.settings.budget
+        multiplier = None if work_item is None else work_item.token_multiplier
+        if not multiplier or multiplier == 1.0:
+            return budget
+        tokens = int(budget.max_cycle_tokens * multiplier)
+        LOGGER.info(
+            "work item %s asked for %.1fx tokens, so this cycle gets %d",
+            work_item.key if work_item else "?",
+            multiplier,
+            tokens,
+        )
+        return budget.model_copy(update={"max_cycle_tokens": tokens})
+
     def workspace_for(self, cycle: Cycle, work_item: WorkItem | None) -> Workspace | None:
         """Create or adopt the worktree this cycle works in.
 
@@ -589,7 +617,7 @@ class CycleEngine:
         project = self.project_state()
         if cycle is None:
             cycle = self.new_cycle(work_item=work_item, dry_run=dry_run)
-        budget = CycleBudget.from_cycle(cycle, self.settings.budget)
+        budget = CycleBudget.from_cycle(cycle, self.budget_for(work_item))
         workspace = self.workspace_for(cycle, work_item)
         ctx = self.context(cycle, budget, work_item=work_item, workspace=workspace)
         self.rehydrate(ctx)
@@ -637,6 +665,7 @@ class CycleEngine:
         :returns: What the stage reported.
         """
         started = _now()
+        allowance = budget.remaining_tokens()
         reason = budget.overspend()
         if reason is not None:
             outcome = StageOutcome.failed(reason)
@@ -652,7 +681,7 @@ class CycleEngine:
                     f"the {stage} stage raised {type(exc).__name__}: {exc}"
                 )
         budget.record(outcome.usage)
-        self._append(ctx.cycle, stage, outcome, started)
+        self._append(ctx.cycle, stage, outcome, started, token_limit=allowance)
         return outcome
 
     @staticmethod
@@ -661,6 +690,8 @@ class CycleEngine:
         stage: Stage,
         outcome: StageOutcome,
         started: dt.datetime,
+        *,
+        token_limit: int | None = None,
     ) -> StageRecord:
         """Add one stage record to the cycle.
 
@@ -670,6 +701,9 @@ class CycleEngine:
         :param stage: The stage that ran.
         :param outcome: What it reported.
         :param started: When it started.
+        :param token_limit: The tokens the stage was allowed, which is what the cycle had
+            left when it began. ``StageRecord.hit_token_limit`` needs this, because a stage
+            that reached its ceiling returns normally and records nothing else about it.
         :returns: The record that was added.
         """
         record = StageRecord(
@@ -683,6 +717,7 @@ class CycleEngine:
             blob_keys=dict(outcome.blob_keys),
             summary=outcome.summary,
             error=outcome.error,
+            token_limit=token_limit,
         )
         cycle.stages.append(record)
         return record

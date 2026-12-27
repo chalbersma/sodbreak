@@ -452,6 +452,32 @@ class TestMovingAnIssueAlong:
     def test_an_unknown_issue_takes_no_status(self, queue: WorkQueue) -> None:
         assert queue.set_status("SOD-404", WorkItemStatus.DONE) is None
 
+    def test_a_release_clears_the_token_multiplier(
+        self, queue: WorkQueue, records: MemoryRecordStore
+    ) -> None:
+        """A raised ceiling covers one attempt. The attempt ends when the lease drops."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"token_multiplier": 2.0}), expected_version=version)
+        queue.claim("SOD-1")
+        done = queue.set_status("SOD-1", WorkItemStatus.DONE, release=True)
+        assert done is not None
+        assert done.token_multiplier is None
+
+    def test_a_blocked_issue_keeps_the_token_multiplier(self, queue: WorkQueue) -> None:
+        """A blocked cycle resumes, and it needs the ceiling it started with."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"token_multiplier": 2.0}), expected_version=version)
+        queue.claim("SOD-1")
+        blocked = queue.set_status("SOD-1", WorkItemStatus.BLOCKED)
+        assert blocked is not None
+        assert blocked.token_multiplier == 2.0
+
     def test_reading_by_status(self, queue: WorkQueue) -> None:
         queue.refresh()
         queue.claim("SOD-1")

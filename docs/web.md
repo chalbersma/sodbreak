@@ -82,6 +82,34 @@ the item on its next poll and runs a **new** cycle. The failed cycle stays recor
 item carries both runs in its history. A reader then sees the failure and the retry beside
 each other, which is the record a repeated failure needs.
 
+### A retry may ask for more tokens
+
+A cycle that reached its token ceiling stops mid plan, and it reports the steps it did not
+reach as failed. Running it again under the same ceiling reaches the same place. So the
+retry form carries one field, and the API carries one body value.
+
+```console
+$ curl -X POST http://127.0.0.1:8080/api/v1/work/SOD-412/requeue \
+    -H 'Content-Type: application/json' \
+    -d '{"token_multiplier": 2.0}'
+```
+
+The form offers four choices: the configured ceiling, 1.5 times, 2 times, and 3 times.
+`TOKEN_MULTIPLIERS` holds them, and the form reads that list. The API accepts any value from
+1.0 to `MAX_TOKEN_MULTIPLIER`, which is 3.0. A value outside that range answers 422 and
+leaves the item failed.
+
+The multiplier scales `budget.max_cycle_tokens` for the next cycle alone. The queue clears it
+when that cycle releases its lease. The work detail page shows a pending multiplier, so a
+person can see a raise that has not been spent yet.
+
+The cycle detail page marks the stage that ran out. A stage that used at least 95 percent of
+its token allowance carries a `token limit` tag, and the Tokens column shows the share. That
+mark is the signal to raise the ceiling. A stage above the line had no room to continue,
+whatever its report says.
+
+### Refusals
+
 The endpoint refuses an item that is not failed, and the status code says which refusal it
 is. A missing item answers 404. An item in any other status answers 409, because the request
 names a real item and asks for a change the item cannot take. A lost race answers 409 too. A

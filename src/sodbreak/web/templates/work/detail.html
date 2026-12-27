@@ -31,6 +31,15 @@
       {% endif %}
     </dd>
     <dt>Claimable</dt><dd>{{ 'yes' if item.is_claimable(now) else 'no' }}</dd>
+    <dt>Token ceiling</dt>
+    <dd>
+      {% if item.token_multiplier %}
+        <span class="tag warn">{{ '%g'|format(item.token_multiplier) }}x</span>
+        the next cycle alone. The queue clears it when that cycle releases the lease.
+      {% else %}
+        as configured
+      {% endif %}
+    </dd>
   </dl>
 
   {% if item.status == 'failed' %}
@@ -42,8 +51,19 @@
         the lease. The worker claims it on the next poll and runs a new cycle. The failed
         cycle above stays as it is.
       </p>
+      <p class="note">
+        The token ceiling applies to the next cycle alone. A cycle that ends with a stage
+        marked <span class="tag warn">token limit</span> stopped rather than finished, and a
+        retry under the same ceiling stops in the same place. The queue clears the raise once
+        the next cycle releases its lease.
+      </p>
       <form method="post" action="{{ url_for('work.requeue', issue_key=item.key) }}">
         {{ form.hidden_tag() }}
+        <p class="field">
+          {{ form.token_multiplier.label }}
+          {{ form.token_multiplier() }}
+          <span class="meta">{{ form.token_multiplier.description }}</span>
+        </p>
         {{ form.requeue(class="button primary") }}
       </form>
     </section>

@@ -132,6 +132,41 @@ One harness default bites, so this module always sets it. `UsageLimits.request_l
 even when a caller passes nothing. A council of five members over two rounds plus an
 election is already close to that number.
 
+### Every stage records what it was allowed
+
+A stage that reaches its token ceiling does not raise. `WrapUpAtLimits` asks the agent to
+finish rather than fail, so the run returns a partial report. The stage then reads `failed`,
+because the plan steps it did not reach failed. Nothing in that record says a ceiling was the
+reason.
+
+So `_run_stage` reads `CycleBudget.remaining_tokens` before it starts the stage, and it
+writes that number to `StageRecord.token_limit`. Two methods then read it back.
+
+`StageRecord.token_share`
+: What the stage used, divided by what it was allowed.
+
+`StageRecord.hit_token_limit`
+: True when the share reaches `TOKEN_LIMIT_SHARE`, which is 0.95.
+
+The threshold is a share rather than equality on purpose. The harness checks the total
+before each request, so a run stops on the request that would cross the line rather than on
+the token that crosses it. A stage can finish a few thousand tokens short of a ceiling near
+two million and still have had no room to continue.
+
+`Cycle.limited_stages` returns every stage above the threshold. The web UI marks those
+stages, because a retry under the same ceiling reaches the same place.
+
+### A retry may ask for a bigger ceiling, once
+
+`WorkItem.token_multiplier` carries that request. The requeue form offers four choices, and
+`StoreWriter.requeue` stores the chosen one on the item. `CycleEngine.budget_for` then scales
+`max_cycle_tokens` for that cycle alone. It leaves the dollar ceiling and the per run
+ceilings as configured, because a token ceiling is the one that stopped the last attempt.
+
+The multiplier applies to one cycle. `WorkQueue.set_status` clears it when the lease drops,
+so a later cycle runs under the configured ceiling again. A `BLOCKED` item keeps its lease,
+so it keeps the multiplier, because the same cycle resumes.
+
 ## One bare mirror, one worktree per issue
 
 Every issue needs its own working tree, its own index, and its own branch. A full clone per

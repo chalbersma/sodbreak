@@ -9,6 +9,7 @@ ceilings itself, because the harness sees one run at a time and cannot see a tot
 several runs.
 
 :var STAGE_ORDER: The four stages, in the order they run.
+:var TOKEN_LIMIT_SHARE: The share of its token allowance a stage reaches to count as limited.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from sodbreak.models.usage import Usage
 
 __all__ = [
     "STAGE_ORDER",
+    "TOKEN_LIMIT_SHARE",
     "Cycle",
     "CycleStatus",
     "Stage",
@@ -41,6 +43,17 @@ class Stage(enum.StrEnum):
 
 #: The stages in the order they run. The engine walks this tuple.
 STAGE_ORDER: tuple[Stage, ...] = (Stage.IMPROVE, Stage.PLAN, Stage.ACT, Stage.OBSERVE)
+
+#: The share of its token allowance a stage reaches to count as limited.
+#:
+#: A stage never uses its allowance exactly. The harness checks the total before each
+#: request, so a run stops on the request that would cross the line rather than on the token
+#: that crosses it. One observed Act run finished at 0.9928 of its allowance, which is 14,146
+#: tokens short on a ceiling near two million.
+#:
+#: So the threshold sits at 0.95. That is low enough to catch a run the harness stopped, and
+#: high enough that a stage which simply did a lot of work does not trip it.
+TOKEN_LIMIT_SHARE: float = 0.95
 
 
 class StageStatus(enum.StrEnum):
@@ -88,6 +101,11 @@ class StageRecord(BaseModel):
     )
     summary: str = Field(default="", description="One line for the dashboard.")
     error: str | None = Field(default=None, description="Why the stage failed, when it did.")
+    token_limit: int | None = Field(
+        default=None,
+        ge=0,
+        description="The tokens this stage was allowed, which is what the cycle had left.",
+    )
 
     def elapsed_seconds(self) -> float | None:
         """Return the wall time the stage took.
@@ -97,6 +115,32 @@ class StageRecord(BaseModel):
         if self.started_at is None or self.finished_at is None:
             return None
         return (self.finished_at - self.started_at).total_seconds()
+
+    def token_share(self) -> float | None:
+        """Report how much of its token allowance this stage used.
+
+        :returns: The share, from 0.0 upward, or None when no allowance was recorded.
+        """
+        if not self.token_limit:
+            return None
+        return self.usage.total_tokens / self.token_limit
+
+    def hit_token_limit(self) -> bool:
+        """Report whether this stage stopped because it ran out of tokens.
+
+        Nothing raises on this path, which is why the flag has to be derived. ``Act`` runs
+        under ``WrapUpAtLimits``, so a run that nears its ceiling returns a partial report
+        rather than an error. The stage then reads ``failed`` because plan steps failed, and
+        no record says the ceiling was the reason.
+
+        So this compares what the stage used against what it was allowed. A stage at or
+        above :data:`TOKEN_LIMIT_SHARE` of its allowance had no room to continue, whatever
+        its report says.
+
+        :returns: True when the stage used its whole token allowance.
+        """
+        share = self.token_share()
+        return share is not None and share >= TOKEN_LIMIT_SHARE
 
 
 class Cycle(BaseModel):
@@ -140,6 +184,17 @@ class Cycle(BaseModel):
         :returns: The rolled up usage.
         """
         return Usage.total([record.usage for record in self.stages])
+
+    def limited_stages(self) -> list[StageRecord]:
+        """Return every stage that used its whole token allowance.
+
+        The cycle detail page reads this to decide whether to explain the retry form. A
+        template cannot call :meth:`StageRecord.hit_token_limit` through ``selectattr``,
+        because Jinja takes the bound method rather than its result.
+
+        :returns: The limited stage records, in the order they ran.
+        """
+        return [record for record in self.stages if record.hit_token_limit()]
 
     def is_finished(self) -> bool:
         """Report whether the cycle needs no more work.

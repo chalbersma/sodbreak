@@ -26,6 +26,7 @@ from sodbreak.models.council import (
 )
 from sodbreak.models.cycle import (
     STAGE_ORDER,
+    TOKEN_LIMIT_SHARE,
     Cycle,
     CycleStatus,
     Stage,
@@ -598,6 +599,61 @@ class TestStageRecord:
             StageRecord(cycle_id="cy-1", index=-1, stage=Stage.ACT)
 
 
+class TestTheTokenLimitFlag:
+    """A limited run returns normally, so the flag has to be derived.
+
+    ``WrapUpAtLimits`` makes an Act run that reaches its token ceiling return a partial
+    report. Nothing raises, no ``stopped`` event is written, and the stage reads ``failed``
+    because the plan steps failed. So the share is the only evidence left.
+    """
+
+    @staticmethod
+    def _record(**changes: object) -> StageRecord:
+        fields: dict[str, object] = {"cycle_id": "cy-1", "index": 2, "stage": Stage.ACT}
+        fields.update(changes)
+        return StageRecord(**fields)  # type: ignore[arg-type]
+
+    def test_a_record_with_no_allowance_reports_no_share(self) -> None:
+        """An old record carries no allowance, so the page shows nothing rather than a zero."""
+        assert self._record().token_share() is None
+
+    def test_a_record_with_no_allowance_never_reads_limited(self) -> None:
+        assert self._record().hit_token_limit() is False
+
+    def test_a_zero_allowance_reports_no_share(self) -> None:
+        """A stage the budget refused ran nothing, so there is no share to report."""
+        assert self._record(token_limit=0).token_share() is None
+
+    def test_the_share_divides_what_it_used_by_what_it_had(self) -> None:
+        record = self._record(token_limit=1_000, usage=Usage(input_tokens=400, output_tokens=100))
+        assert record.token_share() == 0.5
+
+    def test_a_stage_that_used_its_whole_allowance_reads_limited(self) -> None:
+        """One observed Act run finished at 0.9928 of its allowance."""
+        record = self._record(token_limit=1_966_505, usage=Usage(input_tokens=1_952_359))
+        assert record.hit_token_limit() is True
+
+    def test_a_stage_that_used_little_does_not_read_limited(self) -> None:
+        record = self._record(token_limit=1_000_000, usage=Usage(input_tokens=33_495))
+        assert record.hit_token_limit() is False
+
+    def test_the_threshold_is_the_boundary_itself(self) -> None:
+        """At the share exactly, the stage counts as limited rather than as fine."""
+        record = self._record(
+            token_limit=10_000,
+            usage=Usage(input_tokens=int(10_000 * TOKEN_LIMIT_SHARE)),
+        )
+        assert record.hit_token_limit() is True
+
+    def test_the_threshold_leaves_room_for_a_busy_stage(self) -> None:
+        """A stage that merely did a lot of work must not trip the flag."""
+        assert 0.5 < TOKEN_LIMIT_SHARE < 1.0
+
+    def test_a_negative_allowance_fails_validation(self) -> None:
+        with pytest.raises(ValidationError):
+            StageRecord(cycle_id="cy-1", index=0, stage=Stage.ACT, token_limit=-1)
+
+
 class TestCycle:
     """The engine walks the stages in one fixed order."""
 
@@ -690,6 +746,32 @@ class TestCycle:
 
     def test_a_dry_run_cycle_says_so(self) -> None:
         assert self._cycle(dry_run=True).dry_run is True
+
+    def test_a_cycle_with_no_limited_stage_lists_none(self) -> None:
+        cycle = self._cycle(
+            self._stage(
+                Stage.PLAN,
+                StageStatus.DONE,
+                token_limit=1_000_000,
+                usage=Usage(input_tokens=33_495),
+            ),
+        )
+        assert cycle.limited_stages() == []
+
+    def test_a_cycle_lists_the_stage_that_ran_out_of_tokens(self) -> None:
+        """The page reads this rather than calling the method through ``selectattr``.
+
+        Jinja hands ``selectattr`` the bound method rather than its result, so every stage
+        would read as limited and the banner would always show.
+        """
+        act = self._stage(
+            Stage.ACT,
+            StageStatus.FAILED,
+            token_limit=1_000_000,
+            usage=Usage(input_tokens=999_000),
+        )
+        cycle = self._cycle(self._stage(Stage.PLAN, StageStatus.DONE), act)
+        assert cycle.limited_stages() == [act]
 
 
 class TestLease:

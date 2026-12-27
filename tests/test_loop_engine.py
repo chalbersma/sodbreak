@@ -1041,6 +1041,117 @@ class TestTheBudgetStop:
         assert "max_cycle_tokens" in record.error
 
 
+class TestTheRecordedTokenAllowance:
+    """Nothing else records that a ceiling stopped a stage, so the record has to.
+
+    ``WrapUpAtLimits`` makes a limited Act run return normally. No ``stopped`` event lands,
+    the stop reason reads ``finished``, and the stage reads ``failed`` because plan steps
+    failed. The allowance plus the usage is the only evidence a reader gets.
+    """
+
+    async def test_the_first_stage_gets_the_whole_ceiling(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        engine = make_engine(settings, registry, targets, tmp_path)
+        result = await engine.run()
+        record = result.cycle.stage_record(Stage.IMPROVE)
+        assert record is not None
+        assert record.token_limit == settings.budget.max_cycle_tokens
+
+    async def test_a_later_stage_gets_what_the_earlier_ones_left(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """Act runs under the cycle remainder, which is why Plan's spend shrinks it."""
+        script = Script(
+            outcomes={
+                Stage.IMPROVE: StageOutcome(
+                    status=StageStatus.DONE, usage=Usage(input_tokens=600, output_tokens=400)
+                )
+            }
+        )
+        engine = make_engine(settings, registry, targets, tmp_path, runner=script)
+        result = await engine.run()
+        record = result.cycle.stage_record(Stage.PLAN)
+        assert record is not None
+        assert record.token_limit == settings.budget.max_cycle_tokens - 1_000
+
+    async def test_the_allowance_is_what_the_stage_had_before_it_ran(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """Charging first would record the allowance the stage already spent out of."""
+        script = Script(
+            outcomes={
+                Stage.IMPROVE: StageOutcome(status=StageStatus.DONE, usage=Usage(input_tokens=500))
+            }
+        )
+        engine = make_engine(settings, registry, targets, tmp_path, runner=script)
+        result = await engine.run()
+        record = result.cycle.stage_record(Stage.IMPROVE)
+        assert record is not None
+        assert record.token_limit == settings.budget.max_cycle_tokens
+
+
+class TestTheTokenMultiplier:
+    """A requeue may ask for a bigger ceiling, and the work item carries the request."""
+
+    async def test_no_work_item_runs_under_the_configured_ceiling(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        engine = make_engine(settings, registry, targets, tmp_path)
+        assert engine.budget_for(None) is settings.budget
+
+    async def test_an_item_with_no_multiplier_changes_nothing(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        engine = make_engine(settings, registry, targets, tmp_path)
+        assert engine.budget_for(WorkItem(key="SOD-412")) is settings.budget
+
+    async def test_a_multiplier_of_one_changes_nothing(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The API may send 1.0, and a copy with the same value would waste a model build."""
+        engine = make_engine(settings, registry, targets, tmp_path)
+        item = WorkItem(key="SOD-412", token_multiplier=1.0)
+        assert engine.budget_for(item) is settings.budget
+
+    async def test_a_multiplier_scales_the_token_ceiling(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        engine = make_engine(settings, registry, targets, tmp_path)
+        item = WorkItem(key="SOD-412", token_multiplier=2.0)
+        scaled = engine.budget_for(item)
+        assert scaled.max_cycle_tokens == settings.budget.max_cycle_tokens * 2
+
+    async def test_a_fractional_multiplier_rounds_down_to_a_whole_token(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        engine = make_engine(settings, registry, targets, tmp_path)
+        item = WorkItem(key="SOD-412", token_multiplier=1.5)
+        scaled = engine.budget_for(item)
+        assert scaled.max_cycle_tokens == int(settings.budget.max_cycle_tokens * 1.5)
+
+    async def test_it_leaves_every_other_ceiling_alone(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A token ceiling stopped the last attempt. The dollar ceiling did not."""
+        engine = make_engine(settings, registry, targets, tmp_path)
+        scaled = engine.budget_for(WorkItem(key="SOD-412", token_multiplier=3.0))
+        assert scaled.max_cycle_usd == settings.budget.max_cycle_usd
+        assert scaled.act_run_usd == settings.budget.act_run_usd
+        assert scaled.act_tool_calls_limit == settings.budget.act_tool_calls_limit
+
+    async def test_a_cycle_records_the_raised_allowance(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The whole point is that the next run gets further, so the record must show it."""
+        engine = make_engine(settings, registry, targets, tmp_path)
+        item = WorkItem(key="SOD-412", summary="Add the sink", token_multiplier=2.0)
+        result = await engine.run(work_item=item)
+        record = result.cycle.stage_record(Stage.IMPROVE)
+        assert record is not None
+        assert record.token_limit == settings.budget.max_cycle_tokens * 2
+
+
 class TestTheCacheFlag:
     """The engine decides the cache, because only it knows the promotion streak."""
 

@@ -17,7 +17,14 @@ from sodbreak.models.work import WorkItem, WorkItemStatus
 from sodbreak.storage.base import Record, RecordKind
 from sodbreak.storage.keys import project_key, work_key
 from sodbreak.storage.memory import MemoryRecordStore
-from sodbreak.web.writer import REJECTED, ProposalError, RequeueError, StoreWriter
+from sodbreak.web.writer import (
+    MAX_TOKEN_MULTIPLIER,
+    REJECTED,
+    TOKEN_MULTIPLIERS,
+    ProposalError,
+    RequeueError,
+    StoreWriter,
+)
 from test_web_reader import (
     ISSUE_KEY,
     PROJECT_ID,
@@ -449,3 +456,117 @@ class TestRequeue:
         with caplog.at_level("INFO"):
             writer.requeue(ISSUE_KEY, by="api")
         assert any(record.by == "api" for record in caplog.records if hasattr(record, "by"))
+
+
+class TestTheTokenMultiplier:
+    """A retry may ask for a bigger token ceiling, because the last run ran out of one."""
+
+    def test_a_plain_requeue_asks_for_nothing(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        assert writer.requeue(ISSUE_KEY).token_multiplier is None
+
+    def test_a_multiplier_lands_on_the_item(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The engine reads this field, so a requeue that drops it buys the retry nothing."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        assert writer.requeue(ISSUE_KEY, token_multiplier=2.0).token_multiplier == 2.0
+
+    def test_the_record_carries_it(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        writer.requeue(ISSUE_KEY, token_multiplier=1.5)
+        pk, sk = work_key(ISSUE_KEY)
+        found = records.get(pk, sk)
+        assert found is not None
+        assert found.data["token_multiplier"] == 1.5
+
+    def test_one_times_the_ceiling_stores_as_absent(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The form always sends a value, and its first choice means no change.
+
+        Storing 1.0 would make the engine build a copy of the budget with the same numbers
+        in it, and it would make the work page claim a raise nobody asked for.
+        """
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        assert writer.requeue(ISSUE_KEY, token_multiplier=1.0).token_multiplier is None
+
+    def test_a_multiplier_above_the_ceiling_is_refused(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The form cannot send this. An API caller is not a form."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        with pytest.raises(RequeueError, match="refused"):
+            writer.requeue(ISSUE_KEY, token_multiplier=MAX_TOKEN_MULTIPLIER + 0.1)
+
+    @pytest.mark.parametrize("value", [0.0, -1.0])
+    def test_a_multiplier_at_or_below_zero_is_refused(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        value: float,
+    ) -> None:
+        """Zero tokens would make the cycle fail at its first stage boundary."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        with pytest.raises(RequeueError, match="above zero"):
+            writer.requeue(ISSUE_KEY, token_multiplier=value)
+
+    def test_a_refused_multiplier_writes_nothing(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A refusal must leave the item failed, not queued under the old ceiling."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        before = read_work(records)
+        with pytest.raises(RequeueError):
+            writer.requeue(ISSUE_KEY, token_multiplier=99.0)
+        assert read_work(records) == before
+
+    def test_the_multiplier_reaches_the_log(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A raised ceiling is a spend decision, so the log line records it."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        with caplog.at_level("INFO"):
+            writer.requeue(ISSUE_KEY, token_multiplier=3.0)
+        assert any(
+            record.token_multiplier == 3.0
+            for record in caplog.records
+            if hasattr(record, "token_multiplier")
+        )
+
+    def test_every_offered_choice_is_accepted(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The form offers these four, so the writer must take all four."""
+        for value, _label in TOKEN_MULTIPLIERS:
+            put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+            writer.requeue(ISSUE_KEY, token_multiplier=value)
+
+    def test_the_largest_choice_is_the_ceiling(self) -> None:
+        """A choice the form offers and the writer refuses would be a dead option."""
+        assert max(value for value, _label in TOKEN_MULTIPLIERS) == MAX_TOKEN_MULTIPLIER
+
+    def test_the_first_choice_changes_nothing(self) -> None:
+        """A select renders its first choice by default, so that one must be the plain retry."""
+        assert TOKEN_MULTIPLIERS[0][0] == 1.0

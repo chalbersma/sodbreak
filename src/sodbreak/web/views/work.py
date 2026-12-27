@@ -70,6 +70,9 @@ def requeue(issue_key: str) -> Response:
     The page shows this button on a failed item alone. The write still checks the status,
     because a stale page shows the button after a worker has already claimed the item.
 
+    The form may also raise the cycle token ceiling for the next attempt. See
+    :class:`~sodbreak.web.forms.RequeueForm` for why that field exists.
+
     :param issue_key: The Jira issue key.
     :returns: A redirect back to the item.
     """
@@ -77,10 +80,15 @@ def requeue(issue_key: str) -> Response:
     if not form.validate_on_submit():
         flash("that form is stale. Reload the page and try again.", "error")
         return redirect(url_for("work.detail", issue_key=issue_key))
+    multiplier = form.token_multiplier.data
     try:
-        context().writer.requeue(issue_key)
+        context().writer.requeue(issue_key, token_multiplier=multiplier)
     except RequeueError as exc:
         flash(str(exc), "error")
     else:
-        flash(f"{issue_key} is back in the queue. The worker takes it on the next poll.", "ok")
+        extra = "" if not multiplier or multiplier == 1.0 else f" It gets {multiplier:g}x tokens."
+        flash(
+            f"{issue_key} is back in the queue. The worker takes it on the next poll.{extra}",
+            "ok",
+        )
     return redirect(url_for("work.detail", issue_key=issue_key))

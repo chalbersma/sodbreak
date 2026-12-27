@@ -17,11 +17,13 @@ import marshmallow as ma
 from sodbreak.models.cycle import CycleStatus, Stage
 from sodbreak.models.work import QuestionStatus, WorkItemStatus
 from sodbreak.web.reader import DEFAULT_LIMIT
+from sodbreak.web.writer import MAX_TOKEN_MULTIPLIER
 
 __all__ = [
     "MAX_LIMIT",
     "CycleListArgs",
     "QuestionListArgs",
+    "RequeueArgs",
     "StageArgs",
     "TargetListArgs",
     "WorkListArgs",
@@ -88,6 +90,26 @@ class QuestionListArgs(_Limited):
         load_default=None,
         allow_none=True,
         metadata={"description": "One Jira issue. Absent reads across every issue."},
+    )
+
+
+class RequeueArgs(_Args):
+    """What a requeue may ask for beyond the issue key.
+
+    The body is optional, and an empty body means a plain retry under the configured
+    ceiling. That keeps the route the same shape it had before the field existed.
+    """
+
+    token_multiplier = ma.fields.Float(
+        load_default=None,
+        allow_none=True,
+        validate=ma.validate.Range(min=1.0, max=MAX_TOKEN_MULTIPLIER),
+        metadata={
+            "description": (
+                "Scale budget.max_cycle_tokens for the next cycle alone. Absent and 1.0 "
+                "both leave the configured ceiling alone."
+            )
+        },
     )
 
 
