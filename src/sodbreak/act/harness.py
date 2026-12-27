@@ -44,7 +44,8 @@ is a prompt rather than a boundary. The agent changes files, and
 That also guarantees the commit trailers, which join the diff to the plan step and to the
 target.
 
-:var ACTOR_ROLE: The ``[models]`` key this stage reads.
+:var ACTOR_ROLE: The ``[models]`` key this stage reads. It is re-exported from
+    :mod:`sodbreak.act.protocol`, which declares it, because the engine reads it too.
 :var FILE_TOOLS: The file tools the agent gets. ``create_directory`` is absent, because
     ``write_file`` makes a parent directory already.
 :var SHELL_TOOLS: The shell tools the agent gets. One combined tool, as ``Coder`` exposes.
@@ -68,6 +69,7 @@ from pydantic_ai.messages import RetryPromptPart, ToolCallPart, ToolReturnPart
 from sodbreak.act.checks import RepoChecks, discover
 from sodbreak.act.conversations import ConversationStores
 from sodbreak.act.protocol import (
+    ACTOR_ROLE,
     ActError,
     ActEvent,
     ActQuestion,
@@ -110,9 +112,6 @@ __all__ = [
 ]
 
 LOGGER = get_logger(__name__)
-
-#: The ``[models]`` key the Act stage reads.
-ACTOR_ROLE = "actor"
 
 #: The file tools the agent gets.
 FILE_TOOLS = ("read_file", "write_file", "edit_file", "list_files", "grep")

@@ -1543,6 +1543,56 @@ class TestTheActDelivery:
         assert "Plan-Step: step-1" in message
         assert "Jira: SOD-412" in message
 
+    async def test_the_commit_credits_both_models(
+        self, settings: Settings, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A plan and a run from two models credit both, in the order the stages ran."""
+        git = FakeGit(self.commit())
+        registry = ModelRegistry(models={"actor": "fireworks:deepseek-v3"})
+        plan = make_plan()
+        plan.president_model = "anthropic:claude-opus-5-5"
+        await self.run(settings, registry, targets, tmp_path, git=git, state=CycleState(plan=plan))
+        assert git.messages[0].endswith(
+            "Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\n"
+            "Co-authored-by: deepseek-v3 <noreply@fireworks.ai>"
+        )
+
+    async def test_one_model_in_both_stages_is_credited_once(
+        self, settings: Settings, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The request asked for a separate line only when the models differ."""
+        git = FakeGit(self.commit())
+        registry = ModelRegistry(models={"actor": "anthropic:claude-opus-5-5"})
+        plan = make_plan()
+        plan.president_model = "anthropic:claude-opus-5-5"
+        await self.run(settings, registry, targets, tmp_path, git=git, state=CycleState(plan=plan))
+        assert git.messages[0].count("Co-authored-by:") == 1
+
+    async def test_a_test_run_credits_nobody(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """``TestModel`` writes no code, so a credit would be a false claim."""
+        git = FakeGit(self.commit())
+        await self.run(settings, registry, targets, tmp_path, git=git)
+        assert "Co-authored-by:" not in git.messages[0]
+
+    async def test_an_unreachable_actor_role_still_commits(
+        self, settings: Settings, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A credit line must never be the reason a finished run loses its commit."""
+        git = FakeGit(self.commit())
+        plan = make_plan()
+        plan.president_model = "anthropic:claude-opus-5-5"
+        await self.run(
+            settings,
+            ModelRegistry(),
+            targets,
+            tmp_path,
+            git=git,
+            state=CycleState(plan=plan),
+        )
+        assert git.messages[0].count("Co-authored-by:") == 1
+
     async def test_only_a_succeeded_step_reaches_the_trailer(
         self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
     ) -> None:

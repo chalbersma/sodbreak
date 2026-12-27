@@ -33,10 +33,11 @@ A stage reports its cost, and charges nothing
 
 The Act stage commits, and the agent does not
     The agent leaves its change uncommitted.
-    :func:`~sodbreak.forges.workspace.commit_message` builds the subject and the three
+    :func:`~sodbreak.forges.workspace.commit_message` builds the subject and the
     trailers, and :meth:`~sodbreak.forges.workspace.WorkspaceManager.commit` writes them.
-    So the ``Advances``, ``Plan-Step``, and ``Jira`` trailers are guaranteed rather than
-    requested, and the audit trail joins a diff to a plan step and to a target.
+    So the ``Advances``, ``Plan-Step``, ``Jira``, and ``Co-authored-by`` trailers are
+    guaranteed rather than requested. The audit trail then joins a diff to a plan step, to
+    a target, and to the models that wrote it. See :mod:`sodbreak.llm.authors`.
 
 :var OBSERVE_SUFFIX: What Observe appends to the cycle id to keep its councils apart.
 :var SUBJECT_WIDTH: How long a generated commit subject may be.
@@ -53,11 +54,13 @@ from typing import TYPE_CHECKING, Protocol
 
 from pydantic_ai import DeferredToolResults, ToolApproved, ToolDenied
 
-from sodbreak.act.protocol import ActError, ActRequest
+from sodbreak.act.protocol import ACTOR_ROLE, ActError, ActRequest
 from sodbreak.councils.assessment import Assessor
 from sodbreak.councils.meta import MetaCouncil, PlanningInput
 from sodbreak.forges.base import ForgeError, PullRequestRequest
 from sodbreak.forges.workspace import GitError, commit_message
+from sodbreak.llm.authors import authors_for
+from sodbreak.llm.registry import UnknownRoleError
 from sodbreak.loop.budget import BudgetExceededError, council_limits
 from sodbreak.models.cycle import CONTINUE_LABEL, ActUnverified, Stage, StageStatus
 from sodbreak.models.score import Scorecard, TargetScore
@@ -966,7 +969,11 @@ class ActStage:
         return {label: key for label, key in keys.items() if key}
 
     def message(self, ctx: StageContext, plan: Plan, result: ActResult) -> str:
-        """Build the commit message, with the three trailers.
+        """Build the commit message, with the trace in the trailers.
+
+        Two models wrote the change, so two can earn a credit. The president merged the
+        plan, and the actor carried it out. One model that did both earns one line, because
+        :func:`~sodbreak.llm.authors.authors_for` drops a repeat.
 
         :param ctx: The stage context.
         :param plan: The plan the run carried out.
@@ -979,7 +986,24 @@ class ActStage:
             targets=plan.targets(),
             step_ids=[step.step_id for step in result.steps if step.succeeded()],
             work_item_key="" if ctx.work_item is None else ctx.work_item.key,
+            co_authors=authors_for([plan.president_model, self.actor_model(ctx)]),
         )
+
+    @staticmethod
+    def actor_model(ctx: StageContext) -> str:
+        """Return the model the Act stage ran on.
+
+        A commit must not fail over a credit line, so an unreachable role answers with an
+        empty string rather than a raise. The run that just finished resolved this role
+        already, so an answer here is the normal case.
+
+        :param ctx: The stage context.
+        :returns: The model string, or an empty string when the role does not resolve.
+        """
+        try:
+            return ctx.registry.resolve(ACTOR_ROLE)
+        except UnknownRoleError, ValueError:
+            return ""
 
     async def pull_request_url(self, ctx: StageContext, plan: Plan, subject: str) -> str:
         """Open the pull request and return its URL.

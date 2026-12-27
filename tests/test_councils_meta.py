@@ -31,7 +31,7 @@ from sodbreak.councils.meta import (
     to_plan,
 )
 from sodbreak.llm.agents import AgentBuildError
-from sodbreak.llm.registry import ModelRegistry
+from sodbreak.llm.registry import TEST_MODEL, ModelRegistry
 from sodbreak.models.council import Citation, TranscriptEventType, Verdict
 from sodbreak.models.plan import Risk
 from sodbreak.models.score import ComplianceStatus, Direction
@@ -556,15 +556,22 @@ class TestConvertingADraft:
             cycle_id="cycle-1",
             known_targets=set(),
             president_id="m2",
+            president_model="anthropic:claude-opus-5-5",
             work_item_key="SOD-412",
         )
         assert plan.cycle_id == "cycle-1"
         assert plan.rationale == "because"
         assert plan.president_id == "m2"
+        assert plan.president_model == "anthropic:claude-opus-5-5"
         assert plan.work_item_key == "SOD-412"
         assert plan.created_at is not None
         assert plan.step("step-1").risk is Risk.HIGH
         assert plan.step("step-1").commit_trailer() == "Plan-Step: step-1"
+
+    def test_a_plan_with_no_named_model_records_none(self) -> None:
+        """An absent model writes no commit credit, rather than an empty one."""
+        plan, _ = to_plan(PlanDraft(), cycle_id="cycle-1", known_targets=set())
+        assert plan.president_model == ""
 
     def test_an_empty_draft_still_converts(self) -> None:
         """A council that agreed on nothing produces an empty plan, not a crash."""
@@ -627,6 +634,13 @@ class TestAFullRun:
         outcome = await council(meta_shape(), registry, planning=inputs(work_item=item)).run()
         assert outcome.plan.work_item_key == "SOD-412"
         assert outcome.plan.steps[0].commit_trailer().startswith("Advances: target-a")
+
+    async def test_the_plan_names_the_model_the_president_ran_on(self) -> None:
+        """The commit trailer credits that model, so the plan has to carry it."""
+        registry = ModelRegistry(test_models={PLANNER: TestModel()})
+        outcome = await council(meta_shape(), registry).run()
+        assert outcome.plan.president_id is not None
+        assert outcome.plan.president_model == TEST_MODEL
 
 
 class TestTheMergedPlan:

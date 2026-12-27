@@ -372,6 +372,12 @@ class PlanSchema(_Base):
     steps = ma.fields.List(ma.fields.Nested(PlanStepSchema), load_default=list)
     rationale = ma.fields.String(load_default="")
     president_id = ma.fields.String(allow_none=True, load_default=None)
+    president_model = ma.fields.String(
+        load_default="",
+        metadata={
+            "description": "The model that merged the drafts. The commit trailer credits it."
+        },
+    )
     work_item_key = ma.fields.String(allow_none=True, load_default=None)
     created_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
 

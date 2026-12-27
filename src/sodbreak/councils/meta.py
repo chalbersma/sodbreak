@@ -38,7 +38,7 @@ from sodbreak.councils.election import ElectionResult, elect, needs_nominations
 from sodbreak.councils.member import Member, NominationDraft, build_members
 from sodbreak.councils.prompts import load_prompt, render
 from sodbreak.llm.agents import AgentBuildError, build_agent, run_agent
-from sodbreak.llm.registry import ModelRegistry
+from sodbreak.llm.registry import ModelRegistry, UnknownRoleError
 from sodbreak.models.council import (
     Ballot,
     CouncilRun,
@@ -285,6 +285,7 @@ def to_plan(
     cycle_id: str,
     known_targets: set[str],
     president_id: str | None = None,
+    president_model: str = "",
     work_item_key: str | None = None,
 ) -> tuple[Plan, list[str]]:
     """Convert a draft into the stored plan, and repair what the model got wrong.
@@ -302,6 +303,7 @@ def to_plan(
     :param cycle_id: The cycle this plan belongs to.
     :param known_targets: Every target id a step may name.
     :param president_id: The member that merged the drafts.
+    :param president_model: The model that member ran on. The commit trailer credits it.
     :param work_item_key: The Jira issue that supplied the work.
     :returns: The plan, and one note per repair.
     """
@@ -338,6 +340,7 @@ def to_plan(
         steps=steps,
         rationale=draft.rationale,
         president_id=president_id,
+        president_model=president_model,
         work_item_key=work_item_key,
         created_at=dt.datetime.now(tz=dt.UTC),
     )
@@ -630,6 +633,7 @@ class MetaCouncil:
             cycle_id=self.inputs.cycle_id,
             known_targets=self.inputs.known_targets(),
             president_id=election.president_id,
+            president_model=self._president_model(election.president_id),
             work_item_key=None if self.inputs.work_item is None else self.inputs.work_item.key,
         )
         self._record(
@@ -681,6 +685,24 @@ class MetaCouncil:
             failures=list(self.failures),
             notes=notes,
         )
+
+    def _president_model(self, president_id: str) -> str:
+        """Return the model the president ran on.
+
+        The commit trailer credits this model as a co-author of the code, so the plan
+        records it. The role to model mapping answers rather than the draft record, because
+        the merge call reads the same mapping.
+
+        :param president_id: The elected member.
+        :returns: The model string, or an empty string when nothing resolves it.
+        """
+        president = next((member for member in self.members if member.id == president_id), None)
+        if president is None:  # pragma: no cover - the election seats the president
+            return ""
+        try:
+            return self.registry.resolve(president.role)
+        except UnknownRoleError, ValueError:  # pragma: no cover - the members already ran
+            return ""
 
     async def _first_round(self) -> list[MemberDraft]:
         """Run round one, with every member alone.

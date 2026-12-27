@@ -24,6 +24,9 @@ An approval request is data, not a prompt
     :class:`ActQuestion`, and the engine writes it to the question queue. A person then
     answers in the web UI or in a Jira comment. Nothing waits on a terminal.
 
+:var ACTOR_ROLE: The ``[models]`` key the Act stage reads. The role sits here rather than in
+    an executor, because the engine needs the name too. It credits that model as a commit
+    co-author, and no executor reports which model ran. See :mod:`sodbreak.llm.authors`.
 :var ALL_STEPS: What an empty :attr:`ActRequest.step_ids` means, for a reader of a log line.
 
 :class:`~sodbreak.models.cycle.ActUnverified` is re-exported here, because an executor
@@ -52,6 +55,7 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.models.plan import Plan, PlanStep
 
 __all__ = [
+    "ACTOR_ROLE",
     "ALL_STEPS",
     "ActError",
     "ActEvent",
@@ -65,6 +69,10 @@ __all__ = [
     "SandboxUnavailableError",
     "StopReason",
 ]
+
+#: The ``[models]`` key the Act stage reads. The engine resolves it to credit the model in a
+#: commit trailer, and an executor resolves it to build the agent.
+ACTOR_ROLE = "actor"
 
 #: A request with no step ids runs the whole plan. The constant names that for a reader.
 ALL_STEPS = "all"

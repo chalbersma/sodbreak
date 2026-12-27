@@ -97,7 +97,7 @@ drops the cache for the Observe stage of a cycle that could complete a promotion
 ## Platform code commits, so the trailers are guaranteed
 
 The agent leaves its change uncommitted. `commit_subject` builds the subject from the plan,
-`commit_message` adds the three trailers, and `WorkspaceManager.commit` writes them.
+`commit_message` adds the trailers, and `WorkspaceManager.commit` writes them.
 
 ```
 feat(api): require authentication on the cycle endpoints
@@ -105,11 +105,44 @@ feat(api): require authentication on the cycle endpoints
 Advances: api-authn-authz, owasp-a01-access-control
 Plan-Step: step-3, step-4
 Jira: SOD-412
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+Co-authored-by: deepseek-v3 <noreply@fireworks.ai>
 ```
 
 A model that wrote its own message would get the format right most of the time. Most of the
 time is not an audit trail. A reviewer reading a diff finds the plan step that asked for it,
-the target it advances, and the issue that paid for it, on every commit.
+the target it advances, the issue that paid for it, and the models that wrote it, on every
+commit.
+
+### The commit names the models that wrote it
+
+Two models shape one change. The meta council president merges the plan, and the Act model
+carries it out. So the commit credits both, and `sodbreak.llm.authors` builds the lines.
+
+The Plan credit goes to the president alone. Every member voted, and one member merged the
+drafts into the plan the run followed. Crediting all five would name four models whose text
+no commit carries.
+
+One model that ran both stages earns one line rather than two. `authors_for` drops a repeat,
+so a cycle with one model in the mix says so once.
+
+The display name comes from `genai-prices`, which this project already reads for the dollar
+figure. So `anthropic:claude-opus-5-5` becomes `Claude Opus 5.5` with no table of this
+project's own. A model the price table does not hold keeps its raw reference, such as
+`deepseek-v3`. A raw reference is plain rather than pretty, and it is never wrong.
+
+The address comes from a short provider table in the same module. A provider sits in that
+table only when the domain is certain. Everything else gets `noreply@<provider>.invalid`.
+RFC 2606 reserves `.invalid`, so that address resolves nowhere. Two cases land there on
+purpose. A gateway such as `litellm` is not a vendor, so no domain is correct for it. And a
+provider the table has never heard of gets an honest answer rather than a guessed domain.
+
+No address here belongs to a person, and no forge maps one to a user. The trailer is a label
+a reader reads, not a mailbox. The committer stays `sodbreak`, because platform code wrote
+the commit.
+
+A run against `TestModel` writes no credit at all. The test model makes no call and writes
+no code, so crediting it would be a false claim.
 
 `WorkspaceManager.commit` also disables the target repository's git hooks for that one call.
 A cloned repository's own `pre-commit` hook would otherwise run inside the loop, and a

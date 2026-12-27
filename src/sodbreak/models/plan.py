@@ -7,6 +7,10 @@ one plan.
 A step names the targets it advances. That naming is what makes the audit trail join up. A
 reviewer reading a diff can find the plan step that asked for it, the target it advances,
 and the council verdict that motivated it. The commit trailer carries both ids.
+
+:attr:`Plan.president_model` carries one more piece of that trail. It names the model that
+merged the drafts, and the commit trailer credits it as a co-author. See
+:mod:`sodbreak.llm.authors`.
 """
 
 from __future__ import annotations
@@ -80,6 +84,13 @@ class Plan(BaseModel):
     steps: list[PlanStep] = Field(default_factory=list)
     rationale: str = Field(default="", description="Why this plan, written by the president.")
     president_id: str | None = None
+    president_model: str = Field(
+        default="",
+        description=(
+            "The model the president ran on, as provider:model. The commit trailer credits "
+            "it as a co-author. Empty when no model wrote the plan."
+        ),
+    )
     work_item_key: str | None = Field(
         default=None,
         description="The Jira issue that supplied the work, when one did.",

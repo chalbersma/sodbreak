@@ -457,6 +457,52 @@ class TestTheCommitMessage:
             "Jira: SOD-412"
         )
 
+    def test_the_co_author_reads_last(self) -> None:
+        """The trace comes first. A credit is the signature at the bottom."""
+        message = commit_message(
+            "feat(api): require auth",
+            targets=["api-authn-authz"],
+            step_ids=["step-3"],
+            work_item_key="SOD-412",
+            co_authors=["Claude Opus 5.5 <noreply@anthropic.com>"],
+        )
+        assert message.splitlines()[-1] == (
+            "Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>"
+        )
+
+    def test_two_models_get_two_lines(self) -> None:
+        """A plan and a run from two models credit both, which is what was asked for."""
+        message = commit_message(
+            "feat: x",
+            co_authors=[
+                "Claude Opus 5.5 <noreply@anthropic.com>",
+                "deepseek-v3 <noreply@fireworks.ai>",
+            ],
+        )
+        assert message == (
+            "feat: x\n\n"
+            "Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\n"
+            "Co-authored-by: deepseek-v3 <noreply@fireworks.ai>"
+        )
+
+    def test_the_co_author_shares_the_trailer_block(self) -> None:
+        """Git reads one block. A blank line above would end the trailers early."""
+        message = commit_message(
+            "feat: x",
+            body="Why.",
+            work_item_key="SOD-1",
+            co_authors=["Claude Opus 5.5 <noreply@anthropic.com>"],
+        )
+        assert "SOD-1\nCo-authored-by:" in message
+
+    def test_no_co_author_adds_no_line(self) -> None:
+        """A test run credits nobody, so the message has to read the same as before."""
+        assert commit_message("feat: x", work_item_key="SOD-1") == "feat: x\n\nJira: SOD-1"
+
+    def test_a_blank_co_author_is_dropped(self) -> None:
+        """An empty credit would read as a line git cannot parse."""
+        assert commit_message("feat: x", co_authors=["", "   "]) == "feat: x"
+
     def test_the_trailers_round_trip_through_the_commit_model(self) -> None:
         """The message and the parser have to agree, or the audit trail breaks."""
         message = commit_message(
@@ -566,6 +612,39 @@ class TestCommitting:
         assert commit.trailer("Plan-Step") == "step-2"
         assert commit.trailer("Jira") == "SOD-412"
 
+    def test_both_co_authors_survive_the_round_trip(self, manager: WorkspaceManager) -> None:
+        """Git has to hand back two lines for one name, or the credit is lost."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        (workspace.path / "api.py").write_text("x = 1\n", encoding="utf-8")
+        manager.commit(
+            workspace,
+            commit_message(
+                "feat(api): require auth",
+                work_item_key="SOD-412",
+                co_authors=[
+                    "Claude Opus 5.5 <noreply@anthropic.com>",
+                    "deepseek-v3 <noreply@fireworks.ai>",
+                ],
+            ),
+        )
+        commit = manager.commits(workspace)[0]
+        assert commit.trailers("Co-authored-by") == [
+            "Claude Opus 5.5 <noreply@anthropic.com>",
+            "deepseek-v3 <noreply@fireworks.ai>",
+        ]
+
+    def test_the_committer_is_sodbreak_and_not_the_model(self, manager: WorkspaceManager) -> None:
+        """A co-author is a credit. The author stays the worker that ran the commit."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        (workspace.path / "api.py").write_text("x = 1\n", encoding="utf-8")
+        manager.commit(
+            workspace,
+            commit_message("feat: x", co_authors=["Claude Opus 5.5 <noreply@anthropic.com>"]),
+        )
+        assert git("log", "-1", "--format=%an <%ae>", cwd=workspace.path) == (
+            "sodbreak <sodbreak@sodbreak.invalid>"
+        )
+
     def test_the_scratch_directory_stays_out(self, manager: WorkspaceManager) -> None:
         """The harness writes scratch inside the working tree, and it is not the plan."""
         workspace = manager.add("SOD-1", "sodbreak/sod-1")
@@ -617,6 +696,26 @@ class TestTheCommitModel:
         """A rebase or an amend can leave two. The last one is the current one."""
         body = "Jira: SOD-1\nJira: SOD-2"
         assert Commit(sha="0123456", body=body).trailer("Jira") == "SOD-2"
+
+    def test_every_co_author_reads_back(self) -> None:
+        """Two models can write one commit, so one value per name is not enough."""
+        body = (
+            "Jira: SOD-1\n"
+            "Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\n"
+            "Co-authored-by: deepseek-v3 <noreply@fireworks.ai>"
+        )
+        assert Commit(sha="0123456", body=body).trailers("Co-authored-by") == [
+            "Claude Opus 5.5 <noreply@anthropic.com>",
+            "deepseek-v3 <noreply@fireworks.ai>",
+        ]
+
+    def test_the_plural_reader_keeps_message_order(self) -> None:
+        """The plan ran first, so the president has to read first."""
+        body = "Jira: SOD-1\nJira: SOD-2"
+        assert Commit(sha="0123456", body=body).trailers("Jira") == ["SOD-1", "SOD-2"]
+
+    def test_an_absent_trailer_reads_as_an_empty_list(self) -> None:
+        assert Commit(sha="0123456", body="no trailers here").trailers("Jira") == []
 
 
 @requires_git

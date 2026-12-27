@@ -172,17 +172,38 @@ class Commit(BaseModel):
     def trailer(self, name: str) -> str | None:
         """Read one commit message trailer.
 
-        ``Advances``, ``Plan-Step``, and ``Jira`` are the three the loop writes. Reading
-        them back is how a cycle record joins up with a diff a person is looking at.
+        ``Advances``, ``Plan-Step``, and ``Jira`` each appear once, so one value answers
+        for them. Reading them back is how a cycle record joins up with a diff a person is
+        looking at.
+
+        ``Co-authored-by`` can appear twice, because a plan and a run can come from two
+        models. Use :meth:`trailers` for that one. This method returns the last value and
+        hides the rest.
 
         :param name: The trailer name, without the colon.
-        :returns: The value, or None when the message carries no such trailer.
+        :returns: The last value, or None when the message carries no such trailer.
         """
         prefix = f"{name}:"
         for line in reversed(self.body.splitlines()):
             if line.startswith(prefix):
                 return line[len(prefix) :].strip()
         return None
+
+    def trailers(self, name: str) -> list[str]:
+        """Read every value one trailer name carries.
+
+        ``Co-authored-by`` is the reason this exists. The Plan stage and the Act stage can
+        run two different models, and each one earns its own line.
+
+        :param name: The trailer name, without the colon.
+        :returns: Every value, in message order. An absent trailer returns an empty list.
+        """
+        prefix = f"{name}:"
+        return [
+            line[len(prefix) :].strip()
+            for line in self.body.splitlines()
+            if line.startswith(prefix)
+        ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,13 +271,14 @@ def commit_message(
     targets: Sequence[str] = (),
     step_ids: Sequence[str] = (),
     work_item_key: str = "",
+    co_authors: Sequence[str] = (),
 ) -> str:
     """Build one conventional commit message, with the trace in the trailers.
 
     The format is required rather than suggested. A reviewer who reads a diff finds the
-    plan step that asked for it, the target it advances, and the issue that paid for it.
-    That is only true when every commit carries the same three trailers, so platform code
-    builds the message instead of the model.
+    plan step that asked for it, the target it advances, the issue that paid for it, and
+    the model that wrote it. That is only true when every commit carries the same
+    trailers, so platform code builds the message instead of the model.
 
     ::
 
@@ -265,12 +287,19 @@ def commit_message(
         Advances: api-authn-authz, owasp-a01-access-control
         Plan-Step: step-3, step-4
         Jira: SOD-412
+        Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+        Co-authored-by: deepseek-v3 <noreply@fireworks.ai>
+
+    This function writes the ``Co-authored-by`` values it receives and reads none of them.
+    :func:`sodbreak.llm.authors.authors_for` builds them, and it drops a repeat. So two
+    stages that ran one model get one line here.
 
     :param subject: The conventional commit subject line.
     :param body: The explanation, as one or more paragraphs.
     :param targets: The target ids this commit advances.
     :param step_ids: The plan steps this commit carries out.
     :param work_item_key: The Jira issue key.
+    :param co_authors: One ``name <address>`` value per model that wrote the change.
     :raises GitError: The subject is empty.
     :returns: The message, with no trailing newline.
     """
@@ -287,6 +316,7 @@ def commit_message(
         trailers.append(f"Plan-Step: {', '.join(step_ids)}")
     if work_item_key:
         trailers.append(f"Jira: {work_item_key}")
+    trailers.extend(f"Co-authored-by: {author}" for author in co_authors if author.strip())
     if trailers:
         blocks.append("\n".join(trailers))
     return "\n\n".join(blocks)
