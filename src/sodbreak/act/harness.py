@@ -203,15 +203,61 @@ def _step_text(step: PlanStep, index: int) -> str:
     return "\n".join(lines)
 
 
-def act_prompt(request: ActRequest) -> str:
+def shell_rules(settings: Settings) -> str:
+    """State the shell rules the agent would otherwise discover by trial.
+
+    A prompt cannot change what the tools allow, so this changes nothing about the gate. It
+    changes what the model knows before it writes a command, and that is a different thing.
+
+    One observed failure is the reason. The agent wrote ``which python3``, then
+    ``command -v python3``, then ``ls /work/.venv/bin || echo no-venv``. Three consecutive
+    refusals exhausted ``retries`` and raised, so the run ended while the agent was still
+    working out which commands exist. Nothing had told it, and no amount of retries fixes a
+    model that has to guess.
+
+    The operator rule matters more than the command rule. A refused command is obvious from
+    its name. A refused operator is not, because ``git status && git log`` looks like one
+    ordinary command to anybody who writes shell.
+
+    :param settings: The resolved settings, for the two lists the harness enforces.
+    :returns: A markdown section for :func:`act_prompt`.
+    """
+    act = settings.act
+    allowed = ", ".join(f"`{name}`" for name in act.allowed_commands)
+    denied = ", ".join(f"`{operator}`" for operator in act.denied_operators)
+    return "\n".join(
+        [
+            "## What the shell accepts",
+            "",
+            f"The `shell` tool runs these commands and no others: {allowed}.",
+            "",
+            f"It refuses a command holding any of these: {denied}. So write one command per "
+            "call. Do not chain with `&&`, pipe with `|`, or redirect with `>`.",
+            "",
+            "Use the `grep`, `list_files`, and `read_file` tools to search, list, and read. "
+            "They are faster than the shell and they never get refused.",
+            "",
+            "Run this repository's own tools through `uv run`, such as `uv run pytest` and "
+            "`uv run ruff check`. A bare `pytest` or `ruff` is not on PATH, because the "
+            "version this repository locked is the one that counts.",
+        ]
+    )
+
+
+def act_prompt(request: ActRequest, rules: str | None = None) -> str:
     """Build the prompt one Act run reads.
 
-    The prompt carries the plan and the target guidance. It does not carry the capability
-    list, because a prompt cannot change what the tools allow. It also does not carry a
-    commit format, because :func:`~sodbreak.forges.workspace.commit_message` writes the
-    commit rather than the model.
+    The prompt carries the plan and the target guidance. It does not carry a commit format,
+    because :func:`~sodbreak.forges.workspace.commit_message` writes the commit rather than
+    the model.
+
+    It does carry the shell rules, when a caller passes them. See :func:`shell_rules` for
+    why. The rules sit near the top, before the plan, because the model reads them before
+    it writes its first command.
 
     :param request: The run.
+    :param rules: The shell rules, from :func:`shell_rules`. ``None`` leaves them out, which
+        is what a caller with no settings gets.
     :raises ActError: The request names a step the plan does not hold.
     :returns: The prompt text.
     """
@@ -222,6 +268,8 @@ def act_prompt(request: ActRequest) -> str:
         f"You work in a git worktree on branch `{request.branch or 'the current branch'}`. "
         f"Leave your change uncommitted. sodbreak commits it after you stop.",
     ]
+    if rules:
+        lines += ["", rules]
     if request.work_item_key:
         lines += ["", f"Jira issue: {request.work_item_key}"]
     if request.plan.rationale:
@@ -260,6 +308,20 @@ def sandbox_capability(settings: Settings, root: Path) -> tuple[Any, str]:
     ``docker_args``. That is the documented route, and the documentation gives this exact
     form.
 
+    The mirror needs a mount of its own, and this is not obvious. ``root`` is a
+    ``git worktree``, so its ``.git`` is a file rather than a directory, and the file holds
+    an absolute host path to the bare mirror. A sandbox that mounts the working tree alone
+    cannot resolve that path, and every git command answers ``not a git repository``. One
+    observed run worked that way. The agent could not read a diff or a log, so it read the
+    tree with ``read_file`` and ``grep`` instead, spent 95% of its token allowance on that,
+    and finished one plan step out of seven.
+
+    So the mirror mounts at its own host path, which is the path the pointer names. It
+    mounts read only, because the agent never has to write there. :meth:`WorkspaceManager
+    .commit` runs in the worker rather than in the sandbox, so the shared object store takes
+    its writes from outside. Every worktree of one repository shares that store, and a read
+    only mount stops one issue from corrupting the mirror that the others read.
+
     :param settings: The resolved settings.
     :param root: The working tree on the host.
     :raises SandboxUnavailableError: The Kubernetes extra is not installed.
@@ -290,14 +352,52 @@ def sandbox_capability(settings: Settings, root: Path) -> tuple[Any, str]:
 
     from pydantic_ai_harness import DockerContainer
 
+    mounts = ["--volume", f"{root}:{act.working_dir}"]
+    mirror = mirror_path(root)
+    if mirror is not None:
+        mounts += ["--volume", f"{mirror}:{mirror}:ro"]
+
     return (
         DockerContainer(
             image=act.container_image,
             working_dir=act.working_dir,
-            docker_args=["--volume", f"{root}:{act.working_dir}"],
+            docker_args=mounts,
         ),
         act.working_dir,
     )
+
+
+def mirror_path(root: Path) -> Path | None:
+    """Find the bare mirror that backs a worktree, for :func:`sandbox_capability`.
+
+    A ``git worktree`` carries a ``.git`` file rather than a ``.git`` directory, and the
+    file reads ``gitdir: <mirror>/worktrees/<name>``. That is an absolute host path, so a
+    sandbox has to mount the mirror for any git command to work. See
+    :func:`sandbox_capability` for what happens when it does not.
+
+    The ``commondir`` file inside the gitdir names the mirror, as a path relative to the
+    gitdir. git writes it for every worktree, and reading it beats assuming the layout. The
+    fallback climbs two levels, which is the same answer for every layout git writes today.
+
+    :param root: The working tree on the host.
+    :returns: The mirror, or ``None`` when ``root`` is an ordinary clone. An ordinary clone
+        keeps its objects in its own ``.git`` directory, which the working tree mount
+        already covers.
+    """
+    pointer = root / ".git"
+    if not pointer.is_file():
+        return None
+
+    text = pointer.read_text(encoding="utf-8").strip()
+    _, _, target = text.partition("gitdir:")
+    if not target.strip():
+        return None
+
+    gitdir = Path(target.strip())
+    common = gitdir / "commondir"
+    if common.is_file():
+        return (gitdir / common.read_text(encoding="utf-8").strip()).resolve()
+    return gitdir.parent.parent
 
 
 def build_capabilities(
@@ -447,8 +547,8 @@ def _tool_attempts(messages: list[Any], limit: int = ATTEMPT_CHARS) -> list[dict
 
     :func:`_tool_calls` records tool names alone, which is enough for a run that reported.
     A run that raised needs the arguments and the refusal text, because the refusal says
-    what the model did wrong. Cycle ``cy-20261226T213824-454366`` failed on a refused
-    ``shell`` call and recorded one sentence, so nobody could tell which command it was.
+    what the model did wrong. One observed run failed on a refused ``shell`` call and
+    recorded one sentence, so nobody could tell which command it was.
 
     An outcome carries the same ``tool_call_id`` as its call. So this walks every message
     once, keys each call by that id, and attaches the outcome when it appears. A call with
@@ -490,6 +590,41 @@ def _tool_attempts(messages: list[Any], limit: int = ATTEMPT_CHARS) -> list[dict
                     attempt["refused"] = getattr(part, "retry", None) is not None or isinstance(
                         part, RetryPromptPart
                     )
+    return attempts
+
+
+def _record_attempts(
+    cycle_id: str,
+    events: list[ActEvent],
+    messages: list[Any],
+) -> list[dict[str, Any]]:
+    """Write the ``attempts`` event, and warn about every refused call.
+
+    Every Act run needs this, not only a run that raised. One observed run reported one plan
+    step out of seven and recorded tool names alone, so the record could not say which
+    command failed. Reproducing it by hand was the only way to read it. A run that reports a
+    failed step is the common failure, so it is the one that most needs the account.
+
+    :param cycle_id: The cycle, for the warning.
+    :param events: The transcript so far. This appends to it.
+    :param messages: Every message the run exchanged.
+    :returns: The attempts, so a caller can count them.
+    """
+    attempts = _tool_attempts(messages)
+    if not attempts:
+        return attempts
+
+    # Before the `tools` event, so the transcript reads in time order. A reader wants the
+    # attempts first and the verdict last.
+    events.append(ActEvent(type="attempts", at=_now(), payload={"calls": attempts}))
+    refused = [one["tool"] for one in attempts if one["refused"]]
+    if refused:
+        LOGGER.warning(
+            "the Act run for cycle %s had %d refused tool call(s): %s",
+            cycle_id,
+            len(refused),
+            ", ".join(sorted(set(refused))),
+        )
     return attempts
 
 
@@ -543,10 +678,9 @@ class HarnessExecutor:
             outside ``act.allowed_commands`` gets refused, and so does one holding an
             operator in ``act.denied_operators``, such as ``&&`` or ``>``. A model that
             writes ``cd src && pytest`` learns from the refusal and writes two commands
-            instead. At 1 the second refusal ended the whole run with no commit, which
-            cycle ``cy-20261226T213824-454366`` did after zero tool calls. 3 gives the
-            model room to learn the shape of the allowlist. ``ToolBudgets`` and
-            ``DetectLoops`` still bound a model that never learns.
+            instead. At 1 the second refusal ended the whole run with no commit, after zero
+            tool calls. 3 gives the model room to learn the shape of the allowlist.
+            ``ToolBudgets`` and ``DetectLoops`` still bound a model that never learns.
         """
         self.settings = settings
         self.registry = registry
@@ -636,12 +770,15 @@ class HarnessExecutor:
         # `capture_run_messages` fills this list as the run proceeds, so it holds the
         # messages even when the run raises. `result.all_messages()` is unreachable on
         # that path, because there is no result. Without the capture a failed Act run
-        # records one sentence, and the sentence names the tool and never the command.
-        # Cycle cy-20261226T213824-454366 failed on a refused `shell` call that way, and
-        # reading the logs could not tell anybody which command it refused.
+        # records one sentence, and the sentence names the tool and never the command. One
+        # observed run failed on a refused `shell` call that way, and reading the logs
+        # could not tell anybody which command it refused.
         with capture_run_messages() as captured:
             try:
-                result = await agent.run(act_prompt(request), usage_limits=request.limits)
+                result = await agent.run(
+                    act_prompt(request, rules=shell_rules(self.settings)),
+                    usage_limits=request.limits,
+                )
             except UsageLimitExceeded as exc:
                 LOGGER.warning(
                     "the Act run for cycle %s stopped on a limit: %s", request.cycle_id, exc
@@ -659,6 +796,7 @@ class HarnessExecutor:
         usage = usage_from_run(result, model=model, seconds=elapsed)
         messages = list(result.all_messages())
         calls = _tool_calls(messages)
+        _record_attempts(request.cycle_id, events, messages)
         events.append(ActEvent(type="tools", at=_now(), payload={"calls": calls}))
 
         output = result.output
@@ -740,19 +878,7 @@ class HarnessExecutor:
             with no capture gets.
         :returns: The result.
         """
-        attempts = _tool_attempts(captured) if captured else []
-        if attempts:
-            # Before the `tools` event, so the transcript reads in time order. A reader
-            # wants the attempts first and the verdict last.
-            events.append(ActEvent(type="attempts", at=_now(), payload={"calls": attempts}))
-            refused = [one["tool"] for one in attempts if one["refused"]]
-            if refused:
-                LOGGER.warning(
-                    "the Act run for cycle %s had %d refused tool call(s): %s",
-                    request.cycle_id,
-                    len(refused),
-                    ", ".join(sorted(set(refused))),
-                )
+        attempts = _record_attempts(request.cycle_id, events, captured or [])
         events.append(
             ActEvent(
                 type="stopped",

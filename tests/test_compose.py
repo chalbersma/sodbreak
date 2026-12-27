@@ -38,6 +38,16 @@ SERVICES = ("dynamodb", "seaweedfs", "storage-init", "web", "worker", "sandbox")
 #: copy in the sandbox image would shadow the version the target repository locked.
 FROM_TARGET_REPO = frozenset({"pytest", "ruff"})
 
+#: The read only commands the Debian base already carries. coreutils supplies the first five,
+#: debianutils supplies ``which``, and ``grep`` is its own package. Every Debian image holds
+#: all three, because each one is Required priority. So the Dockerfile installs none of them,
+#: and `make sandbox-shell` confirmed each one resolves under ``/usr/bin``.
+#:
+#: This list only ever reads. ``find``, ``xargs``, ``sed``, and ``awk`` sit in the same
+#: packages and stay off the allowlist, because each one runs another program and the harness
+#: gate reads the first token alone.
+FROM_BASE_IMAGE = frozenset({"ls", "cat", "head", "tail", "wc", "which", "grep"})
+
 #: The services that reach the stores through boto3.
 CLIENTS = ("storage-init", "web", "worker")
 
@@ -519,7 +529,7 @@ class TestTheActSandbox:
     named six commands and `container_image` was `python:3.14-slim-trixie`, which provided one.
     The agent wrote a correct change, could not run `pytest`, `ruff`, or `git diff --check`,
     and reported two of three plan steps as failed. The pull request was real and the Act stage
-    said FAILED. Cycle cy-20261226T115923-26d7c1 is that run.
+    said FAILED.
     """
 
     @pytest.fixture
@@ -567,8 +577,9 @@ class TestTheActSandbox:
         to run the tests, and the stage reports FAILED next to a real pull request. Nothing in
         a log names the missing binary, because the agent reports it in prose.
 
-        Three sources are legitimate. mise installs some, apt installs what mise does not
-        package, and the target repository supplies the rest through `uv run`.
+        Four sources are legitimate. mise installs some, apt installs what mise does not
+        package, the Debian base already carries the read only commands, and the target
+        repository supplies the rest through `uv run`.
         """
         sandbox = stage(dockerfile, "sandbox") + stage(dockerfile, "tools")
         apt = re.search(r"apt-get install[^&]*", sandbox)
@@ -578,10 +589,12 @@ class TestTheActSandbox:
                 "mise": command in mise_tools,
                 "apt": command in apt.group(0).split(),
                 "target repo": command in FROM_TARGET_REPO,
+                "base image": command in FROM_BASE_IMAGE,
             }
             assert any(sources.values()), (
                 f"the allowlist names {command!r} and no image installs it. Add it to "
-                f"mise.sandbox.toml, or to the apt line, or to FROM_TARGET_REPO"
+                f"mise.sandbox.toml, or to the apt line, or to FROM_TARGET_REPO, or to "
+                f"FROM_BASE_IMAGE"
             )
 
     def test_the_sandbox_loads_the_overlay(self, dockerfile: str) -> None:

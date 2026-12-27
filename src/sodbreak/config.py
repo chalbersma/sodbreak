@@ -348,7 +348,7 @@ class WorkerSettings(BaseModel):
 
 
 class ActSettings(BaseModel):
-    """The Act stage sandbox, its command allowlist, and its operator denylist.
+    r"""The Act stage sandbox, its command allowlist, and its operator denylist.
 
     :attr:`allowed_commands` matches the first token of a command and nothing else. The
     harness reads ``shlex.split(command)[0]`` and compares that one word. It does not
@@ -359,11 +359,34 @@ class ActSettings(BaseModel):
     Two layers remain porous even so. ``python`` and ``make`` run whatever a file tells
     them to, and the agent can write that file. So the allowlist stops an accident, and
     the container sandbox is the boundary.
+
+    The default list holds two groups. The first group builds and tests. The second group
+    reads and never writes, and it is there because the agent reaches for it to orient
+    itself. A refusal costs a retry, and one observed run ended after three consecutive
+    refusals of ``which``, ``command -v``, and ``ls``.
+
+    ``find``, ``xargs``, ``sed``, and ``awk`` stay out. Each one runs another program, and
+    the gate reads the first token alone, so ``find . -exec rm {} \;`` would pass on the
+    word ``find``. Every name in the second group only ever reads.
     """
 
     sandbox: Sandbox = Sandbox.DOCKER
     allowed_commands: list[str] = Field(
-        default_factory=lambda: ["git", "python", "uv", "pytest", "ruff", "make"]
+        default_factory=lambda: [
+            "git",
+            "python",
+            "uv",
+            "pytest",
+            "ruff",
+            "make",
+            "ls",
+            "cat",
+            "head",
+            "tail",
+            "wc",
+            "which",
+            "grep",
+        ]
     )
     denied_operators: list[str] = Field(
         default_factory=lambda: [";", "&&", "||", "|", "&", "$(", "`", ">", "<"],

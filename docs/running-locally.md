@@ -228,8 +228,16 @@ it at your terminal. Never paste it into an issue, a chat, or a log.
 **The first start takes about a minute.** SeaweedFS runs four components in one container: a
 master, a volume server, a filer, and the S3 gateway. The gateway logs `wait to connect to
 filer` until the master elects itself leader, which takes about 40 seconds. `storage-init`
-retries for 80 seconds, so it covers this. A log line that repeats during that window is the
-normal start, not a failure.
+retries 40 times, and it bounds each attempt at 20 seconds, so it covers this with room to
+spare. A start here reaches `storage ready after attempt 9`.
+
+Every attempt before that one prints a `botocore.exceptions.EndpointConnectionError`
+traceback against `http://seaweedfs:8333`, followed by `waiting for the stores, attempt
+<n>`. That traceback is the normal start, not a failure. Read the last line instead. The
+service exits 0 on success, and `web` and `worker` wait on
+`service_completed_successfully`, so neither starts against a store that never answered.
+`blobs_created: false` and `records_created: false` in the final JSON mean the bucket and
+the table already existed, which is what a second start reports.
 
 **A changed AWS key appears to empty the database.** DynamoDB Local names its database file
 after the access key and the region unless it runs with `-sharedDb`. The compose file passes

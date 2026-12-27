@@ -38,9 +38,11 @@ from sodbreak.act.harness import (
     StepReport,
     act_prompt,
     build_capabilities,
+    mirror_path,
     outcomes_for,
     questions_for,
     sandbox_capability,
+    shell_rules,
 )
 from sodbreak.act.protocol import (
     ActError,
@@ -84,6 +86,29 @@ def plan_for() -> Plan:
             ),
         ],
     )
+
+
+def make_worktree(tmp_path: Path, *, commondir: bool = True) -> tuple[Path, Path]:
+    """Build the file layout `git worktree add` writes, with no git binary.
+
+    Three pieces matter. The working tree holds a `.git` file rather than a directory. The
+    file names the gitdir by absolute path. The gitdir sits under `worktrees/<name>` inside
+    the mirror, and it carries a `commondir` file pointing back at the mirror.
+
+    :param tmp_path: The scratch directory.
+    :param commondir: Write the `commondir` file. ``False`` covers the fallback.
+    :returns: The working tree and the mirror.
+    """
+    mirror = tmp_path / "mirrors" / "repo.git"
+    gitdir = mirror / "worktrees" / "ISS-1"
+    gitdir.mkdir(parents=True)
+    if commondir:
+        (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+
+    root = tmp_path / "worktrees" / "ISS-1"
+    root.mkdir(parents=True)
+    (root / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    return root, mirror
 
 
 @pytest.fixture
@@ -142,8 +167,8 @@ def calling(tool: str, args: dict[str, Any]) -> FunctionModel:
     """Build a model that calls one tool, over and over, and never reports.
 
     The executor holds no capability, so no such tool exists and every call comes back
-    refused. The run then exhausts its retries and raises, which is the failure shape
-    cycle ``cy-20261226T213824-454366`` hit on a refused ``shell`` call.
+    refused. The run then exhausts its retries and raises, which is the failure shape one
+    observed run hit on a refused ``shell`` call.
 
     :param tool: The tool name to call.
     :param args: The arguments to call it with.
@@ -240,6 +265,58 @@ class TestThePrompt:
         with pytest.raises(ActError, match="step-9"):
             act_prompt(act_request)
 
+    def test_the_rules_stay_out_unless_a_caller_passes_them(self, act_request: ActRequest) -> None:
+        """A caller with no settings still builds a prompt."""
+        assert "What the shell accepts" not in act_prompt(act_request)
+
+    def test_the_rules_sit_above_the_plan(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The model reads them before it writes its first command, or they do no work."""
+        text = act_prompt(act_request, rules=shell_rules(settings))
+        assert text.index("What the shell accepts") < text.index("The 2 steps to run")
+
+
+class TestTheShellRules:
+    """The agent cannot follow a rule nobody told it.
+
+    One observed run wrote ``which python3``, then ``command -v python3``, then
+    ``ls /work/.venv/bin || echo no-venv``. Three consecutive refusals exhausted the retries
+    and raised, so the run ended while the agent was still working out which commands exist.
+    Raising the retry count does not fix a model that has to guess.
+    """
+
+    def test_every_allowed_command_appears(self, settings: Settings) -> None:
+        text = shell_rules(settings)
+        for name in settings.act.allowed_commands:
+            assert f"`{name}`" in text
+
+    def test_every_denied_operator_appears(self, settings: Settings) -> None:
+        """A refused operator is the one a shell author never expects.
+
+        `git status && git log` reads as one ordinary command, so the name of the command
+        gives no warning at all.
+        """
+        text = shell_rules(settings)
+        for operator in settings.act.denied_operators:
+            assert f"`{operator}`" in text
+
+    def test_it_names_the_tools_that_never_get_refused(self, settings: Settings) -> None:
+        """The agent reached for `grep` and `ls` while holding tools that do both."""
+        text = shell_rules(settings)
+        assert "`grep`" in text
+        assert "`list_files`" in text
+        assert "`read_file`" in text
+
+    def test_it_says_the_test_tools_run_through_uv(self, settings: Settings) -> None:
+        """The same cycle ran `ruff --version` and got `sh: 1: ruff: not found`."""
+        assert "uv run pytest" in shell_rules(settings)
+
+    def test_it_follows_the_configured_lists(self, settings: Settings) -> None:
+        """A changed allowlist has to change the prompt, or the prompt starts lying."""
+        settings.act.allowed_commands = ["git", "jq"]
+        assert "and no others: `git`, `jq`." in shell_rules(settings)
+
 
 class TestTheSandbox:
     """One setting picks the workspace, and it also picks the path the tools see."""
@@ -272,6 +349,45 @@ class TestTheSandbox:
             f"{tmp_path}:{settings.act.working_dir}",
         ]
 
+    def test_docker_mounts_the_mirror_a_worktree_points_at(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        """Without this the sandbox answers `not a git repository` to every git command.
+
+        A worktree keeps its objects in the mirror, and its `.git` file names that mirror by
+        absolute host path. A mount of the working tree alone leaves the path unresolvable.
+        One observed run worked that way and finished one step out of seven.
+        """
+        root, mirror = make_worktree(tmp_path)
+        capability, _ = sandbox_capability(settings, root)
+        assert list(capability.docker_args) == [
+            "--volume",
+            f"{root}:{settings.act.working_dir}",
+            "--volume",
+            f"{mirror}:{mirror}:ro",
+        ]
+
+    def test_the_mirror_mounts_read_only(self, settings: Settings, tmp_path: Path) -> None:
+        """Every worktree of one repository shares the mirror.
+
+        `WorkspaceManager.commit` runs in the worker, so the agent never writes here. A
+        writable mount would let one issue corrupt the store every other issue reads.
+        """
+        root, mirror = make_worktree(tmp_path)
+        capability, _ = sandbox_capability(settings, root)
+        assert f"{mirror}:{mirror}:ro" in list(capability.docker_args)
+
+    def test_an_ordinary_clone_needs_one_mount_alone(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        """A clone keeps its objects under its own `.git`, which the tree mount covers."""
+        (tmp_path / ".git").mkdir()
+        capability, _ = sandbox_capability(settings, tmp_path)
+        assert list(capability.docker_args) == [
+            "--volume",
+            f"{tmp_path}:{settings.act.working_dir}",
+        ]
+
     def test_docker_carries_the_configured_image(self, settings: Settings, tmp_path: Path) -> None:
         settings.act.container_image = "python:3.14-slim-trixie"
         capability, _ = sandbox_capability(settings, tmp_path)
@@ -284,6 +400,38 @@ class TestTheSandbox:
         settings.act.sandbox = Sandbox.KUBERNETES
         with pytest.raises(SandboxUnavailableError, match=r"sodbreak\[cluster\]"):
             sandbox_capability(settings, tmp_path)
+
+
+class TestFindingTheMirror:
+    """The sandbox mount needs the mirror, and only the worktree knows where it is."""
+
+    def test_it_reads_the_commondir_file(self, tmp_path: Path) -> None:
+        """Git writes `commondir` for every worktree, so reading it beats guessing."""
+        root, mirror = make_worktree(tmp_path)
+        assert mirror_path(root) == mirror.resolve()
+
+    def test_it_climbs_two_levels_without_a_commondir(self, tmp_path: Path) -> None:
+        """The fallback gives the same answer as the file.
+
+        Git has written the gitdir under `worktrees/<name>` inside the mirror for every
+        version that writes one at all.
+        """
+        root, mirror = make_worktree(tmp_path, commondir=False)
+        assert mirror_path(root) == mirror
+
+    def test_an_ordinary_clone_has_no_mirror(self, tmp_path: Path) -> None:
+        """A clone keeps its objects in its own `.git` directory."""
+        (tmp_path / ".git").mkdir()
+        assert mirror_path(tmp_path) is None
+
+    def test_a_tree_with_no_git_entry_has_no_mirror(self, tmp_path: Path) -> None:
+        """`sodbreak cycle run` against a plain directory must not raise here."""
+        assert mirror_path(tmp_path) is None
+
+    def test_a_pointer_with_no_gitdir_line_has_no_mirror(self, tmp_path: Path) -> None:
+        """A truncated or foreign `.git` file reports nothing rather than a bad path."""
+        (tmp_path / ".git").write_text("something else\n", encoding="utf-8")
+        assert mirror_path(tmp_path) is None
 
 
 class TestTheCapabilityList:
@@ -522,7 +670,12 @@ class TestRunning:
         assert brief.type == "brief"
         assert brief.payload["model"] == "test"
         assert brief.payload["steps"] == ["step-1", "step-2"]
-        assert [event.type for event in result.events] == ["brief", "tools", "result"]
+        assert [event.type for event in result.events] == [
+            "brief",
+            "attempts",
+            "tools",
+            "result",
+        ]
 
     async def test_the_usage_comes_back(self, settings: Settings, act_request: ActRequest) -> None:
         result = await executor_with(reporting(ActReport()), settings).run(act_request)
@@ -626,10 +779,10 @@ class TestRunning:
 class TestReadingAFailedRun:
     """A run that raised must still say what the model tried.
 
-    This class exists because of one cycle. ``cy-20261226T213824-454366`` reached Act,
-    made twelve model calls, and failed with ``Tool 'shell' exceeded max retries count of
-    1``. Its transcript held two lines, ``brief`` and ``stopped``, so nothing recorded
-    which command the shell refused. The diagnosis stopped there.
+    This class exists because of one observed run. It reached Act, made twelve model calls,
+    and failed with ``Tool 'shell' exceeded max retries count of 1``. Its transcript held
+    two lines, ``brief`` and ``stopped``, so nothing recorded which command the shell
+    refused. The diagnosis stopped there.
 
     ``result.all_messages()`` cannot help, because a run that raised returns no result.
     ``capture_run_messages`` fills a list as the run proceeds, so the messages survive the
@@ -712,6 +865,26 @@ class TestReadingAFailedRun:
             capabilities=[],
         )
         assert executor.retries == 3
+
+    async def test_a_run_that_reported_also_holds_its_attempts(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """A failed step is the common failure, and it raises nothing.
+
+        One observed run reported one step done and six failed. It never raised, so it took
+        the reporting path, and that path recorded tool names alone.
+        Reproducing the failure by hand was the only way to read it. So both paths write
+        the attempts now.
+        """
+        report = ActReport(
+            summary="ran out of budget",
+            steps=[StepReport(step_id="step-1", done=False, summary="git would not run")],
+        )
+        result = await executor_with(reporting(report), settings).run(act_request)
+        assert result.succeeded is False
+        attempts = next(event for event in result.events if event.type == "attempts")
+        assert attempts.payload["calls"]
+        assert all("tool" in call and "args" in call for call in attempts.payload["calls"])
 
 
 class TestWaitingOnAPerson:

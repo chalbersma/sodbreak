@@ -128,6 +128,36 @@ path. The two paths differ, so `sandbox_capability` returns the one `FileSystem`
 `DockerContainer` exposes no mount parameter, so the bind mount goes through `docker_args`.
 That is the documented route.
 
+### The mirror needs a mount of its own
+
+A sandbox takes two mounts, and the second one is easy to miss. The working tree is a
+`git worktree`, so its `.git` is a file rather than a directory, and the file reads:
+
+```
+gitdir: /host/path/var/mirrors/<forge>/<org>/<repo>.git/worktrees/<KEY>
+```
+
+That path is absolute, and it names the host. A sandbox that mounts the working tree alone
+cannot resolve it, so every git command answers `not a git repository`. The agent then
+cannot read a diff, a log, or a status.
+
+One observed run worked that way. The agent fell back to `read_file` and
+`grep` across the tree, spent 95% of its token allowance on that, and finished one plan step
+out of seven. It diagnosed itself correctly in its own report, which asked the next cycle to
+"fix the git worktree pointer".
+
+So `sandbox_capability` mounts the mirror at its own host path, which is the path the
+pointer names. `mirror_path` finds it by reading the `commondir` file that git writes inside
+every worktree gitdir. An ordinary clone returns `None` and takes one mount, because a clone
+keeps its objects under its own `.git`.
+
+:::{note}
+The mirror mounts **read only**. The agent never writes there, because
+`WorkspaceManager.commit` runs in the worker rather than in the sandbox. Every worktree of
+one repository shares that object store, so a read only mount stops one issue from
+corrupting the mirror that the others read.
+:::
+
 ## The sandbox image
 
 `act.container_image` names the image a sandbox container runs. The default is
@@ -145,20 +175,20 @@ image has to exist on the host daemon rather than inside the worker. The worker 
 ### Every allowed command has to resolve inside it
 
 This is the one rule the image exists to satisfy, and breaking it costs a cycle with no
-clear error. `act.allowed_commands` names six commands. A name that resolves nowhere in the
-image does not stop the run. The agent still writes the change. It then fails every
-acceptance criterion that asks it to run the tests, and the stage reports `FAILED` beside a
-real pull request.
+clear error. A name that resolves nowhere in the image does not stop the run. The agent
+still writes the change. It then fails every acceptance criterion that asks it to run the
+tests, and the stage reports `FAILED` beside a real pull request.
 
-That happened. The default used to be `python:3.14-slim-trixie`, which supplies one of the
-six. Cycle `cy-20261226T115923-26d7c1` is that failure on the record.
+That happened. The default used to be `python:3.14-slim-trixie`, which supplied one name on
+the list.
 
-Three sources fill the list, and each one is deliberate.
+Four sources fill the list, and each one is deliberate.
 
 | Command | Source | Why |
 | --- | --- | --- |
 | `python`, `uv` | `mise.toml` | the platform runs the same versions |
 | `git`, `make` | apt, in the `tools` stage | mise packages neither |
+| `ls`, `cat`, `head`, `tail`, `wc`, `which`, `grep` | the Debian base | already there |
 | `pytest`, `ruff` | the target repository, through `uv run` | see below |
 
 `pytest` and `ruff` stay out of the image on purpose. A developer on a uv project runs
@@ -235,18 +265,53 @@ commands instead.
 
 The retry count decides whether it gets that turn. `HarnessExecutor` sets `retries=3`. At 1
 the second refusal raised `UnexpectedModelBehavior` and ended the cycle with no commit,
-which cycle `cy-20261226T213824-454366` did after zero tool calls. `ToolBudgets` and
-`DetectLoops` still bound a model that never learns, so a higher retry count costs a few
-turns rather than an unbounded run.
+after zero tool calls. `ToolBudgets` and `DetectLoops` still bound a model that never
+learns, so a higher retry count costs a few turns rather than an unbounded run.
 
-### Reading a run that raised
+### The prompt names the rules, so the agent stops guessing
+
+A retry count buys a model turns. It does not tell the model anything. So a model with no
+knowledge of the gate spends every turn discovering it, and then the run ends.
+
+One observed run did exactly that. It wrote `which python3`, then
+`command -v python3`, then `ls /work/.venv/bin || echo no-venv`. Three consecutive refusals
+exhausted `retries=3` and raised, so the run stopped while the agent was still working out
+which commands exist.
+
+So `shell_rules` writes the gate into the prompt, and `act_prompt` puts that section above
+the plan. It names four things.
+
+1. Every command in `act.allowed_commands`, by name.
+2. Every operator in `act.denied_operators`, with the instruction to write one command per
+   call.
+3. The `grep`, `list_files`, and `read_file` tools, which search, list, and read without
+   touching the shell gate at all.
+4. That `pytest` and `ruff` run through `uv run`. The same cycle ran `ruff --version` and
+   got `sh: 1: ruff: not found`.
+
+The operator rule matters more than the command rule. A refused command is obvious from its
+name. A refused operator is not, because `git status && git log` reads as one ordinary
+command to anybody who writes shell.
+
+This changes nothing about what the tools allow. A prompt is not a boundary, and the gate
+still refuses whatever it refused before. It changes what the model knows before it writes
+its first command, which is a different thing.
+
+The allowlist grew for the same reason. It now carries a second group, `ls`, `cat`, `head`,
+`tail`, `wc`, `which`, and `grep`, which the agent reaches for to orient itself. Every one
+of those only reads. `find`, `xargs`, `sed`, and `awk` stay out, because each one runs
+another program, and the gate reads the first token alone. `find . -exec rm {} \;` would
+pass the allowlist on the word `find`.
+
+### Reading a run that failed
 
 A raised run returns no result, so `result.all_messages()` is unreachable. The transcript
 would then hold `brief` and `stopped` and nothing else, and the stop detail names the tool
 without naming the command. That is what made the cycle above hard to diagnose.
 
 So the run happens inside `capture_run_messages()`, which fills a list as the run proceeds.
-The failure path pairs each tool call with its outcome and writes an `attempts` event.
+`_record_attempts` then pairs each tool call with its outcome and writes an `attempts`
+event.
 
 | Field | Holds |
 | --- | --- |
@@ -254,6 +319,11 @@ The failure path pairs each tool call with its outcome and writes an `attempts` 
 | `args` | What the model passed, cut at `ATTEMPT_CHARS` |
 | `result` | What came back, including the refusal text |
 | `refused` | Whether the tool refused the call |
+
+Every run writes that event, and not only a run that raised. A raise is the rarer failure.
+The common one is a run that reports a failed plan step, which raises nothing at all. One
+observed run failed that way and recorded tool names alone, so reproducing it by hand was
+the only way to read it.
 
 The `stopped` event also carries `tool_calls`, so a reader can tell a model that never
 started from one that tried and got refused every time.
