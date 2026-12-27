@@ -189,6 +189,7 @@ Four sources fill the list, and each one is deliberate.
 | `python`, `uv` | `mise.toml` | the platform runs the same versions |
 | `git`, `make` | apt, in the `tools` stage | mise packages neither |
 | `ls`, `cat`, `head`, `tail`, `wc`, `which`, `grep` | the Debian base | already there |
+| `shellcheck`, `hadolint`, `tflint`, `helm`, `cfn-lint`, `pymarkdown` | `mise.sandbox.toml` | see below |
 | `pytest`, `ruff` | the target repository, through `uv run` | see below |
 
 `pytest` and `ruff` stay out of the image on purpose. A developer on a uv project runs
@@ -197,6 +198,22 @@ repository locked. So the agent runs the target repository's own copy.
 
 `tests/test_compose.py` holds the allowlist and the image together. Adding a name to
 `act.allowed_commands` without adding the tool fails that test.
+
+### The linters, and why the image is the only source for them
+
+The six linters are the one group where the allowlist is not the binding rule. The Act stage
+checks its own work by running a `make` target, and a program that `make` starts is a child
+process rather than a tool call. The harness gate reads the first token of a tool call, so it
+reads `make` and never reads the linter name. One allowlist entry therefore covers every tool
+a target runs, and the allowlist cannot supply one of them. Only the image can.
+
+Each one is in the allowlist anyway. The agent then runs a linter against a single file while
+it iterates, which costs far less than a whole `make lint` across the repository.
+
+Two of the six come through the `pypi:` backend, because neither has a plain mise registry
+entry. That backend carries two consequences worth knowing. The TOML key holds a
+`backend:` prefix, so the key is not the binary name. And `pypi:pymarkdownlnt` installs a
+command named `pymarkdown`, so the key matches neither the binary nor any registry name.
 
 ### What else the image carries
 

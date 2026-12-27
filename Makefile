@@ -36,7 +36,7 @@ tools-deploy: ## Install the cluster tools from mise.deploy.toml (helm, kubectl,
 	MISE_ENV=deploy mise install
 
 .PHONY: tools-sandbox
-tools-sandbox: ## Install the Act sandbox tools from mise.sandbox.toml (ripgrep)
+tools-sandbox: ## Install the Act sandbox tools from mise.sandbox.toml (ripgrep, linters)
 	MISE_ENV=sandbox mise install
 
 .PHONY: tools-lock

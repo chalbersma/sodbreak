@@ -220,8 +220,11 @@ CMD ["sodbreak", "worker", "--text-logs"]
 # Every name in `act.allowed_commands` has to resolve here. The default used to be
 # `python:3.14-slim-trixie`, which provided one of the six. The agent then wrote a correct
 # change, failed to run `pytest`, `ruff`, and `git diff --check`, and reported the plan step
-# as failed. The pull request was real and the stage said FAILED. Cycle
-# cy-20261226T115923-26d7c1 is that failure on the record.
+# as failed. The pull request was real and the stage said FAILED.
+#
+# The image also carries the linters, because the Act stage checks its own work through a
+# `make` target. A program make starts is a child process rather than a tool call, so the
+# harness gate never reads its name and the allowlist cannot supply it. Only this image can.
 #
 # It is not the worker image for two reasons. The worker image puts `/app/.venv/bin` first on
 # PATH, so `uv run pytest` inside another repository could resolve sodbreak's own pytest
@@ -238,10 +241,17 @@ CMD ["sodbreak", "worker", "--text-logs"]
 # ---------------------------------------------------------------------------------------
 FROM tools AS sandbox
 
+# `.mise/locks/` is required, not scratch state. Two linters come from the pypi backend,
+# because neither has a plain registry entry. That backend resolves a dependency tree rather
+# than one release asset, so `mise lock` writes a uv lock file per tool under
+# `.mise/locks/mise.sandbox/`. mise then refuses to install without it and says `dependency
+# sidecar ... No such file or directory`. So the directory is committed and copied, the same
+# way mise.sandbox.lock is. Regenerate both with `make tools-lock`.
 COPY mise.sandbox.toml mise.sandbox.lock ./
+COPY .mise/ ./.mise/
 # MISE_ENV loads mise.toml and mise.sandbox.toml together, so python and uv stay on the
-# version the platform runs and ripgrep arrives on top. The symlink loop repeats the one in
-# `tools`, because the new tool needs a name in /opt/bin too.
+# version the platform runs and ripgrep and the linters arrive on top. The symlink loop repeats
+# the one in `tools`, because each new tool needs a name in /opt/bin too.
 RUN --mount=type=bind,from=mise,source=/usr/local/bin/mise,target=/usr/local/bin/mise \
     --mount=type=cache,target=/mise/cache,sharing=locked \
     MISE_ENV=sandbox mise install \

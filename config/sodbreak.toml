@@ -163,6 +163,12 @@ sandbox = "docker"
 # find, xargs, sed, and awk stay out on purpose. The gate reads the first token alone, so
 # `find . -exec rm {} \;` passes the allowlist on the word find. Each of those four runs
 # another program, which turns a read into an exec. Every name above only ever reads.
+#
+# The third group is the linter set. The Act stage checks its own work through a `make` target
+# rather than through one of these, and a program that make starts is a child process rather
+# than a tool call, so the gate never reads its name. See src/sodbreak/act/checks.py and
+# docs/opinions.md. Each name is here anyway, because the agent runs a linter against one file
+# while it iterates and that costs far less than a whole `make lint`.
 allowed_commands = [
     "git",
     "python",
@@ -177,6 +183,12 @@ allowed_commands = [
     "wc",
     "which",
     "grep",
+    "shellcheck",
+    "hadolint",
+    "tflint",
+    "helm",
+    "cfn-lint",
+    "pymarkdown",
 ]
 # The harness refuses a command that holds any of these substrings. Without them
 # "git status; curl http://elsewhere" passes the allowlist on the first word. The > entry
@@ -185,9 +197,9 @@ denied_operators = [";", "&&", "||", "|", "&", "$(", "`", ">", "<"]
 permissions_mode = "auto"
 shell_timeout = 120.0
 # The `sandbox` target in docker/Dockerfile. Build it with `make sandbox-build`. mise installs
-# python, uv, and ripgrep into it from mise.toml and mise.sandbox.toml, so the agent runs the
-# same versions the platform does. pytest and ruff come from the target repository through
-# `uv run`, which is what a developer on a uv project does.
+# python, uv, ripgrep, and every linter into it from mise.toml and mise.sandbox.toml, so the
+# agent runs the same versions the platform does. pytest and ruff come from the target
+# repository through `uv run`, which is what a developer on a uv project does.
 container_image = "sodbreak-sandbox:local"
 working_dir = "/work"
 # A sub agent bypasses Permissions unless SubAgents receives the shared capabilities.

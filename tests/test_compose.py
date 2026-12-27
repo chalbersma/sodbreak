@@ -48,6 +48,17 @@ FROM_TARGET_REPO = frozenset({"pytest", "ruff"})
 #: gate reads the first token alone.
 FROM_BASE_IMAGE = frozenset({"ls", "cat", "head", "tail", "wc", "which", "grep"})
 
+#: Every mise tool whose key is not the name of the binary it installs. A key carries a package
+#: name, and a package may install a command under another name. The sandbox image symlinks
+#: whatever ``mise bin-paths`` holds, so the binary name is what `allowed_commands` must match.
+#:
+#: Each entry was read off a real install rather than guessed. ``pymarkdownlnt`` is the one that
+#: surprises, because the package installs ``pymarkdown`` and ``pymarkdownlnt`` both.
+TOOL_BINARIES = {
+    "ripgrep": "rg",
+    "pymarkdownlnt": "pymarkdown",
+}
+
 #: The services that reach the stores through boto3.
 CLIENTS = ("storage-init", "web", "worker")
 
@@ -121,18 +132,20 @@ def mise_tools() -> set[str]:
     """Read every tool name mise installs into the sandbox image.
 
     The sandbox stage loads `mise.toml` and `mise.sandbox.toml` together, so this reads both.
-    A registry short name is the binary name for every entry the project uses, except
-    ``ripgrep``, whose binary is ``rg``.
+
+    A key is a package name, and two things can make it differ from the binary name. A key may
+    carry a ``backend:`` prefix when the tool has no plain registry entry, as ``pypi:cfn-lint``
+    does. And a package may install a command under another name, as ``pymarkdownlnt`` does.
+    So this strips the prefix and then reads TOOL_BINARIES.
 
     :returns: The tool names, as binaries.
     """
     names: set[str] = set()
     for name in ("mise.toml", "mise.sandbox.toml"):
         parsed = tomllib.loads((ROOT / name).read_text(encoding="utf-8"))
-        names.update(parsed.get("tools", {}))
-    if "ripgrep" in names:
-        names.remove("ripgrep")
-        names.add("rg")
+        for key in parsed.get("tools", {}):
+            package = key.rpartition(":")[2]
+            names.add(TOOL_BINARIES.get(package, package))
     return names
 
 
@@ -595,6 +608,32 @@ class TestTheActSandbox:
                 f"the allowlist names {command!r} and no image installs it. Add it to "
                 f"mise.sandbox.toml, or to the apt line, or to FROM_TARGET_REPO, or to "
                 f"FROM_BASE_IMAGE"
+            )
+
+    def test_every_alias_names_a_real_tool(self) -> None:
+        """A stale alias hides a missing binary rather than reporting one.
+
+        TOOL_BINARIES rewrites a package name into a command name. An entry for a tool no mise
+        file installs would add that command to the source set for free, so the allowlist check
+        above would pass against an image that carries nothing.
+        """
+        keys: set[str] = set()
+        for name in ("mise.toml", "mise.sandbox.toml"):
+            parsed = tomllib.loads((ROOT / name).read_text(encoding="utf-8"))
+            keys.update(key.rpartition(":")[2] for key in parsed.get("tools", {}))
+        for package in TOOL_BINARIES:
+            assert package in keys, f"TOOL_BINARIES names {package!r} and no mise file pins it"
+
+    def test_the_linters_run_under_make(self, mise_tools: set[str]) -> None:
+        """The Act stage checks its own work with a `make` target, and make needs the binary.
+
+        A program make starts is a child process rather than a tool call, so the harness gate
+        never reads its name. The allowlist therefore cannot supply one of these. Only the
+        image can. See src/sodbreak/act/checks.py.
+        """
+        for command in ("shellcheck", "hadolint", "tflint", "helm", "cfn-lint", "pymarkdown"):
+            assert command in mise_tools, (
+                f"a make target runs {command!r} and mise.sandbox.toml does not install it"
             )
 
     def test_the_sandbox_loads_the_overlay(self, dockerfile: str) -> None:

@@ -9,7 +9,7 @@
 # step: the agent writes the change, fails to verify it, and reports the step as failed.
 # tests/test_compose.py ties the two lists together so this cannot drift again.
 #
-# Four of the six commands come from elsewhere.
+# Four of the allowed commands come from elsewhere.
 #
 # 1. `python` and `uv` come from mise.toml. The sandbox and the platform then run one version
 #    of each, which is the point of loading both files.
@@ -19,8 +19,46 @@
 # `pytest` and `ruff` come from the target repository through `uv run`. That is what a
 # developer on a uv project does, and a pinned copy here would shadow the version the target
 # repository locked.
+#
+# ## Why the linters are here, and not in the allowlist alone
+#
+# The Act stage runs a `make` target to check its own work. See src/sodbreak/act/checks.py and
+# docs/opinions.md. A program that `make` starts is a child process rather than a tool call,
+# so the harness gate never reads its name. So each linter below needs to exist in this image,
+# and it needs no entry in `act.allowed_commands` to run under `make`.
+#
+# Each one is in the allowlist anyway. The agent then runs a linter against one file while it
+# iterates, which costs far less than `make lint` across the whole repository.
 [tools]
 # The harness runs `rg` inside the workspace for its `grep` and `list_files` tools. Without it
 # both fall back to a POSIX command, which drops the ripgrep file type filter and some ignore
 # file rules. The agent reads code with those two tools, so the fallback costs it accuracy.
 ripgrep = "16.0.0"
+
+# The shell linter. `make shellcheck` runs it, and the target library asks for that at
+# maturity 2.
+shellcheck = "0.12.0"
+
+# The Dockerfile linter. `make docker-lint` runs it, at maturity 6.
+hadolint = "2.17.0"
+
+# The Terraform linter. `make tf-lint` runs it, at maturity 6. No sample project here holds
+# Terraform, and the image carries the binary so that one can.
+tflint = "0.66.0"
+
+# The chart linter. `make helm-lint` runs `helm lint` and `helm template`, at maturity 6.
+# mise.deploy.toml pins the same version for `make deploy-local`. Keep the two together.
+helm = "4.3.3"
+
+# The two Python linters use the pypi backend, because neither has a plain registry short name.
+#
+# The backend prefix is part of the TOML key, so the key is not the binary name. The
+# `mise_tools` fixture in tests/test_compose.py strips the prefix before it checks a command
+# against this file.
+#
+# The CloudFormation linter. `make cfn-lint` runs it, at maturity 6.
+"pypi:cfn-lint" = "1.64.0"
+# The markdown linter. `make docs-lint` runs it, at maturity 7. The package is
+# `pymarkdownlnt` and the command it installs is `pymarkdown`, so this is the one entry whose
+# key matches neither the binary nor any registry name.
+"pypi:pymarkdownlnt" = "0.9.43"

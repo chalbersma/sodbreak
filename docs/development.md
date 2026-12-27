@@ -16,20 +16,22 @@ local developer and every Docker image, so the two cannot drift.
 | File | Load with | Supplies |
 | --- | --- | --- |
 | `mise.toml` | always | `uv`, Python 3.14, `gitleaks` |
-| `mise.sandbox.toml` | `MISE_ENV=sandbox` | `ripgrep`, for the Act sandbox image |
+| `mise.sandbox.toml` | `MISE_ENV=sandbox` | `ripgrep` and every linter, for the Act sandbox image |
 | `mise.docs.toml` | `MISE_ENV=docs` | `java`, PlantUML, merman |
 | `mise.deploy.toml` | `MISE_ENV=deploy` | `helm`, `kubectl`, `k3d`, `aws-cli`, `yq` |
 
 Each overlay extends `mise.toml` rather than replacing it. `MISE_ENV=sandbox mise install`
-installs python, uv, gitleaks, and ripgrep together.
+installs python, uv, gitleaks, ripgrep, and the linters together. The Act stage checks its
+own work by running a `make` target inside the sandbox, so every linter that a target may
+run has to exist in that image.
 
 ### Every image reads these files too
 
 `docker/Dockerfile` has one `tools` stage, which runs `mise install` against `mise.toml`.
 The `web`, `worker`, and `sandbox` targets all build on that stage. So `python --version`
 answers the same on your machine and in a container, and a version bump is one edit in one
-file. The `sandbox` target loads `mise.sandbox.toml` on top, which is where its `ripgrep`
-comes from. See [the Act stage](act.md) for what that image is.
+file. The `sandbox` target loads `mise.sandbox.toml` on top, which is where its `ripgrep` and
+its linters come from. See [the Act stage](act.md) for what that image is.
 
 The images use no mise shim. A shim resolves its version from the config file it finds by
 walking up from the current directory, and two of these images run somewhere else. The
@@ -55,9 +57,16 @@ $ make tools-lock
 | Config | Lock file |
 | --- | --- |
 | `mise.toml` | `mise.lock` |
-| `mise.sandbox.toml` | `mise.sandbox.lock` |
+| `mise.sandbox.toml` | `mise.sandbox.lock`, plus `.mise/locks/` |
 | `mise.docs.toml` | `mise.docs.lock` |
 | `mise.deploy.toml` | `mise.deploy.lock` |
+
+`.mise/locks/` needs a note, because it looks like scratch state and is not. Two sandbox
+linters come from the `pypi:` backend, which resolves a dependency tree rather than one
+release asset. mise writes a uv lock file per tool under `.mise/locks/mise.sandbox/`, and it
+then refuses to install without one. The message reads `dependency sidecar ... No such file
+or directory`. So the directory is committed, and `docker/Dockerfile` copies it into the
+sandbox stage. Commit whatever `make tools-lock` writes there.
 
 `min_version` in `mise.toml` pins mise itself, because mise is the installer rather than an
 installed tool. The Dockerfile names the matching image tag, and `tests/test_compose.py`
