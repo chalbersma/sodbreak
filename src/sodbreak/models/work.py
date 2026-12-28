@@ -1,32 +1,64 @@
 """A Jira issue, its lease, and a question for a human.
 
-Jira supplies the work. A JQL query from configuration selects it, because the queue is a
-filter over an existing board. A project that marks work ready with a label needs a
-different query than one that uses a status.
+Jira supplies the work. One epic selects it, because a project owns one Jira project and one
+epic. Every unfinished issue under that epic is work for sodbreak, and
+:func:`~sodbreak.jira.queries.epic_queue` composes the query.
 
 A lease stops two workers from claiming one issue. The lease carries a timeout, so a
 crashed worker releases its issue rather than holding it forever.
 
+A start delay holds a new issue back. :meth:`WorkItem.is_held` runs the clock from the time
+Jira created the issue, which Jira never moves, so an edit does not extend the wait. It is a
+separate question from :meth:`WorkItem.is_claimable`, which answers about the lease alone.
+
 A question is how the loop reaches a person. Two things raise one. The loop may need an
 answer it cannot derive, and the Act stage may hit an approval gate. Both land in one queue,
 so a human reads one list rather than two.
+
+A summary is how the loop reports back. One :class:`IssueSummary` covers one ISO week of
+delivered work on one issue, and it holds one :class:`CycleNote` per successful cycle. The
+record is the whole input to the Jira comment, so the comment never reads a cycle again.
+
+A :class:`FrameworkTicket` runs the other direction. The maturity framework cannot ask for
+work, because a cycle starts only when the queue hands the worker an issue. So sodbreak
+drafts an issue for a failing target, and the ticket record tracks that draft from
+:attr:`TicketState.DRAFT` to a filed Jira key. The issue then enters the same queue as any
+other issue, and one planner path serves both sources.
+
+:var SECONDS_PER_DAY: How many seconds one day holds. The refile window counts in days.
 """
 
 from __future__ import annotations
 
 import enum
-from datetime import datetime, timedelta
+from collections import defaultdict
+from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
 __all__ = [
+    "DONE_CATEGORY",
+    "SECONDS_PER_DAY",
+    "CycleNote",
+    "FrameworkTicket",
+    "IssueSummary",
     "Lease",
     "Question",
     "QuestionKind",
     "QuestionStatus",
+    "StageBar",
+    "TicketState",
     "WorkItem",
     "WorkItemStatus",
 ]
+
+#: How many seconds one day holds. The refile window counts whole days.
+SECONDS_PER_DAY = 86_400
+
+#: The status category key Jira gives every status that means the work is over. A board
+#: owner renames a status freely and cannot rename a category, so this value is stable.
+DONE_CATEGORY = "done"
 
 
 class WorkItemStatus(enum.StrEnum):
@@ -128,6 +160,26 @@ class WorkItem(BaseModel):
     labels: list[str] = Field(default_factory=list)
     url: str = Field(default="")
     jira_status: str = Field(default="", description="The status name Jira reported.")
+    status_category: str = Field(
+        default="",
+        description="The built in status category key, which is new, indeterminate, or done.",
+    )
+    parent_key: str = Field(
+        default="",
+        description="The epic the issue hangs under. A reader confirms the queue from it.",
+    )
+    jira_created_at: datetime | None = Field(
+        default=None,
+        description="When Jira created the issue. The start delay runs from this.",
+    )
+    jira_updated_at: datetime | None = Field(
+        default=None,
+        description="When Jira last changed the issue.",
+    )
+    resolved_at: datetime | None = Field(
+        default=None,
+        description="When Jira resolved the issue. None means no resolution is recorded.",
+    )
     status: WorkItemStatus = WorkItemStatus.QUEUED
     lease: Lease | None = None
     branch: str | None = None
@@ -136,6 +188,23 @@ class WorkItem(BaseModel):
         description="The worktree path, while one exists.",
     )
     cycle_ids: list[str] = Field(default_factory=list)
+    token_multiplier: float | None = Field(
+        default=None,
+        gt=0.0,
+        description="Scale the cycle token ceiling for the next cycle alone, then clear.",
+    )
+    skip_start_delay: bool = Field(
+        default=False,
+        description="A person asked to start this issue before the delay elapsed.",
+    )
+    refresh_from_origin: bool = Field(
+        default=False,
+        description="Pull the work branch forward from origin before the next cycle starts.",
+    )
+    discard_commits: bool = Field(
+        default=False,
+        description="Throw the work branch away and start the next cycle from the default branch.",
+    )
     updated_at: datetime | None = None
 
     def is_claimable(self, now: datetime) -> bool:
@@ -147,6 +216,73 @@ class WorkItem(BaseModel):
         if self.status in (WorkItemStatus.DONE, WorkItemStatus.FAILED):
             return False
         return self.lease is None or self.lease.is_expired(now)
+
+    def is_finished(self) -> bool:
+        """Report whether anybody still expects work on this issue in Jira.
+
+        This reads the status category rather than the status name or the resolution. A
+        board owner renames a status freely and cannot rename a category, and a workflow
+        can close an issue without setting a resolution. So the category is the only field
+        that answers the question on every board.
+
+        An empty category reads as unfinished. The field arrives from Jira, so an empty one
+        means sodbreak built the item by hand, and a hand built item is not a closed issue.
+
+        :returns: True when Jira puts the issue in the ``Done`` category.
+        """
+        return self.status_category.casefold() == DONE_CATEGORY
+
+    def closed_at(self) -> datetime | None:
+        """Return when this issue closed, as well as Jira records it.
+
+        The resolution date is the exact answer and it is not always there. A workflow can
+        move an issue into the ``Done`` category without setting a resolution, and that
+        issue carries no resolution date forever. The last update is then the closest
+        reading, because the move itself was an update.
+
+        :returns: The time, or ``None`` when the issue is open or carries neither time.
+        """
+        if not self.is_finished():
+            return None
+        return self.resolved_at or self.jira_updated_at
+
+    def held_until(self, delay_seconds: int) -> datetime | None:
+        """Return when the start delay ends, or None when no delay applies.
+
+        Three cases return ``None``. A delay of zero turns the feature off. A waived delay
+        means a person already asked for the work. And an absent create time fails open,
+        because Jira always sets ``created``, so a missing value means a client problem
+        rather than a new issue. A frozen queue is the worse failure.
+
+        This answers the clock alone. It still returns a time after the wait ends, so a
+        page can print when the issue became claimable. Ask :meth:`is_held` whether the
+        wait still holds.
+
+        :param delay_seconds: The configured wait, from ``jira.start_delay_seconds``.
+        :returns: The time the wait ends, or ``None``.
+        """
+        if delay_seconds <= 0 or self.skip_start_delay or self.jira_created_at is None:
+            return None
+        created = self.jira_created_at
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        return created + timedelta(seconds=delay_seconds)
+
+    def is_held(self, now: datetime, delay_seconds: int) -> bool:
+        """Report whether the start delay has yet to elapse.
+
+        A person writes an issue and then keeps editing it. A cycle that starts at once
+        plans against half an issue. So a new issue waits.
+
+        This is a second question beside :meth:`is_claimable`, not part of it. That method
+        answers whether a lease holds the item, and the work detail page prints its answer.
+
+        :param now: The current time.
+        :param delay_seconds: The configured wait, from ``jira.start_delay_seconds``.
+        :returns: True when a worker must leave the item alone for now.
+        """
+        ends = self.held_until(delay_seconds)
+        return ends is not None and now < ends
 
     def branch_name(self, prefix: str = "sodbreak/") -> str:
         """Return the work branch name for this item.
@@ -168,6 +304,111 @@ class WorkItem(BaseModel):
             return self.summary
         return f"{self.summary}\n\n{self.description}"
 
+    def recent_cycle_ids(self) -> list[str]:
+        """Return the cycle ids with the newest first.
+
+        ``cycle_ids`` grows by append, so it reads oldest first. A person who opens a work
+        item wants the last run, and an item that failed several times buries that run at
+        the bottom. So the page reads this instead.
+
+        This reverses rather than sorts. A cycle id starts with its timestamp, so a sort
+        would usually agree, but the append order is the real sequence and a sort would
+        quietly reorder two cycles that started in the same second.
+
+        :returns: A new list, newest first.
+        """
+        return list(reversed(self.cycle_ids))
+
+
+class TicketState(enum.StrEnum):
+    """How one framework ticket stands.
+
+    The state reaches ``Record.status``, so the worker reads every requested ticket through
+    the status index in one query rather than by scanning the table.
+    """
+
+    #: Nothing is requested. The targets page shows the draft and a button.
+    DRAFT = "draft"
+
+    #: A person pressed the button, or auto filing is on. The worker files it next poll.
+    REQUESTED = "requested"
+
+    #: An open issue exists. Nothing files a second one.
+    FILED = "filed"
+
+    #: The issue closed, and the refile window has not elapsed.
+    CLOSED = "closed"
+
+    #: The create call failed. :attr:`FrameworkTicket.error` says why.
+    FAILED = "failed"
+
+
+class FrameworkTicket(BaseModel):
+    """One Jira issue sodbreak drafted for one failing target.
+
+    The record exists because the web process holds no Jira credential. A person presses a
+    button, the page writes this record as ``REQUESTED``, and the worker files the issue on
+    its next poll. That is the same route a human answer to a question takes.
+
+    The record is not the draft. :func:`~sodbreak.jira.groom.draft_for` builds the draft
+    from the target and the verdict every time, so the preview on the page and the filed
+    issue are the same bytes.
+    """
+
+    project_id: str = Field(min_length=1)
+    target_id: str = Field(min_length=1)
+    state: TicketState = TicketState.DRAFT
+    issue_key: str = Field(default="", description="The Jira key, once an issue exists.")
+    issue_url: str = Field(default="", description="The page a person opens to read it.")
+    summary: str = Field(default="", description="The summary the issue carries.")
+    requested_by: str = Field(default="", description="Who pressed the button.")
+    closed_at: datetime | None = Field(
+        default=None,
+        description="When the issue resolved. The refile window measures from this.",
+    )
+    error: str = Field(
+        default="",
+        description="The Jira rejection body, whole. A project names every mandatory field.",
+    )
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def refile_allowed(self, now: datetime, *, after_days: int) -> bool:
+        """Report whether the groom may file a replacement for a closed issue.
+
+        A person can close a framework issue without the target improving. A faulty
+        council, a stale maturity record, or a target the project cannot meet all produce
+        that. Without a window the groom would file a new issue on every poll, forever.
+
+        A person is never blocked by the window. The button files whatever this returns,
+        and the page states how long is left so the choice is informed.
+
+        :param now: The current time.
+        :param after_days: How long a closed issue blocks a replacement. ``0`` never
+            refiles on the groom's own initiative.
+        :returns: True when the window has elapsed.
+        """
+        if after_days <= 0:
+            return False
+        if self.closed_at is None:
+            return True
+        return now - self.closed_at >= timedelta(days=after_days)
+
+    def days_left(self, now: datetime, *, after_days: int) -> int:
+        """Return how many days of the refile window remain.
+
+        :param now: The current time.
+        :param after_days: The window length in days.
+        :returns: The whole days left, rounded up. ``0`` once the window has elapsed.
+        """
+        if after_days <= 0 or self.closed_at is None:
+            return 0
+        left = (timedelta(days=after_days) - (now - self.closed_at)).total_seconds()
+        if left <= 0:
+            return 0
+        whole, part = divmod(left, SECONDS_PER_DAY)
+        return int(whole) + (1 if part else 0)
+
 
 class Question(BaseModel):
     """One question waiting on a person.
@@ -175,6 +416,10 @@ class Question(BaseModel):
     An answer arrives either through the web UI or through a Jira comment, and the poller
     reads both. ``DenyUnanswered`` covers the unattended path, so a worker never blocks
     forever on an unanswered approval.
+
+    :attr:`tool_call_id` is what makes an approval applicable. The harness matches a
+    deferred result to its request by that id, so an approval that loses it cannot resume
+    the run it came from. See :meth:`~sodbreak.loop.stages.ActStage.approvals`.
     """
 
     id: str = Field(min_length=1)
@@ -188,6 +433,10 @@ class Question(BaseModel):
     )
     cycle_id: str | None = None
     step_id: str | None = None
+    tool_call_id: str | None = Field(
+        default=None,
+        description="The harness tool call an approval answers. None for every other kind.",
+    )
     status: QuestionStatus = QuestionStatus.OPEN
     answer: str | None = None
     answered_by: str | None = None
@@ -229,3 +478,109 @@ class Question(BaseModel):
                 "answered_at": at,
             }
         )
+
+
+class StageBar(BaseModel):
+    """One bar on the Gantt chart, copied out of a stage record.
+
+    The bar is a copy rather than a reference. A comment that reads a cycle again would
+    need every cycle of the week in hand, and a pruned cycle would then drop a bar. The
+    numbers here are small and they never change, so the summary keeps its own.
+
+    :ivar minutes: How long the stage ran, rounded to a whole minute. A fast stage rounds
+        to zero. The chart floors a zero, because Mermaid draws nothing from no duration.
+    """
+
+    stage: str = Field(min_length=1)
+    started_at: datetime
+    minutes: int = Field(ge=0)
+
+
+class CycleNote(BaseModel):
+    """What one successful cycle delivered, in prose a person can read.
+
+    One note is written once and never rewritten. A cycle that runs on Friday must not pay
+    a model to restate Monday's work, so the comment assembles the stored notes instead.
+
+    :ivar finished_at: When the cycle finished, in UTC. :meth:`IssueSummary.days` converts
+        it, and nothing else reads a zone.
+    :ivar headline: The commit subject the cycle already wrote.
+    :ivar body: The paragraph the summarizer wrote, or the headline when no model ran.
+    """
+
+    cycle_id: str = Field(min_length=1)
+    finished_at: datetime
+    headline: str = Field(default="")
+    body: str = Field(default="")
+    pull_request_url: str | None = None
+    stage_bars: list[StageBar] = Field(default_factory=list)
+    usd: float = Field(default=0.0, ge=0.0)
+    tokens: int = Field(default=0, ge=0)
+
+
+class IssueSummary(BaseModel):
+    """One ISO week of delivered work on one issue, and the comment that carries it.
+
+    One comment covers one week. A long lived issue runs many cycles, and one comment per
+    cycle would bury the issue. So a cycle inside the week edits the existing comment, and
+    a cycle in a new week starts a new one.
+
+    :ivar week: The ISO week, such as ``2026-W52``. The sort key carries the same value.
+    :ivar timezone: The IANA zone that named the week and that names each day. The record
+        keeps it, so a later change to ``jira.summary_timezone`` cannot regroup a week that
+        is already written.
+    :ivar issue_cycles: How many cycles have run on the issue to date, across every week.
+        The header states it, and storing it keeps the comment a pure function of this
+        record.
+    :ivar revision: How many times the comment has been written. The chart file name
+        carries it, because Jira keeps two attachments of the same name.
+    """
+
+    issue_key: str = Field(min_length=1)
+    week: str = Field(min_length=1)
+    timezone: str = Field(
+        default="UTC",
+        description="The zone that grouped this week. The channel always sets it.",
+    )
+    comment_id: str = Field(default="")
+    attachment_id: str = Field(default="")
+    revision: int = Field(default=0, ge=0)
+    issue_cycles: int = Field(default=0, ge=0)
+    notes: list[CycleNote] = Field(default_factory=list)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def zone(self) -> ZoneInfo:
+        """Return the zone that names the day.
+
+        :raises ZoneInfoNotFoundError: The stored name is not an IANA zone.
+        :returns: The zone.
+        """
+        return ZoneInfo(self.timezone)
+
+    def holds(self, cycle_id: str) -> bool:
+        """Report whether this week already covers one cycle.
+
+        A report may replay, and a second note for one cycle would double the day entry.
+
+        :param cycle_id: The cycle to look for.
+        :returns: True when a note for that cycle exists.
+        """
+        return any(note.cycle_id == cycle_id for note in self.notes)
+
+    def days(self) -> list[tuple[date, list[CycleNote]]]:
+        """Group the notes by calendar day, oldest first.
+
+        The comment body and the chart both read this one method, so the two cannot
+        disagree about which day a cycle belongs to.
+
+        :returns: One pair per day. Each pair holds the date and its notes, oldest first.
+        """
+        zone = self.zone()
+        grouped: dict[date, list[CycleNote]] = defaultdict(list)
+        for note in sorted(self.notes, key=lambda held: held.finished_at):
+            moment = note.finished_at
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=UTC)
+            grouped[moment.astimezone(zone).date()].append(note)
+        return [(day, grouped[day]) for day in sorted(grouped)]

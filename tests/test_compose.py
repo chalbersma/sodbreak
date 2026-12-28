@@ -38,6 +38,27 @@ SERVICES = ("dynamodb", "seaweedfs", "storage-init", "web", "worker", "sandbox")
 #: copy in the sandbox image would shadow the version the target repository locked.
 FROM_TARGET_REPO = frozenset({"pytest", "ruff"})
 
+#: The read only commands the Debian base already carries. coreutils supplies the first five,
+#: debianutils supplies ``which``, and ``grep`` is its own package. Every Debian image holds
+#: all three, because each one is Required priority. So the Dockerfile installs none of them,
+#: and `make sandbox-shell` confirmed each one resolves under ``/usr/bin``.
+#:
+#: This list only ever reads. ``find``, ``xargs``, ``sed``, and ``awk`` sit in the same
+#: packages and stay off the allowlist, because each one runs another program and the harness
+#: gate reads the first token alone.
+FROM_BASE_IMAGE = frozenset({"ls", "cat", "head", "tail", "wc", "which", "grep"})
+
+#: Every mise tool whose key is not the name of the binary it installs. A key carries a package
+#: name, and a package may install a command under another name. The sandbox image symlinks
+#: whatever ``mise bin-paths`` holds, so the binary name is what `allowed_commands` must match.
+#:
+#: Each entry was read off a real install rather than guessed. ``pymarkdownlnt`` is the one that
+#: surprises, because the package installs ``pymarkdown`` and ``pymarkdownlnt`` both.
+TOOL_BINARIES = {
+    "ripgrep": "rg",
+    "pymarkdownlnt": "pymarkdown",
+}
+
 #: The services that reach the stores through boto3.
 CLIENTS = ("storage-init", "web", "worker")
 
@@ -62,7 +83,8 @@ CREDENTIALS = (
 PRIVATE_NAMES = (
     "SODBREAK_JIRA_URL",
     "SODBREAK_JIRA_PROJECT_KEY",
-    "SODBREAK_JIRA_JQL",
+    "SODBREAK_JIRA_EPIC",
+    "SODBREAK_JIRA_FRAMEWORK_TYPE",
     "SODBREAK_FORGE_KIND",
     "SODBREAK_FORGE_ORG",
     "SODBREAK_FORGE_REPO",
@@ -95,22 +117,36 @@ def dockerfile() -> str:
 
 
 @pytest.fixture(scope="module")
+def makefile() -> str:
+    """Read the Makefile.
+
+    `compose.yaml` reads several values from the environment, and make is what fills them.
+    So a rule about one of those values belongs to both files.
+
+    :returns: The whole text.
+    """
+    return (ROOT / "Makefile").read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
 def mise_tools() -> set[str]:
     """Read every tool name mise installs into the sandbox image.
 
     The sandbox stage loads `mise.toml` and `mise.sandbox.toml` together, so this reads both.
-    A registry short name is the binary name for every entry the project uses, except
-    ``ripgrep``, whose binary is ``rg``.
+
+    A key is a package name, and two things can make it differ from the binary name. A key may
+    carry a ``backend:`` prefix when the tool has no plain registry entry, as ``pypi:cfn-lint``
+    does. And a package may install a command under another name, as ``pymarkdownlnt`` does.
+    So this strips the prefix and then reads TOOL_BINARIES.
 
     :returns: The tool names, as binaries.
     """
     names: set[str] = set()
     for name in ("mise.toml", "mise.sandbox.toml"):
         parsed = tomllib.loads((ROOT / name).read_text(encoding="utf-8"))
-        names.update(parsed.get("tools", {}))
-    if "ripgrep" in names:
-        names.remove("ripgrep")
-        names.add("rg")
+        for key in parsed.get("tools", {}):
+            package = key.rpartition(":")[2]
+            names.add(TOOL_BINARIES.get(package, package))
     return names
 
 
@@ -264,6 +300,20 @@ class TestTheWorkerService:
         env = compose["services"]["worker"]["environment"]
         assert env["SODBREAK_FORGE_MIRROR_ROOT"] == "${PWD}/var/mirrors"
         assert env["SODBREAK_FORGE_WORKTREE_ROOT"] == "${PWD}/var/worktrees"
+
+    def test_make_resolves_every_symlink_out_of_the_path(self, makefile: str) -> None:
+        """`${PWD}` above has to name one path, and bash does not guarantee that.
+
+        bash sets ``PWD`` to the path a person typed, so a ``cd`` through a symlink leaves a
+        logical path in it. Both paths name one directory on the host, and the container sees
+        only the physical one, because the symlink does not exist inside it.
+
+        git turns that difference into a stuck cycle. A worktree records an absolute path in
+        two files, so one created under a logical path writes a ``gitdir:`` the container
+        cannot resolve. The next cycle reports ``not a git repository`` and refuses the
+        worktree it wrote itself. A person then has to run ``git worktree repair`` by hand.
+        """
+        assert "export PWD := $(shell pwd -P)" in makefile
 
     def test_it_mounts_the_docker_socket(self, compose: dict[str, Any]) -> None:
         """`DockerContainer` runs the docker executable, so the socket is required.
@@ -493,7 +543,7 @@ class TestTheActSandbox:
     named six commands and `container_image` was `python:3.14-slim-trixie`, which provided one.
     The agent wrote a correct change, could not run `pytest`, `ruff`, or `git diff --check`,
     and reported two of three plan steps as failed. The pull request was real and the Act stage
-    said FAILED. Cycle cy-20261226T115923-26d7c1 is that run.
+    said FAILED.
     """
 
     @pytest.fixture
@@ -541,8 +591,9 @@ class TestTheActSandbox:
         to run the tests, and the stage reports FAILED next to a real pull request. Nothing in
         a log names the missing binary, because the agent reports it in prose.
 
-        Three sources are legitimate. mise installs some, apt installs what mise does not
-        package, and the target repository supplies the rest through `uv run`.
+        Four sources are legitimate. mise installs some, apt installs what mise does not
+        package, the Debian base already carries the read only commands, and the target
+        repository supplies the rest through `uv run`.
         """
         sandbox = stage(dockerfile, "sandbox") + stage(dockerfile, "tools")
         apt = re.search(r"apt-get install[^&]*", sandbox)
@@ -552,10 +603,38 @@ class TestTheActSandbox:
                 "mise": command in mise_tools,
                 "apt": command in apt.group(0).split(),
                 "target repo": command in FROM_TARGET_REPO,
+                "base image": command in FROM_BASE_IMAGE,
             }
             assert any(sources.values()), (
                 f"the allowlist names {command!r} and no image installs it. Add it to "
-                f"mise.sandbox.toml, or to the apt line, or to FROM_TARGET_REPO"
+                f"mise.sandbox.toml, or to the apt line, or to FROM_TARGET_REPO, or to "
+                f"FROM_BASE_IMAGE"
+            )
+
+    def test_every_alias_names_a_real_tool(self) -> None:
+        """A stale alias hides a missing binary rather than reporting one.
+
+        TOOL_BINARIES rewrites a package name into a command name. An entry for a tool no mise
+        file installs would add that command to the source set for free, so the allowlist check
+        above would pass against an image that carries nothing.
+        """
+        keys: set[str] = set()
+        for name in ("mise.toml", "mise.sandbox.toml"):
+            parsed = tomllib.loads((ROOT / name).read_text(encoding="utf-8"))
+            keys.update(key.rpartition(":")[2] for key in parsed.get("tools", {}))
+        for package in TOOL_BINARIES:
+            assert package in keys, f"TOOL_BINARIES names {package!r} and no mise file pins it"
+
+    def test_the_linters_run_under_make(self, mise_tools: set[str]) -> None:
+        """The Act stage checks its own work with a `make` target, and make needs the binary.
+
+        A program make starts is a child process rather than a tool call, so the harness gate
+        never reads its name. The allowlist therefore cannot supply one of these. Only the
+        image can. See src/sodbreak/act/checks.py.
+        """
+        for command in ("shellcheck", "hadolint", "tflint", "helm", "cfn-lint", "pymarkdown"):
+            assert command in mise_tools, (
+                f"a make target runs {command!r} and mise.sandbox.toml does not install it"
             )
 
     def test_the_sandbox_loads_the_overlay(self, dockerfile: str) -> None:

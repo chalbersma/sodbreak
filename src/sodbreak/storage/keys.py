@@ -9,15 +9,24 @@ Partition key          Sort key                       Holds
 ====================== ============================== ===================================
 ``PROJECT#<id>``       ``META``                       The project and its maturity
 ``PROJECT#<id>``       ``TARGET#<target_id>``         One target's state and last score
+``PROJECT#<id>``       ``TICKET#<target_id>``         One framework issue, drafted or filed
 ``CYCLE#<cycle_id>``   ``META``                       The cycle record
 ``CYCLE#<cycle_id>``   ``STAGE#<n>#<stage>``          One stage record
 ``CYCLE#<cycle_id>``   ``VERDICT#<target_id>``        One verdict
 ``CYCLE#<cycle_id>``   ``PLAN``                       The plan the meta council wrote
+``CYCLE#<cycle_id>``   ``CONVERSATION#<id>``          One re-openable Act conversation
+``CYCLE#<cycle_id>``   ``CONTINUATION#<id>``          One Act turn a person asked for
 ``COUNCIL#<id>``       ``META``                       One council run
 ``COUNCIL#<id>``       ``BALLOT#<round>#<member>``    One ballot
 ``WORK#<issue_key>``   ``META``                       The Jira issue, its lease and branch
 ``WORK#<issue_key>``   ``QUESTION#<id>``              One question for a human
+``WORK#<issue_key>``   ``SUMMARY#<iso_week>``         One week of delivered work
+``WORKER``             ``WORKER#<worker_id>``         One worker's own heartbeat
 ====================== ============================== ===================================
+
+The worker partition carries no id of its own. Every worker writes into one partition, so a
+page reads every worker with one query. A worker is the one record kind a reader wants as a
+whole set rather than one at a time.
 
 One global secondary index, named by ``storage.status_index``, keys on ``status`` and
 ``updated_at``. The index is sparse on purpose. A record with no status never reaches it, so
@@ -35,8 +44,14 @@ from __future__ import annotations
 __all__ = [
     "META",
     "SEPARATOR",
+    "WORKER_PARTITION",
     "ballot_key",
     "ballot_round_prefix",
+    "continuation_key",
+    "continuation_prefix",
+    "conversation_blob_key",
+    "conversation_key",
+    "conversation_prefix",
     "council_key",
     "cycle_key",
     "diff_blob_key",
@@ -49,11 +64,17 @@ __all__ = [
     "scorecard_blob_key",
     "stage_key",
     "stage_prefix",
+    "summary_key",
+    "summary_prefix",
     "target_state_key",
+    "ticket_key",
+    "ticket_prefix",
     "transcript_blob_key",
     "verdict_key",
     "verdict_prefix",
     "work_key",
+    "worker_key",
+    "worker_prefix",
 ]
 
 #: The character that joins a key prefix to its value.
@@ -61,6 +82,10 @@ SEPARATOR = "#"
 
 #: The sort key of the one record that describes its whole partition.
 META = "META"
+
+#: The one partition every worker heartbeat shares. A reader needs this by itself, because
+#: it reads every worker rather than one.
+WORKER_PARTITION = "WORKER"
 
 
 def project_key(project_id: str) -> tuple[str, str]:
@@ -84,6 +109,28 @@ def target_state_key(project_id: str, target_id: str) -> tuple[str, str]:
     :returns: The partition key and the sort key.
     """
     return f"PROJECT{SEPARATOR}{project_id}", f"TARGET{SEPARATOR}{target_id}"
+
+
+def ticket_key(project_id: str, target_id: str) -> tuple[str, str]:
+    """Return the key of one framework ticket.
+
+    A ticket sits in the project partition beside the target state it belongs to. So one
+    query returns the project, every target's state, and every ticket sodbreak drafted or
+    filed, with no second call.
+
+    :param project_id: The project id.
+    :param target_id: The target the ticket advances.
+    :returns: The partition key and the sort key.
+    """
+    return f"PROJECT{SEPARATOR}{project_id}", f"TICKET{SEPARATOR}{target_id}"
+
+
+def ticket_prefix() -> str:
+    """Return the sort key prefix that selects framework tickets.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"TICKET{SEPARATOR}"
 
 
 def cycle_key(cycle_id: str) -> tuple[str, str]:
@@ -150,6 +197,52 @@ def plan_key(cycle_id: str) -> tuple[str, str]:
     :returns: The partition key and the sort key.
     """
     return f"CYCLE{SEPARATOR}{cycle_id}", "PLAN"
+
+
+def conversation_key(cycle_id: str, conversation_id: str) -> tuple[str, str]:
+    """Return the key of one re-openable Act conversation.
+
+    The conversation sits in the cycle partition, so one query returns a cycle and every
+    conversation it holds.
+
+    :param cycle_id: The cycle id.
+    :param conversation_id: The conversation id.
+    :returns: The partition key and the sort key.
+    """
+    return f"CYCLE{SEPARATOR}{cycle_id}", f"CONVERSATION{SEPARATOR}{conversation_id}"
+
+
+def conversation_prefix() -> str:
+    """Return the sort key prefix that selects conversations.
+
+    One query with this prefix returns every conversation of one cycle, and it leaves the
+    ``META`` record out.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"CONVERSATION{SEPARATOR}"
+
+
+def continuation_key(cycle_id: str, continuation_id: str) -> tuple[str, str]:
+    """Return the key of one requested Act turn.
+
+    The turn sits in the cycle partition, so one query returns a cycle and every turn a
+    person has asked it for. ``CONTINUATION`` and ``CONVERSATION`` share three letters and
+    no more, so neither prefix query reads the other kind.
+
+    :param cycle_id: The cycle id.
+    :param continuation_id: The continuation id.
+    :returns: The partition key and the sort key.
+    """
+    return f"CYCLE{SEPARATOR}{cycle_id}", f"CONTINUATION{SEPARATOR}{continuation_id}"
+
+
+def continuation_prefix() -> str:
+    """Return the sort key prefix that selects requested turns.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"CONTINUATION{SEPARATOR}"
 
 
 def council_key(council_id: str) -> tuple[str, str]:
@@ -219,6 +312,54 @@ def question_prefix() -> str:
     return f"QUESTION{SEPARATOR}"
 
 
+def summary_key(issue_key: str, week: str) -> tuple[str, str]:
+    """Return the key of one week of delivered work.
+
+    A summary sits in the work partition, so one query returns an issue, its questions,
+    and every weekly summary together. The week sorts as it reads, because an ISO week
+    carries the year first and a zero padded number second.
+
+    :param issue_key: The Jira issue key.
+    :param week: The ISO week, such as ``2026-W52``.
+    :returns: The partition key and the sort key.
+    """
+    return f"WORK{SEPARATOR}{issue_key}", f"SUMMARY{SEPARATOR}{week}"
+
+
+def summary_prefix() -> str:
+    """Return the sort key prefix that selects weekly summaries.
+
+    One query with this prefix returns every week of work on one issue, oldest first.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"SUMMARY{SEPARATOR}"
+
+
+def worker_key(worker_id: str) -> tuple[str, str]:
+    """Return the key of one worker's heartbeat.
+
+    Every worker writes into one partition. So the header reads every worker with one
+    query, which is what a page showing whether anything runs needs.
+
+    :param worker_id: The worker id, which matches a lease owner.
+    :returns: The partition key and the sort key.
+    """
+    return WORKER_PARTITION, f"{WORKER_PARTITION}{SEPARATOR}{worker_id}"
+
+
+def worker_prefix() -> str:
+    """Return the sort key prefix that selects worker heartbeats.
+
+    One query with this prefix returns every worker that has ever written. A worker that
+    never comes back leaves its last record behind, which is what tells a reader it died
+    rather than never existed.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"{WORKER_PARTITION}{SEPARATOR}"
+
+
 def transcript_blob_key(cycle_id: str, council_id: str) -> str:
     """Return the blob key of one council transcript.
 
@@ -265,6 +406,19 @@ def plan_blob_key(cycle_id: str) -> str:
     :returns: The object key.
     """
     return f"plans/{cycle_id}/plan.json"
+
+
+def conversation_blob_key(cycle_id: str) -> str:
+    """Return the blob key of one cycle's conversation entries.
+
+    One file holds every conversation in the cycle, because
+    :class:`~sodbreak.act.conversations.BlobConversationStore` reads an entry by its id with
+    no conversation id in hand. That module's docstring carries the whole argument.
+
+    :param cycle_id: The cycle id.
+    :returns: The object key.
+    """
+    return f"conversations/{cycle_id}/entries.jsonl"
 
 
 def diff_blob_key(cycle_id: str, step_id: str) -> str:

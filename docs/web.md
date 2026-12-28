@@ -31,6 +31,40 @@ A stale record drops rather than raising
 : A record an older version wrote fails validation. The reader returns `None` for that row.
   A page that loses one row is more useful than a page that returns a 500.
 
+## The header says whether a worker runs
+
+Every page header carries one badge beside the project name. It reads `worker: running`,
+`worker: idle`, `worker: down`, `worker: none`, or `worker: unknown`. Hovering it shows the
+worker id and either the issue it holds or how long ago it last wrote.
+
+The badge is there because an empty queue and a dead worker look the same on every other
+page. A work item sitting at `queued` tells you nothing about whether anything will pick it
+up.
+
+The five words mean five different things.
+
+`running`
+: A worker wrote recently, and it holds an issue or a cycle.
+
+`idle`
+: A worker wrote recently, and it holds nothing. The queue is empty or everything in it is
+  held.
+
+`down`
+: A worker wrote once and then stopped writing. The tooltip carries the age and the reason,
+  when the worker managed to record one.
+
+`none`
+: The store answered and holds no worker record. Nothing has ever run against this store.
+
+`unknown`
+: The record store did not answer. This is not the same as `none`.
+
+The badge is a liveness signal rather than a health check. It proves a worker wrote
+recently. It does not prove the worker reaches Jira, and it does not prove a cycle makes
+progress. See [the worker heartbeat](loop.md#the-worker-heartbeat) for what the worker
+writes and when.
+
 ## The dashboard plots a band, not an average
 
 The dashboard shows one row per maturity band. It shows no project average on purpose.
@@ -42,9 +76,71 @@ is the truth.
 
 See [the cycle loop](loop.md) for the promotion rule the bands feed.
 
-## Three writes a person makes
+## A stage transcript reads call by call
 
-The loop and the worker own almost every write to the store. Three decisions belong to a
+The cycle detail page lists one row per stage. The Output column names what the stage wrote
+to the blob store. A label that starts with `transcript` is a link, and it opens the account
+of that run.
+
+Read it when a summary says a stage failed and does not say why. A stage summary holds one
+line. The transcript holds every tool call, every argument, and every answer the tool gave.
+That is where the reason sits.
+
+Each stage labels its output differently, so the route takes the label as a query argument.
+Act writes `transcript`, plus one `transcript:continue:<n>` per requested turn. Plan writes
+`transcript` and `plan`. Improve writes one `transcript:<target_id>` per target. A turn
+transcript opens with the instruction the person gave, so it reads as a conversation rather
+than as a second run. The route refuses a label the stage does not hold, and
+it refuses a label that does not start with `transcript`. A plan is not JSON Lines, so
+rendering one here would report zero events rather than say the page cannot read it.
+
+### One page reads two shapes
+
+A council transcript and an Act transcript are both JSON Lines. Each line holds a type, a
+time, and a payload. They are not the same shape otherwise.
+
+`TranscriptEvent` cannot read an Act line. Its `type` is a closed enum of council event
+names, and it requires a council id. An Act line carries `type="attempts"` and no council id,
+so every line would fail validation and the page would report an empty file.
+
+So `StoreReader.stage_transcript` reads into `ActEvent`, whose `type` is a plain string. It
+then merges every other top level key into the payload. A council line carries `member_id`
+and `round` beside the payload, and pydantic drops an extra field by default. Dropping those
+two would render a council transcript with the author missing.
+
+### The page does not refresh itself
+
+The Act stage writes its transcript once, after the run returns. There is nothing to poll.
+The [council transcript](councils.md) grows while its council runs, and that page does poll.
+The note on the page says which one a reader is looking at.
+
+### The shapes the page renders
+
+An `attempts` event carries one entry per tool call. The page names the tool, and it puts the
+arguments and the result behind a details element. One Act run makes dozens of calls, and a
+page that opened every one would bury the shape of the run. A short value opens anyway.
+
+Two marks sit beside a call. A `refused` tag means the sandbox blocked the call, and the
+result holds the reason. A `no answer` tag means the run ended before the tool answered. Both
+are the reason a stage failed more often than the summary is.
+
+Every other event falls back to a list of keys and values.
+
+### Why the page does not use `tojson`
+
+Flask ships a `tojson` filter, and it escapes `<`, `>`, `&`, and `'`. That makes the result
+safe inside a `<script>` element. A transcript holds shell commands, so `tojson` renders
+`cd src && pytest` unreadably.
+
+So `sodbreak.web.app.pretty_json` escapes nothing. It writes indented JSON with sorted keys,
+and Jinja escapes the result as ordinary text. No template on the transcript page adds the
+`safe` filter, because a tool result holds model output and file contents.
+
+The API serves no twin of this page. `possible_todo.md` records it.
+
+## Six writes a person makes
+
+The loop and the worker own almost every write to the store. Six decisions belong to a
 person, and the loop cannot make any of them.
 
 A maturity change
@@ -62,15 +158,31 @@ A requeue
   worker skips it forever. The work detail page carries a button that puts the status back to
   `queued` and drops the lease.
 
-The first two arrive as a form post alone. A form carries a CSRF token, a token belongs to a
-session, and a session belongs to a browser. The API has no way to carry one. A `POST` to any
-read endpoint answers 405.
+Another Act turn
+: A run that stopped on a failed check or a token limit is not finished. The cycle page
+  carries a form that tells the run what to fix next. See the next section.
 
-## The requeue, and the one open write
+An early start
+: A new issue waits six hours after Jira created it, because a person writes an issue and
+  then keeps editing it. The work detail page carries a button that says the writing is
+  finished. See [the start delay](loop.md) for the clock and the fail open rule.
 
-A requeue is the third write, and it is the only one the API accepts. The reason is the
-shape of the decision rather than convenience. A promotion has no undo that matters. A
-requeue has one, because a second failure returns the item to the same place.
+A requested Jira issue
+: A failing maturity target gets a drafted issue, and `/targets/<target-id>` carries a button
+  that asks for it. This is the one write that reaches outside the project. See the section
+  below.
+
+Three of the six arrive as a form post alone. A form carries a CSRF token, a token belongs
+to a session, and a session belongs to a browser. The API has no way to carry one. A `POST`
+to any read endpoint answers 405.
+
+## The requeue, and the three open writes
+
+A requeue is the third write, and the API accepts it. The reason is the shape of the decision
+rather than convenience. A promotion has no undo that matters. A requeue has one, because a
+second failure returns the item to the same place. The early start is the second route the
+API accepts, for the same reason: starting an issue sooner changes a wait rather than a
+record. The requested Jira issue is the third, and it is the widest of the three.
 
 ```console
 $ curl -X POST http://127.0.0.1:8080/api/v1/work/SOD-412/requeue
@@ -82,6 +194,110 @@ the item on its next poll and runs a **new** cycle. The failed cycle stays recor
 item carries both runs in its history. A reader then sees the failure and the retry beside
 each other, which is the record a repeated failure needs.
 
+### A retry may ask for more tokens
+
+A cycle that reached its token ceiling stops mid plan, and it reports the steps it did not
+reach as failed. Running it again under the same ceiling reaches the same place. So the
+retry form carries one field, and the API carries one body value.
+
+```console
+$ curl -X POST http://127.0.0.1:8080/api/v1/work/SOD-412/requeue \
+    -H 'Content-Type: application/json' \
+    -d '{"token_multiplier": 2.0}'
+```
+
+The form offers four choices: the configured ceiling, 1.5 times, 2 times, and 3 times.
+`TOKEN_MULTIPLIERS` holds them, and the form reads that list. The API accepts any value from
+1.0 to `MAX_TOKEN_MULTIPLIER`, which is 3.0. A value outside that range answers 422 and
+leaves the item failed.
+
+The multiplier scales `budget.max_cycle_tokens` for the next cycle alone. The queue clears it
+when that cycle releases its lease. The work detail page shows a pending multiplier, so a
+person can see a raise that has not been spent yet.
+
+The cycle detail page marks the stage that ran out. A stage that used at least 95 percent of
+its token allowance carries a `token limit` tag, and the Tokens column shows the share. That
+mark is the signal to raise the ceiling. A stage above the line had no room to continue,
+whatever its report says.
+
+### A retry may also grab fresh commits from origin
+
+A person who reads a failed cycle may fix the branch by hand, then push. A plain retry gets
+nothing from that push, because nothing moves the work branch onto the pushed commit. So the
+retry form carries a `Grab fresh commits from origin` checkbox, and the API carries a second
+body value.
+
+```console
+$ curl -X POST http://127.0.0.1:8080/api/v1/work/SOD-412/requeue \
+    -H 'Content-Type: application/json' \
+    -d '{"refresh_from_origin": true}'
+```
+
+The flag resets the work branch and the worktree onto `refs/remotes/origin/<branch>` before
+the next cycle starts. **It discards uncommitted work in the worktree.** The failed run's
+edits are the usual casualty, which is the point: a person who pushed a fix does not want
+them. The checkbox description and the page both say this before the post.
+
+Origin holding no such branch is not an error. The refresh logs one line and the cycle
+starts from what it has.
+
+The flag applies to the next cycle alone, the same way the multiplier does. The work detail
+page carries an `Origin refresh` row, so a person can see a pending request before it runs.
+See [the retry](loop.md) for what `refresh_branch` does, step by step.
+
+### A retry may instead discard every commit on the branch
+
+Sometimes the branch is the problem. A half applied plan step, or three commits that solve
+the wrong problem, sit on the work branch and every later cycle builds on them. Fetching
+cannot help, because those commits are what origin holds.
+
+So the retry form carries a second checkbox, `Discard every commit on this branch`, and the
+API carries a third body value.
+
+```console
+$ curl -X POST http://127.0.0.1:8080/api/v1/work/SOD-412/requeue \
+    -H 'Content-Type: application/json' \
+    -d '{"discard_commits": true}'
+```
+
+The flag resets the work branch onto the default branch before the next cycle starts. **It
+discards every commit the branch holds, and it discards uncommitted work too.** The next push
+then forces, so the open pull request shows the new work alone. The force carries a lease, so
+a commit a person pushed to that branch stops the push rather than disappearing.
+
+The page says all of that before the post. The checkbox description names the force, and a
+warning paragraph above the form names the commits. The work detail page also carries a
+`Commit discard` row, so a second person reads a pending request before it runs.
+
+**The two reset boxes are refused together.** They ask for opposite moves. The form shows the
+refusal on both boxes and writes nothing. The API answers 422 and names `discard_commits`.
+Check one box or neither.
+
+See [the retry that throws the branch away](loop.md#a-retry-may-also-throw-the-branch-away)
+for what `discard_branch` does, step by step.
+
+### Starting a held issue early
+
+A new issue waits `jira.start_delay_seconds` before a worker claims it, and the default is
+six hours. The work detail page shows the time that wait ends, and it carries a
+`Start this issue now` button while the wait holds. `work/index.html` carries a `Start delay`
+column too, because an operator reading a quiet queue needs the difference between held and
+empty.
+
+```console
+$ curl -X POST http://127.0.0.1:8080/api/v1/work/SOD-412/start
+```
+
+The write is one flag, `skip_start_delay`. It starts no cycle and it moves no status. The
+worker claims the item on its next poll. The flag never clears, so a repeated call reports
+success rather than a refusal.
+
+The route refuses an item that is not `queued`. A running item already passed the gate, and a
+done item or a failed one is unclaimable, so waiving a wait would mean nothing. A missing item
+answers 404 and any other status answers 409, which is what the requeue route already does.
+
+### Refusals
+
 The endpoint refuses an item that is not failed, and the status code says which refusal it
 is. A missing item answers 404. An item in any other status answers 409, because the request
 names a real item and asks for a change the item cannot take. A lost race answers 409 too. A
@@ -89,11 +305,11 @@ leased item is the case that matters: clearing its status would let a second wor
 while the first one still writes.
 
 :::{danger}
-This endpoint carries no authentication, and that is the open security gap in the build.
+Neither endpoint carries authentication, and that is the open security gap in the build.
 
 `CSRFProtect` covers every blueprint, so `register_api` exempts the work blueprint by name.
 `CSRF_EXEMPT` holds that one name. The exemption means anyone who reaches the port can
-requeue an issue, and the worker then spends money on model calls.
+requeue an issue or start a held one, and the worker then spends money on model calls.
 
 Three things bound the risk today, and each one is temporary. `compose.yaml` binds the web
 port to `127.0.0.1`, so the write is local. The write itself starts no cycle, reaches no
@@ -113,6 +329,108 @@ port with no credential is not.
 record on its next poll. A deployment that serves the dashboard and runs no worker needs no
 Jira token at all.
 :::
+
+## Asking for another Act turn
+
+The cycle page carries a second form, and it writes nothing to the work queue. A requeue runs
+a **new** cycle from the start. A turn continues the Act run this cycle already recorded, so
+the agent reads what it already wrote and what already failed. [The Act stage](act.md#a-person-can-re-open-a-run)
+covers the conversation the turn continues.
+
+```console
+$ curl -X POST http://127.0.0.1:8080/cycles/cy-20261208-120000/say \
+    -d 'message=fix the lint error'
+```
+
+That call answers with the stale-form sentence, because the form needs a CSRF token. A person
+uses the page. There is no API twin, and `possible_todo.md` records it with the rest of the
+API work.
+
+The form appears only when the Act stage saved a conversation. A cycle from an older run
+carries no `conversation_id`, so the page shows a note that says there is nothing to continue
+rather than a button that cannot work.
+
+The form carries no multiplier, and the status does not gate it. A turn runs under
+`budget.turn_tokens` rather than `max_cycle_tokens`, so a cycle that spent its whole token
+ceiling still answers. A finished cycle answers too, and it stays finished whatever the turn
+reports. See [a turn gets its own token
+allowance](act.md#a-turn-gets-its-own-token-allowance).
+
+### The request queues the turn and returns
+
+The web process runs no agent. A turn runs for minutes and a request answers in milliseconds.
+So `StoreWriter.say` writes one `CONTINUATION#` record and returns, and the worker claims it
+on its next poll.
+
+Three rules in `ContinuationQueue` carry that handoff.
+
+A claimed turn leaves the status index
+: `WAITING` is the only status the queue ever writes. A claimed turn carries none, so the
+  index holds exactly the turns still waiting. The value is `continuation` rather than
+  `queued`, because `queued` already means a work item waiting for a cycle, and the index is
+  shared.
+
+One cycle holds one waiting turn
+: A second ask while one waits is refused. A person who presses the button twice would
+  otherwise queue two turns on one conversation, and the second one would run against a
+  history the first one changed.
+
+The claim is a conditional write
+: Two workers poll one index. `claim` writes with `put_if_unchanged`, so the loser reads
+  `None` and polls again rather than running the same turn twice.
+
+### The panel polls while a turn waits
+
+The page shows every turn this cycle holds, newest first, with its status and its message. A
+finished turn links the transcript it wrote.
+
+htmx swaps the `/cycles/<cycle id>/turns` fragment into the panel every `POLL_SECONDS`
+seconds, which is 10. The detail page and the fragment render one partial, so the list cannot
+drift between the two.
+
+The `hx-trigger` attribute appears only while a turn is unfinished. A page where every turn is
+`done` or `failed` stops polling, because nothing on it can change until a person asks again.
+
+### Refusals
+
+The route tells four failures apart, because the right answer differs for each one.
+
+| Failure | What the person reads |
+| --- | --- |
+| The cycle is absent | 404, rather than a flash. The redirect would land on a 404 page. |
+| The CSRF token is stale | Reload the page and try again. |
+| The message is empty or over `MAX_MESSAGE` | That message is empty or too long. |
+| A turn already waits | The sentence `ContinuationQueue` raised. |
+
+The second and third both fail one `validate_on_submit` call, so the route reads
+`form.message.errors` to pick the sentence. A person told to reload a page whose message was
+simply too long reloads for nothing.
+
+## The requested Jira issue, and why the page files nothing
+
+The target page is the widest write in the UI. Every other one changes a record this project
+owns. This one makes the worker create an issue on a Jira board other people read.
+
+The web process holds no Jira credential, and `tests/test_compose.py` enforces that. So the
+button cannot file the issue even if it wanted to. It writes one record reading `requested`,
+and the worker files the issue on its next idle poll. The page then shows the issue key.
+
+```console
+$ curl http://127.0.0.1:8080/api/v1/targets/demo-logging/ticket
+$ curl -X POST http://127.0.0.1:8080/api/v1/targets/demo-logging/ticket
+```
+
+The `GET` returns the composed draft and the stored record together, because both answer one
+question. The draft is composed on every read rather than stored, so the preview and the filed
+issue are the same bytes.
+
+The `POST` refuses three things. An unknown target answers 404. A target that passes answers
+409, and so does a target that already carries an open issue. The refile window never
+answers 409, because a person is informed of it and never blocked by it.
+
+A `failed` record renders the whole Jira rejection body as an error block at the bottom of the
+page. Nothing truncates it. A board refuses a create for reasons that are specific to that
+board, and the body names which.
 
 ## The settings page answers one question
 
@@ -141,26 +459,58 @@ variable the configuration reaches for. The whole web UI holds no authentication
 this matches what the work queue and the council transcripts already show. It is still one
 more reason the `api-authn-authz` target matters.
 
-## htmx is not configured, and the pages still work
+## htmx is vendored, pinned, and served from this origin
 
 The pages load no JavaScript bundle. No bundler enters the repository, and no build step runs.
-htmx swaps the council transcript fragment, and that is the only moving part.
+htmx swaps two fragments, the council transcript and the requested turns panel, and those are
+the only moving parts.
 
-`web.htmx_url` is empty by default, and htmx is not vendored under `static/`. An empty default
-loads no script, so every page renders and every link works out of the box. The transcript
-fragment does not refresh itself until a deployment names the URL.
+`web.htmx_url` defaults to `/static/htmx.min.js`, which this package ships. So a fresh clone
+polls out of the box, and nothing third party loads at runtime. A default pointing at a public
+CDN would load a third party script on every page with nothing checking what arrived. That is
+the failure the `owasp-a08-integrity-failures` target scores, and this project scores itself.
 
-An empty default is the safe one. A default pointing at a public CDN would load a third party
-script on every page with nothing checking what arrived. That is the failure the
-`owasp-a08-integrity-failures` target scores, and this project scores itself.
+### The pin is the record
 
-So a deployment does one of two things.
+`web-assets.toml` is to a vendored script what `mise.toml` is to an OS tool. It names the
+version, the release URL, the destination, and both digests.
 
-1. Set `SODBREAK_WEB_HTMX_URL` and `SODBREAK_WEB_HTMX_INTEGRITY`. The browser then checks
-   the hash of what it loaded.
-2. Drop the file into `src/sodbreak/web/static/` and point the URL at it.
+```console
+$ make vendor-htmx     # fetch the pinned build and verify it
+$ make vendor-check    # hash the committed file and report whether it matches
+```
 
-The transcript route answers either way, because a poll and a page load reach one handler.
+Three things hold the pin together.
+
+1. **The committed file is byte for byte what upstream published.** So the recorded `sha256`
+   is reproducible from the release URL by anyone.
+2. **`tests/test_web_assets.py` hashes the committed file.** A swapped file is a failed test
+   rather than a silent change. That is the same tie `tests/test_compose.py` makes between
+   `mise.toml` and the sandbox image.
+3. **The whitespace hooks skip the path.** A hook that appended one newline would change the
+   digest and break the first claim. `.pre-commit-config.yaml` says so at the exclude.
+
+To move a version: edit `version` in `web-assets.toml`, run `make vendor-htmx`, and commit
+the file with the digests the command prints.
+
+:::{note}
+The pin names htmx 2, not htmx 4. The templates use `hx-get`, `hx-trigger`, and `hx-swap`,
+which is the htmx 2 attribute set. htmx 4 ships an `htmx-2-compat` shim beside its own build,
+which is direct evidence that it changed behavior this project has not read yet. 2.0.11
+shipped after 4.0.0, so the 2 line is current rather than abandoned. `possible_todo.md` holds
+the upgrade.
+:::
+
+### Two overrides stay available
+
+Set `SODBREAK_WEB_HTMX_URL` to a CDN, and set `SODBREAK_WEB_HTMX_INTEGRITY` to the `integrity`
+value in `web-assets.toml`. The browser then checks the hash of what it loaded. A same origin
+file needs no such check, which is why the integrity default is empty.
+
+Set `SODBREAK_WEB_HTMX_URL` to an empty value, and no page loads a script at all. Every page
+still renders and every link still works. The fragments stop refreshing themselves, and the
+transcript page offers a refresh link instead. The routes answer either way, because a poll
+and a page load reach one handler.
 
 ## The API, and why it carries a name prefix
 

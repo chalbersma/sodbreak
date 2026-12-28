@@ -27,12 +27,14 @@ scan over a growing table.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ValidationError
 
+from sodbreak.act.protocol import ActEvent
 from sodbreak.councils.assessment import STANDALONE
 from sodbreak.loop.stages import scorecard_from, scoring_cycle_id
 from sodbreak.models.council import Ballot, CouncilRun, TranscriptEvent, Verdict
@@ -40,8 +42,10 @@ from sodbreak.models.cycle import Cycle, CycleStatus, Stage, StageRecord
 from sodbreak.models.plan import Plan
 from sodbreak.models.score import ProjectState, Scorecard
 from sodbreak.models.work import Question, QuestionStatus, WorkItem, WorkItemStatus
+from sodbreak.models.worker import WorkerFleet, WorkerHeartbeat
 from sodbreak.storage.base import Record, RecordKind, StorageError
 from sodbreak.storage.keys import (
+    WORKER_PARTITION,
     ballot_round_prefix,
     council_key,
     cycle_key,
@@ -54,6 +58,7 @@ from sodbreak.storage.keys import (
     transcript_blob_key,
     verdict_prefix,
     work_key,
+    worker_prefix,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
@@ -328,13 +333,54 @@ class StoreReader:
     def transcript(self, key: str) -> list[TranscriptEvent]:
         """Read one council transcript from the blob store.
 
-        The transcript is JSON Lines, so it stays appendable while a council runs. A line
-        this reader cannot parse is skipped rather than raising, because a half written
-        last line is what a reader sees mid-run. The htmx poll then shows the events so
-        far and picks up the rest on the next poll.
-
         :param key: The object key, which :attr:`Verdict.transcript_key` holds.
         :returns: The events, in the order the council wrote them.
+        """
+        events: list[TranscriptEvent] = []
+        for line in self.jsonl(key):
+            event = _validated(TranscriptEvent, line)
+            if event is not None:
+                events.append(event)
+        return events
+
+    def stage_transcript(self, record: StageRecord, label: str) -> list[ActEvent]:
+        """Read one transcript a stage recorded.
+
+        A council transcript and an Act transcript are both JSON Lines holding a type, a
+        time, and a payload. :class:`~sodbreak.models.council.TranscriptEvent` cannot read
+        an Act line, because its ``type`` is a closed enum and it needs a council id. So
+        this reads into :class:`~sodbreak.act.protocol.ActEvent`, whose ``type`` is a plain
+        string.
+
+        Any other top level value joins the payload. A council line carries ``member_id``
+        and ``round`` beside the payload, and dropping them would render a council
+        transcript with the author missing. So one page reads both shapes.
+
+        :param record: The stage that holds the key.
+        :param label: Which blob key to read, such as ``transcript``.
+        :returns: The events, in the order the stage wrote them, or an empty list when the
+            stage recorded no such key.
+        """
+        events: list[ActEvent] = []
+        for line in self.jsonl(record.blob_keys.get(label, "")):
+            payload = line.pop("payload", {})
+            kept = {key: line.pop(key) for key in ("type", "at") if key in line}
+            if not isinstance(payload, dict):
+                payload = {"value": payload}
+            event = _validated(ActEvent, {**kept, "payload": {**line, **payload}})
+            if event is not None:
+                events.append(event)
+        return events
+
+    def jsonl(self, key: str) -> list[dict[str, Any]]:
+        """Read one JSON Lines object and return the lines it holds.
+
+        A line this reader cannot parse is skipped rather than raising, because a half
+        written last line is what a reader sees mid-run. The htmx poll on the council page
+        then shows the events so far and picks up the rest on the next poll.
+
+        :param key: The object key, or an empty string for nothing to read.
+        :returns: One mapping per readable line, in file order.
         """
         if not key:
             return []
@@ -344,19 +390,18 @@ class StoreReader:
             # BlobNotFoundError subclasses StorageError, so one clause covers an absent
             # transcript and an unreachable bucket. A page renders either way.
             return []
-        events: list[TranscriptEvent] = []
+        lines: list[dict[str, Any]] = []
         for line in text.splitlines():
             stripped = line.strip()
             if not stripped:
                 continue
             try:
-                payload = json.loads(stripped)
+                parsed = json.loads(stripped)
             except json.JSONDecodeError:
                 continue
-            event = _validated(TranscriptEvent, payload)
-            if event is not None:
-                events.append(event)
-        return events
+            if isinstance(parsed, dict):
+                lines.append(parsed)
+        return lines
 
     # --- the work queue ----------------------------------------------------------------
 
@@ -432,6 +477,36 @@ class StoreReader:
         :returns: The open questions, newest first.
         """
         return self.questions(status=QuestionStatus.OPEN, limit=limit)
+
+    # --- the workers ---------------------------------------------------------------------
+
+    def workers(self, limit: int = DEFAULT_LIMIT) -> list[WorkerHeartbeat]:
+        """Read what every worker last said about itself.
+
+        The web process shares nothing with a worker but the two stores, so this query is
+        the only way a page can say whether anything runs. One query returns every worker,
+        because every worker writes into one partition.
+
+        A heartbeat carries no status, so the status index never holds one. That is why
+        this reads a partition rather than a status.
+
+        :param limit: Stop after this many workers.
+        :returns: The heartbeats, the freshest first.
+        """
+        found = _models(
+            WorkerHeartbeat,
+            self.records.query(WORKER_PARTITION, sk_prefix=worker_prefix()),
+        )
+        found.sort(key=lambda beat: beat.updated_at, reverse=True)
+        return found[:limit]
+
+    def fleet(self, now: dt.datetime | None = None) -> WorkerFleet:
+        """Reduce every worker to the one word the page header shows.
+
+        :param now: The current time. ``None`` reads the clock.
+        :returns: The fleet.
+        """
+        return WorkerFleet.of(self.workers(), now or dt.datetime.now(tz=dt.UTC))
 
     # --- health ------------------------------------------------------------------------
 

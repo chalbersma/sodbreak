@@ -25,7 +25,8 @@ import time_machine
 from sodbreak.config import load_settings
 from sodbreak.jira.client import JiraClient
 from sodbreak.jira.feedback import DENIAL, FeedbackChannel, answer_pattern, marker_for
-from sodbreak.jira.queue import WorkQueue, work_record, worker_id
+from sodbreak.jira.queries import epic_queue
+from sodbreak.jira.queue import WorkQueue, clear_reset_flags, work_record, worker_id
 from sodbreak.models.work import QuestionKind, QuestionStatus, WorkItemStatus
 from sodbreak.storage.base import Record, RecordKind
 from sodbreak.storage.keys import question_key, work_key
@@ -36,6 +37,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 START = dt.datetime(2026, 12, 8, 9, 0, tzinfo=dt.UTC)
+
+#: Six hours, the configured default start delay.
+DELAY = 21600
 
 
 class LosingStore(MemoryRecordStore):
@@ -92,7 +96,7 @@ def client(api: FakeApi) -> JiraClient:
     :param api: The fake API.
     :returns: The client.
     """
-    return JiraClient(url="https://jira.example.invalid", api=api, _jql="project = SOD")
+    return JiraClient(url="https://jira.example.invalid", api=api, _epic="SOD-1")
 
 
 @pytest.fixture
@@ -203,19 +207,33 @@ class TestRefreshingTheQueue:
         queue = WorkQueue(client=client, records=records, owner="worker-a")
         assert queue.refresh() == []
 
-    def test_the_configured_query_reaches_jira(
+    def test_the_composed_query_reaches_jira(
         self, records: MemoryRecordStore, api: FakeApi
     ) -> None:
-        """A refresh with no argument has to use the configured query."""
-        client = JiraClient(url="https://jira.example.invalid", api=api, _jql="project = SOD")
+        """A refresh with no argument has to use the query composed from the epic."""
+        client = JiraClient(url="https://jira.example.invalid", api=api, _epic="SOD-1")
         queue = WorkQueue(client=client, records=records, owner="worker-a")
         queue.refresh()
-        assert client.default_jql == "project = SOD"
-        assert api.calls[0][1]["jql"] == "project = SOD"
+        assert client.default_jql == epic_queue("SOD-1")
+        assert api.calls[0][1]["jql"] == epic_queue("SOD-1")
 
     def test_an_explicit_query_wins(self, queue: WorkQueue, api: FakeApi) -> None:
         queue.refresh("key = SOD-9")
         assert api.calls[0][1]["jql"] == "key = SOD-9"
+
+    def test_a_refresh_keeps_the_origin_refresh(self, queue: WorkQueue, api: FakeApi) -> None:
+        """The merge list carries Jira state. This flag is sodbreak state.
+
+        A poll that dropped it would leave a person's request unanswered, and the next
+        cycle would start from the stale commit again.
+        """
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"refresh_from_origin": True}), expected_version=version)
+        api.pages.append({"issues": [an_issue("SOD-1")], "total": 1})
+        assert queue.refresh()[0].refresh_from_origin is True
 
 
 class TestClaimingAnIssue:
@@ -452,6 +470,68 @@ class TestMovingAnIssueAlong:
     def test_an_unknown_issue_takes_no_status(self, queue: WorkQueue) -> None:
         assert queue.set_status("SOD-404", WorkItemStatus.DONE) is None
 
+    def test_a_release_clears_the_token_multiplier(
+        self, queue: WorkQueue, records: MemoryRecordStore
+    ) -> None:
+        """A raised ceiling covers one attempt. The attempt ends when the lease drops."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"token_multiplier": 2.0}), expected_version=version)
+        queue.claim("SOD-1")
+        done = queue.set_status("SOD-1", WorkItemStatus.DONE, release=True)
+        assert done is not None
+        assert done.token_multiplier is None
+
+    def test_a_blocked_issue_keeps_the_token_multiplier(self, queue: WorkQueue) -> None:
+        """A blocked cycle resumes, and it needs the ceiling it started with."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"token_multiplier": 2.0}), expected_version=version)
+        queue.claim("SOD-1")
+        blocked = queue.set_status("SOD-1", WorkItemStatus.BLOCKED)
+        assert blocked is not None
+        assert blocked.token_multiplier == 2.0
+
+    def test_a_release_clears_the_origin_refresh(self, queue: WorkQueue) -> None:
+        """A standing refresh would discard every later cycle's work as it started."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"refresh_from_origin": True}), expected_version=version)
+        queue.claim("SOD-1")
+        done = queue.set_status("SOD-1", WorkItemStatus.FAILED, release=True)
+        assert done is not None
+        assert done.refresh_from_origin is False
+
+    def test_a_release_clears_the_commit_discard(self, queue: WorkQueue) -> None:
+        """A standing discard would throw every later cycle's branch away as it started."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"discard_commits": True}), expected_version=version)
+        queue.claim("SOD-1")
+        done = queue.set_status("SOD-1", WorkItemStatus.FAILED, release=True)
+        assert done is not None
+        assert done.discard_commits is False
+
+    def test_a_blocked_issue_keeps_the_origin_refresh(self, queue: WorkQueue) -> None:
+        """The same cycle resumes, and its workspace step has not run yet."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"refresh_from_origin": True}), expected_version=version)
+        queue.claim("SOD-1")
+        blocked = queue.set_status("SOD-1", WorkItemStatus.BLOCKED)
+        assert blocked is not None
+        assert blocked.refresh_from_origin is True
+
     def test_reading_by_status(self, queue: WorkQueue) -> None:
         queue.refresh()
         queue.claim("SOD-1")
@@ -481,6 +561,218 @@ class TestMovingAnIssueAlong:
         assert queue.lease_seconds == 120
         assert queue.branch_prefix == "bots/"
         assert queue.owner != ""
+
+    def test_the_start_delay_comes_from_the_settings(
+        self, client: JiraClient, records: MemoryRecordStore, no_config_file: Path
+    ) -> None:
+        """A queue built by hand waits on nothing, and a configured one waits six hours."""
+        settings = load_settings(None, jira={"start_delay_seconds": DELAY})
+        queue = WorkQueue.from_settings(settings, client=client, records=records)
+        assert queue.start_delay_seconds == DELAY
+        assert WorkQueue(client=client, records=records).start_delay_seconds == 0
+
+
+class TestClearingTheResetFlags:
+    """A branch reset applies to one cycle, so the flag clears the moment it runs.
+
+    The engine holds a record store and no queue, so this is a module function. It is the
+    first line of defence. :meth:`WorkQueue.set_status` clears the same two fields when the
+    lease drops, which covers a cycle that failed before it built a workspace.
+    """
+
+    def test_both_flags_clear(self, queue: WorkQueue, records: MemoryRecordStore) -> None:
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(
+            item.model_copy(update={"refresh_from_origin": True, "discard_commits": True}),
+            expected_version=version,
+        )
+        cleared = clear_reset_flags(records, "SOD-1")
+        assert cleared is not None
+        assert cleared.refresh_from_origin is False
+        assert cleared.discard_commits is False
+
+    def test_the_stored_item_carries_the_change(
+        self, queue: WorkQueue, records: MemoryRecordStore
+    ) -> None:
+        """A later read has to see it, because the resumed turn is what this guards."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"discard_commits": True}), expected_version=version)
+        clear_reset_flags(records, "SOD-1")
+        again = queue.stored("SOD-1")
+        assert again is not None
+        assert again[0].discard_commits is False
+
+    def test_an_item_with_no_flag_set_is_left_alone(
+        self, queue: WorkQueue, records: MemoryRecordStore
+    ) -> None:
+        """Writing anyway would burn a version on every cycle for nothing."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        assert clear_reset_flags(records, "SOD-1") is None
+        again = queue.stored("SOD-1")
+        assert again is not None
+        assert again[1] == held[1]
+
+    def test_an_absent_item_answers_none(self, records: MemoryRecordStore) -> None:
+        assert clear_reset_flags(records, "SOD-404") is None
+
+    def test_a_write_that_loses_answers_none(self, client: JiraClient) -> None:
+        """A lost race leaves the stored item alone, and the caller carries on."""
+        store = LosingStore()
+        queue = WorkQueue(client=client, records=store, lease_seconds=600, owner="worker-a")
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"discard_commits": True}), expected_version=version)
+        store.lose = True
+        assert clear_reset_flags(store, "SOD-1") is None
+
+
+class TestTheStartDelay:
+    """A new issue waits before any worker claims it.
+
+    A person writes an issue and then keeps editing it. The summary changes, the description
+    grows, and the acceptance criteria arrive last. A cycle that starts on the first poll
+    plans against half an issue.
+
+    The clock runs from the Jira create time, which Jira sets once and never moves. The
+    search also asks for ``updated``, which would restart the clock on every edit. The queue
+    does not read it.
+    """
+
+    @pytest.fixture
+    def api(self) -> FakeApi:
+        """Build a fake holding one issue Jira created at :data:`START`.
+
+        :returns: The fake.
+        """
+        return FakeApi([{"issues": [an_issue("SOD-1", created=START.isoformat())], "total": 1}])
+
+    @pytest.fixture
+    def queue(self, client: JiraClient, records: MemoryRecordStore) -> WorkQueue:
+        """Build a queue that holds a new issue for six hours.
+
+        :param client: The Jira client.
+        :param records: The record store.
+        :returns: The queue.
+        """
+        return WorkQueue(
+            client=client,
+            records=records,
+            lease_seconds=600,
+            owner="worker-a",
+            start_delay_seconds=DELAY,
+        )
+
+    def test_a_fresh_issue_is_not_claimed(self, queue: WorkQueue) -> None:
+        with time_machine.travel(START + dt.timedelta(hours=5), tick=False):
+            assert queue.next_item() is None
+
+    @staticmethod
+    def _page(**fields: object) -> dict[str, object]:
+        """Build one scripted search answer holding the issue.
+
+        :class:`FakeApi` pops one page per search, and every poll searches, so a test that
+        polls twice scripts two pages.
+
+        :param fields: Field values that replace the defaults.
+        :returns: The page.
+        """
+        return {"issues": [an_issue("SOD-1", created=START.isoformat(), **fields)], "total": 1}
+
+    def test_the_issue_claims_once_the_wait_ends(self, queue: WorkQueue, api: FakeApi) -> None:
+        with time_machine.travel(START + dt.timedelta(hours=5), tick=False) as traveller:
+            assert queue.next_item() is None
+            api.pages.append(self._page())
+            traveller.move_to(START + dt.timedelta(hours=7))
+            claimed = queue.next_item()
+        assert claimed is not None
+        assert claimed.key == "SOD-1"
+
+    def test_claim_is_the_gate_rather_than_the_poll_loop(self, queue: WorkQueue) -> None:
+        """The web process and a second worker reach claim without ever calling next_item."""
+        with time_machine.travel(START + dt.timedelta(hours=1), tick=False):
+            queue.refresh()
+            assert queue.claim("SOD-1") is None
+
+    def test_a_held_issue_still_reads_as_claimable(self, queue: WorkQueue) -> None:
+        """The lease question and the delay question stay apart, and the page prints one."""
+        with time_machine.travel(START + dt.timedelta(hours=1), tick=False):
+            item = queue.refresh()[0]
+            assert item.is_claimable(dt.datetime.now(tz=dt.UTC)) is True
+            assert item.is_held(dt.datetime.now(tz=dt.UTC), DELAY) is True
+
+    def test_an_edit_does_not_extend_the_wait(self, queue: WorkQueue, api: FakeApi) -> None:
+        """This is the whole point of reading created rather than updated."""
+        with time_machine.travel(START + dt.timedelta(hours=5), tick=False) as traveller:
+            queue.refresh()
+            edited = START + dt.timedelta(hours=5, minutes=30)
+            traveller.move_to(edited)
+            api.pages.append(self._page(summary="A later summary", updated=edited.isoformat()))
+            again = queue.refresh()[0]
+            assert again.summary == "A later summary"
+            assert again.jira_created_at == START
+            api.pages.append(self._page(summary="A later summary", updated=edited.isoformat()))
+            traveller.move_to(START + dt.timedelta(hours=7))
+            assert queue.next_item() is not None
+
+    def test_a_refresh_carries_the_create_time_onto_a_known_item(
+        self, client: JiraClient, records: MemoryRecordStore, api: FakeApi
+    ) -> None:
+        """Every item stored before this feature holds none, and a poll fills it in."""
+        plain = FakeApi([{"issues": [an_issue("SOD-1")], "total": 1}])
+        bare = JiraClient(url=client.url, api=plain, _epic="SOD-1")
+        first = WorkQueue(client=bare, records=records)
+        assert first.refresh()[0].jira_created_at is None
+        later = WorkQueue(client=client, records=records, start_delay_seconds=DELAY)
+        assert later.refresh()[0].jira_created_at == START
+
+    def test_a_refresh_keeps_the_override(self, queue: WorkQueue, api: FakeApi) -> None:
+        """The regression the refresh merge list protects, and the one most likely to break.
+
+        A refresh runs on every poll. Merging ``skip_start_delay`` from the Jira side would
+        put the issue back on hold seconds after a person started it.
+        """
+        with time_machine.travel(START + dt.timedelta(hours=1), tick=False):
+            queue.refresh()
+            held = queue.stored("SOD-1")
+            assert held is not None
+            item, version = held
+            queue.save(item.model_copy(update={"skip_start_delay": True}), expected_version=version)
+            api.pages.append(self._page())
+            again = queue.refresh()[0]
+            assert again.skip_start_delay is True
+            assert queue.claim("SOD-1") is not None
+
+    def test_a_zero_delay_claims_at_once(
+        self, client: JiraClient, records: MemoryRecordStore
+    ) -> None:
+        """This is how an operator turns the feature off."""
+        queue = WorkQueue(client=client, records=records, start_delay_seconds=0)
+        with time_machine.travel(START, tick=False):
+            assert queue.next_item() is not None
+
+    @pytest.mark.parametrize("delay", [0, 60, DELAY])
+    def test_an_issue_with_no_create_time_claims_at_once(
+        self, client: JiraClient, records: MemoryRecordStore, delay: int
+    ) -> None:
+        """The fail open rule. A parse bug must not freeze the whole queue."""
+        plain = FakeApi([{"issues": [an_issue("SOD-1")], "total": 1}])
+        queue = WorkQueue(
+            client=JiraClient(url=client.url, api=plain, _epic="SOD-1"),
+            records=records,
+            start_delay_seconds=delay,
+        )
+        with time_machine.travel(START, tick=False):
+            assert queue.next_item() is not None
 
 
 class TestAskingAQuestion:

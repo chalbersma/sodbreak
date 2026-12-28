@@ -1,0 +1,136 @@
+{#
+  One stage transcript, rendered for a person.
+
+  The file is JSON Lines, and a raw dump is unreadable. So each event picks a shape. An
+  `attempts` event carries one mapping per tool call, and that is the event a person reads
+  after a failure. Every other event falls back to a key and value list.
+
+  A long argument or a long result sits inside a details element. One Act run makes dozens
+  of calls, and a page that opened every one of them would bury the shape of the run.
+
+  Jinja escapes everything here. A tool result holds model output and file contents, so no
+  template on this page adds the safe filter.
+#}
+{% extends "base.html" %}
+{% block title %}{{ record.stage }} transcript{% endblock %}
+{% block heading %}{{ record.stage|capitalize }} transcript{% endblock %}
+
+{#
+  Render one payload value as text. A string stays as it is, because a clipped tool result
+  is already the text a person wants. A list or a mapping becomes indented JSON. A missing
+  value renders nothing, so `block_of` drops it rather than printing the word None.
+#}
+{% macro value_of(value) %}
+  {%- if value is none -%}
+  {%- elif value is string -%}
+    {{ value }}
+  {%- elif value is mapping or (value is sequence and value is not string) -%}
+    {{ value | pretty_json }}
+  {%- else -%}
+    {{ value }}
+  {%- endif -%}
+{% endmacro %}
+
+{% macro block_of(label, value) %}
+  {% set text = value_of(value) | trim %}
+  {% if text %}
+    <details class="call-part" {% if text | length < 200 %}open{% endif %}>
+      <summary>{{ label }}</summary>
+      <pre class="body">{{ text }}</pre>
+    </details>
+  {% endif %}
+{% endmacro %}
+
+{% block content %}
+  <dl class="pairs">
+    <dt>Cycle</dt>
+    <dd><a href="{{ url_for('cycles.detail', cycle_id=cycle.id) }}">{{ cycle.id }}</a></dd>
+    <dt>Stage</dt>
+    <dd>
+      {{ record.stage }} &middot; {{ record.status }}
+      {% if record.hit_token_limit() %}
+        <span class="tag warn" title="This stage used its whole token allowance.">token limit</span>
+      {% endif %}
+      {% if record.unverified is not none %}
+        <span class="tag warn" title="This stage edited code and got no check to pass, so it committed nothing.">unverified</span>
+      {% endif %}
+    </dd>
+    <dt>Summary</dt><dd>{{ record.error or record.summary or 'none recorded' }}</dd>
+    {% if record.unverified is not none %}
+      <dt>Failed checks</dt>
+      <dd>
+        {% for command in record.unverified.failed_commands %}
+          <code>{{ command }}</code>{%- if not loop.last %}, {% endif %}
+        {% else %}
+          no check ran at all
+        {% endfor %}
+        <span class="meta">after {{ record.unverified.attempts }}
+          attempt{{ '' if record.unverified.attempts == 1 else 's' }}</span>
+      </dd>
+    {% endif %}
+    <dt>Cost</dt>
+    <dd>
+      {{ record.usage.requests }} requests, {{ record.usage.total_tokens }} tokens,
+      {{ '$%.4f'|format(record.usage.usd) }}
+    </dd>
+    <dt>Object</dt><dd><code>{{ key }}</code></dd>
+  </dl>
+
+  <section>
+    <h2>{{ events | length }} events</h2>
+    <p class="note">
+      The stage wrote this file once, after it finished, so the page does not refresh
+      itself. A council transcript grows while its council runs, and that page polls.
+    </p>
+    <ol class="transcript">
+      {% for event in events %}
+        {% set calls = event.payload.get('calls') %}
+        <li class="event {{ event.type }}">
+          <span class="when">{{ event.at }}</span>
+          <span class="what">{{ event.type }}</span>
+          {% if event.payload.get('round') %}<span class="tag">round {{ event.payload['round'] }}</span>{% endif %}
+          {% if event.payload.get('member_id') %}<span class="who">{{ event.payload['member_id'] }}</span>{% endif %}
+
+          {% if calls and calls[0] is mapping %}
+            {# The `attempts` event. One mapping per tool call, with what came back. #}
+            <ol class="calls">
+              {% for call in calls %}
+                <li class="call{{ ' refused' if call.get('refused') }}">
+                  <code class="tool">{{ call.get('tool', 'unknown tool') }}</code>
+                  {% if call.get('refused') %}
+                    <span class="tag bad" title="The sandbox refused this call.">refused</span>
+                  {% elif call.get('result') is none %}
+                    <span class="tag warn" title="The run ended before this call answered.">no answer</span>
+                  {% endif %}
+                  {{ block_of('arguments', call.get('args')) }}
+                  {{ block_of('result', call.get('result')) }}
+                </li>
+              {% endfor %}
+            </ol>
+          {% elif calls %}
+            {# The `tools` event. Tool names alone, in call order, with repeats. #}
+            <p class="meta">
+              {% for name in calls %}
+                <code>{{ name }}</code>{% if not loop.last %} &rarr; {% endif %}
+              {% endfor %}
+            </p>
+          {% else %}
+            <dl class="payload">
+              {% for field, value in event.payload.items() | sort %}
+                {% if field not in ('round', 'member_id') %}
+                  <dt>{{ field }}</dt>
+                  <dd>{{ value_of(value) | trim }}</dd>
+                {% endif %}
+              {% endfor %}
+            </dl>
+          {% endif %}
+        </li>
+      {% else %}
+        <li>
+          The blob store holds nothing at this key. A dry run and a stage that raised before
+          its first event both read this way.
+        </li>
+      {% endfor %}
+    </ol>
+  </section>
+{% endblock %}

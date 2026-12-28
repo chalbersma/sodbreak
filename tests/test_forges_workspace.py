@@ -376,6 +376,197 @@ class TestTheScratchExclusion:
         assert not (workspace.path / ".gitignore").exists()
 
 
+def push_to_origin(upstream: Path, branch: str, name: str, text: str, message: str) -> str:
+    """Commit one file on a work branch inside the stand-in forge repository.
+
+    This plays the part of a person who cloned the repository, fixed what the agent could
+    not, and pushed. The stand-in forge is a normal repository with ``main`` checked out,
+    so the helper moves off ``main`` and back again. ``switch -c`` creates the branch, and
+    plain ``switch`` reuses one a push already put there.
+
+    :param upstream: The stand-in forge repository root.
+    :param branch: The work branch.
+    :param name: The file name.
+    :param text: The file content.
+    :param message: The commit message.
+    :returns: The short sha of the new commit.
+    """
+    try:
+        git("switch", "--quiet", branch, cwd=upstream)
+    except GitError:
+        git("switch", "--quiet", "-c", branch, cwd=upstream)
+    commit_file(upstream, name, text, message)
+    sha = git("rev-parse", "--short", "HEAD", cwd=upstream)
+    git("switch", "--quiet", "main", cwd=upstream)
+    return sha
+
+
+@requires_git
+class TestRefreshingFromOrigin:
+    """A person who fixed the branch by hand and pushed may ask a retry to start there.
+
+    The whole feature exists because nothing else in this module moves a work branch. The
+    mirror fetches a pushed commit into ``refs/remotes/origin/``, and ``refs/heads/`` stays
+    where sodbreak left it.
+    """
+
+    def test_the_branch_moves_to_the_pushed_commit(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        sha = push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        assert manager.refresh_branch(workspace) == sha
+
+    def test_the_pushed_file_lands_in_the_working_tree(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        manager.refresh_branch(workspace)
+        assert (workspace.path / "fix.txt").read_text(encoding="utf-8") == "by hand\n"
+
+    def test_a_commit_the_agent_wrote_is_discarded(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """The reset is hard, so the pushed commit wins outright."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "agent.txt", "broken\n", "feat: broken")
+        push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        manager.refresh_branch(workspace)
+        assert [commit.subject for commit in manager.commits(workspace)] == ["fix: by hand"]
+        assert not (workspace.path / "agent.txt").exists()
+
+    def test_an_uncommitted_edit_is_discarded(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """A failed Act run leaves edits behind, and the caller asked for origin's commit."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        (workspace.path / "README.md").write_text("# edited\n", encoding="utf-8")
+        push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        manager.refresh_branch(workspace)
+        assert (workspace.path / "README.md").read_text(encoding="utf-8") == "# upstream\n"
+
+    def test_an_untracked_file_is_discarded(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        (workspace.path / "scratch.txt").write_text("left over\n", encoding="utf-8")
+        push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        manager.refresh_branch(workspace)
+        assert not (workspace.path / "scratch.txt").exists()
+
+    def test_the_harness_scratch_directory_survives(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """The clean drops the ``-x``, so an excluded path stays. This is the reason why."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        scratch = workspace.path / SCRATCH_DIR.rstrip("/")
+        scratch.mkdir()
+        (scratch / "state.json").write_text("{}\n", encoding="utf-8")
+        push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        manager.refresh_branch(workspace)
+        assert (scratch / "state.json").exists()
+
+    def test_an_unpushed_branch_is_not_an_error(self, manager: WorkspaceManager) -> None:
+        """Nobody pushed, so there is nothing to move to. The cycle keeps what it has."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "agent.txt", "progress\n", "feat: progress")
+        assert manager.refresh_branch(workspace) is None
+        assert [commit.subject for commit in manager.commits(workspace)] == ["feat: progress"]
+
+    def test_the_default_branch_is_refused(self, manager: WorkspaceManager) -> None:
+        """A hard reset onto the default branch is exactly what the gate exists to stop."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        with pytest.raises(ProtectedBranchError, match="default branch"):
+            manager.refresh_branch(Workspace(path=workspace.path, branch="main", name="SOD-1"))
+
+    def test_a_branch_without_the_prefix_is_refused(self, manager: WorkspaceManager) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        with pytest.raises(ProtectedBranchError, match="prefix"):
+            manager.refresh_branch(
+                Workspace(path=workspace.path, branch="feature/whatever", name="SOD-1")
+            )
+
+    def test_a_branch_the_agent_pushed_refreshes_to_itself(self, manager: WorkspaceManager) -> None:
+        """No person pushed, so the refresh is a no-op rather than a loss."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "agent.txt", "progress\n", "feat: progress")
+        manager.push(workspace)
+        before = git("rev-parse", "HEAD", cwd=workspace.path)
+        manager.refresh_branch(workspace)
+        assert git("rev-parse", "HEAD", cwd=workspace.path) == before
+
+
+@requires_git
+class TestDiscardingTheBranch:
+    """A cycle can leave a branch worse than it found it, and a person wants it gone.
+
+    This is the opposite move to the refresh. The refresh takes what origin holds for the
+    same branch. The discard takes the default branch, so every commit on the work branch
+    goes away.
+    """
+
+    def test_the_branch_reads_the_default_branch_tip(self, manager: WorkspaceManager) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "bad.txt", "wrong\n", "feat: the wrong thing")
+        tip = git("rev-parse", "--short", "refs/remotes/origin/main", cwd=workspace.path)
+        assert manager.discard_branch(workspace) == tip
+
+    def test_every_commit_on_the_branch_goes_away(self, manager: WorkspaceManager) -> None:
+        """``commits`` reads ``base_ref()..HEAD``, so a discarded branch reports nothing."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "one.txt", "1\n", "feat: one")
+        commit_file(workspace.path, "two.txt", "2\n", "feat: two")
+        manager.discard_branch(workspace)
+        assert manager.commits(workspace) == []
+        assert not (workspace.path / "one.txt").exists()
+        assert not (workspace.path / "two.txt").exists()
+
+    def test_an_uncommitted_edit_goes_away(self, manager: WorkspaceManager) -> None:
+        """The hard reset is the promise rather than a side effect."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        (workspace.path / "README.md").write_text("# edited\n", encoding="utf-8")
+        manager.discard_branch(workspace)
+        assert (workspace.path / "README.md").read_text(encoding="utf-8") == "# upstream\n"
+
+    def test_an_untracked_file_goes_away(self, manager: WorkspaceManager) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        (workspace.path / "scratch.txt").write_text("left over\n", encoding="utf-8")
+        manager.discard_branch(workspace)
+        assert not (workspace.path / "scratch.txt").exists()
+
+    def test_the_harness_scratch_directory_survives(self, manager: WorkspaceManager) -> None:
+        """The clean carries no ``-x``, so an excluded path stays. Same reason as the refresh."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        scratch = workspace.path / SCRATCH_DIR.rstrip("/")
+        scratch.mkdir()
+        (scratch / "state.json").write_text("{}\n", encoding="utf-8")
+        manager.discard_branch(workspace)
+        assert (scratch / "state.json").exists()
+
+    def test_a_commit_a_person_pushed_to_the_default_branch_arrives(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """The reset runs after the fetch, so the base is the most recent commit."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file(upstream, "later.txt", "later\n", "feat: later on main")
+        manager.discard_branch(workspace)
+        assert (workspace.path / "later.txt").read_text(encoding="utf-8") == "later\n"
+
+    def test_the_default_branch_is_refused(self, manager: WorkspaceManager) -> None:
+        """Resetting the default branch is exactly what the gate exists to stop."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        with pytest.raises(ProtectedBranchError, match="default branch"):
+            manager.discard_branch(Workspace(path=workspace.path, branch="main", name="SOD-1"))
+
+    def test_a_branch_without_the_prefix_is_refused(self, manager: WorkspaceManager) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        with pytest.raises(ProtectedBranchError, match="prefix"):
+            manager.discard_branch(
+                Workspace(path=workspace.path, branch="feature/whatever", name="SOD-1")
+            )
+
+
 @requires_git
 class TestReadingTheWork:
     """The cycle record needs the commits, the diff, and the changed files."""
@@ -456,6 +647,52 @@ class TestTheCommitMessage:
             "Plan-Step: step-3, step-4\n"
             "Jira: SOD-412"
         )
+
+    def test_the_co_author_reads_last(self) -> None:
+        """The trace comes first. A credit is the signature at the bottom."""
+        message = commit_message(
+            "feat(api): require auth",
+            targets=["api-authn-authz"],
+            step_ids=["step-3"],
+            work_item_key="SOD-412",
+            co_authors=["Claude Opus 5.5 <noreply@anthropic.com>"],
+        )
+        assert message.splitlines()[-1] == (
+            "Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>"
+        )
+
+    def test_two_models_get_two_lines(self) -> None:
+        """A plan and a run from two models credit both, which is what was asked for."""
+        message = commit_message(
+            "feat: x",
+            co_authors=[
+                "Claude Opus 5.5 <noreply@anthropic.com>",
+                "deepseek-v3 <noreply@fireworks.ai>",
+            ],
+        )
+        assert message == (
+            "feat: x\n\n"
+            "Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\n"
+            "Co-authored-by: deepseek-v3 <noreply@fireworks.ai>"
+        )
+
+    def test_the_co_author_shares_the_trailer_block(self) -> None:
+        """Git reads one block. A blank line above would end the trailers early."""
+        message = commit_message(
+            "feat: x",
+            body="Why.",
+            work_item_key="SOD-1",
+            co_authors=["Claude Opus 5.5 <noreply@anthropic.com>"],
+        )
+        assert "SOD-1\nCo-authored-by:" in message
+
+    def test_no_co_author_adds_no_line(self) -> None:
+        """A test run credits nobody, so the message has to read the same as before."""
+        assert commit_message("feat: x", work_item_key="SOD-1") == "feat: x\n\nJira: SOD-1"
+
+    def test_a_blank_co_author_is_dropped(self) -> None:
+        """An empty credit would read as a line git cannot parse."""
+        assert commit_message("feat: x", co_authors=["", "   "]) == "feat: x"
 
     def test_the_trailers_round_trip_through_the_commit_model(self) -> None:
         """The message and the parser have to agree, or the audit trail breaks."""
@@ -566,6 +803,39 @@ class TestCommitting:
         assert commit.trailer("Plan-Step") == "step-2"
         assert commit.trailer("Jira") == "SOD-412"
 
+    def test_both_co_authors_survive_the_round_trip(self, manager: WorkspaceManager) -> None:
+        """Git has to hand back two lines for one name, or the credit is lost."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        (workspace.path / "api.py").write_text("x = 1\n", encoding="utf-8")
+        manager.commit(
+            workspace,
+            commit_message(
+                "feat(api): require auth",
+                work_item_key="SOD-412",
+                co_authors=[
+                    "Claude Opus 5.5 <noreply@anthropic.com>",
+                    "deepseek-v3 <noreply@fireworks.ai>",
+                ],
+            ),
+        )
+        commit = manager.commits(workspace)[0]
+        assert commit.trailers("Co-authored-by") == [
+            "Claude Opus 5.5 <noreply@anthropic.com>",
+            "deepseek-v3 <noreply@fireworks.ai>",
+        ]
+
+    def test_the_committer_is_sodbreak_and_not_the_model(self, manager: WorkspaceManager) -> None:
+        """A co-author is a credit. The author stays the worker that ran the commit."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        (workspace.path / "api.py").write_text("x = 1\n", encoding="utf-8")
+        manager.commit(
+            workspace,
+            commit_message("feat: x", co_authors=["Claude Opus 5.5 <noreply@anthropic.com>"]),
+        )
+        assert git("log", "-1", "--format=%an <%ae>", cwd=workspace.path) == (
+            "sodbreak <sodbreak@sodbreak.invalid>"
+        )
+
     def test_the_scratch_directory_stays_out(self, manager: WorkspaceManager) -> None:
         """The harness writes scratch inside the working tree, and it is not the plan."""
         workspace = manager.add("SOD-1", "sodbreak/sod-1")
@@ -618,6 +888,26 @@ class TestTheCommitModel:
         body = "Jira: SOD-1\nJira: SOD-2"
         assert Commit(sha="0123456", body=body).trailer("Jira") == "SOD-2"
 
+    def test_every_co_author_reads_back(self) -> None:
+        """Two models can write one commit, so one value per name is not enough."""
+        body = (
+            "Jira: SOD-1\n"
+            "Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\n"
+            "Co-authored-by: deepseek-v3 <noreply@fireworks.ai>"
+        )
+        assert Commit(sha="0123456", body=body).trailers("Co-authored-by") == [
+            "Claude Opus 5.5 <noreply@anthropic.com>",
+            "deepseek-v3 <noreply@fireworks.ai>",
+        ]
+
+    def test_the_plural_reader_keeps_message_order(self) -> None:
+        """The plan ran first, so the president has to read first."""
+        body = "Jira: SOD-1\nJira: SOD-2"
+        assert Commit(sha="0123456", body=body).trailers("Jira") == ["SOD-1", "SOD-2"]
+
+    def test_an_absent_trailer_reads_as_an_empty_list(self) -> None:
+        assert Commit(sha="0123456", body="no trailers here").trailers("Jira") == []
+
 
 @requires_git
 class TestThePushGate:
@@ -647,6 +937,85 @@ class TestThePushGate:
         commit_file_in(workspace.path, "new.py", "x = 1\n", "feat: add a file")
         manager.push(workspace)
         assert git("rev-parse", "refs/heads/main", cwd=upstream) == before
+
+
+@requires_git
+class TestTheForcedPush:
+    """A discarded branch sits behind origin, so the push needs a lease.
+
+    The lease is the whole safety property. A person who pushed a fix to the work branch
+    after the mirror last fetched wins the race, and the push fails rather than taking
+    their commit away.
+    """
+
+    def test_an_ordinary_push_refuses_the_rewind(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """This is why the force exists. Without it the feature does not work."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "bad.py", "x = 1\n", "feat: the wrong thing")
+        manager.push(workspace)
+        manager.discard_branch(workspace)
+        with pytest.raises(GitError):
+            manager.push(workspace)
+        assert git("rev-parse", "--verify", "refs/heads/sodbreak/sod-1", cwd=upstream)
+
+    def test_the_forced_push_lands_the_rewind(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "bad.py", "x = 1\n", "feat: the wrong thing")
+        manager.push(workspace)
+        manager.discard_branch(workspace)
+        assert manager.push(workspace, force=True) == "sodbreak/sod-1"
+        assert git("rev-parse", "refs/heads/sodbreak/sod-1", cwd=upstream) == git(
+            "rev-parse", "refs/heads/main", cwd=upstream
+        )
+
+    def test_the_lease_names_the_commit_origin_held(
+        self, manager: WorkspaceManager, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "bad.py", "x = 1\n", "feat: the wrong thing")
+        held = git("rev-parse", "HEAD", cwd=workspace.path)
+        manager.push(workspace)
+        manager.discard_branch(workspace)
+        with caplog.at_level("INFO"):
+            manager.push(workspace, force=True)
+        assert f"carries a lease on {held}" in caplog.text
+
+    def test_a_commit_pushed_after_the_fetch_stops_the_push(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """The check that protects a person's own pushed fix."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "bad.py", "x = 1\n", "feat: the wrong thing")
+        manager.push(workspace)
+        manager.discard_branch(workspace)
+        saved = push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        with pytest.raises(GitError):
+            manager.push(workspace, force=True)
+        assert git("rev-parse", "--short", "refs/heads/sodbreak/sod-1", cwd=upstream) == saved
+
+    def test_a_branch_origin_never_saw_needs_no_lease(
+        self, manager: WorkspaceManager, upstream: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A lease on a branch that does not exist would refuse every first push."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "new.py", "x = 1\n", "feat: add a file")
+        with caplog.at_level("INFO"):
+            assert manager.push(workspace, force=True) == "sodbreak/sod-1"
+        assert "needs no lease" in caplog.text
+        assert git("rev-parse", "--verify", "refs/heads/sodbreak/sod-1", cwd=upstream)
+
+    def test_the_default_branch_is_refused_before_any_lease(
+        self, manager: WorkspaceManager
+    ) -> None:
+        """The gate runs first, so a force cannot reach the default branch."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        hijacked = Workspace(path=workspace.path, branch="main", name="SOD-1")
+        with pytest.raises(ProtectedBranchError, match="default branch"):
+            manager.push(hijacked, force=True)
 
 
 @requires_git

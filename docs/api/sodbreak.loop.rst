@@ -13,5 +13,6 @@ Submodules
    :maxdepth: 4
 
    sodbreak.loop.budget
+   sodbreak.loop.continuations
    sodbreak.loop.engine
    sodbreak.loop.stages

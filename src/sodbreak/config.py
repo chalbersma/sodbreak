@@ -26,8 +26,10 @@ from __future__ import annotations
 import enum
 import itertools
 import os
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import (
@@ -47,6 +49,8 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
 # build. So this list is load bearing, not decoration.
 __all__ = [
     "DEFAULT_CONFIG_PATHS",
+    "DEFAULT_TIMEZONE",
+    "ISSUE_KEY_PATTERN",
     "SECRET_FIELD_NAMES",
     "ActSettings",
     "Aggregator",
@@ -83,6 +87,14 @@ DEFAULT_CONFIG_PATHS: tuple[Path, ...] = (
     Path("config/sodbreak.local.toml"),
     Path("sodbreak.local.toml"),
 )
+
+#: The zone that names a day in a Jira summary comment. This is the one display zone in the
+#: project. Every stored time is UTC and stays UTC, so nothing else reads it.
+DEFAULT_TIMEZONE = "America/Los_Angeles"
+
+#: The shape of a Jira issue key, such as ``ABC-12``. A project key starts with a letter and
+#: carries letters, digits, and underscores after it.
+ISSUE_KEY_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*-[0-9]+$")
 
 #: Field names that a TOML file must never supply. See :class:`SecretDeniedTomlSource`.
 SECRET_FIELD_NAMES: frozenset[str] = frozenset(
@@ -280,11 +292,13 @@ class CouncilShape(BaseModel):
 
 
 class JiraSettings(BaseModel):
-    """The Jira work queue.
+    """The Jira work queue, and the issues sodbreak files into it.
 
-    The JQL query is configuration because the queue is a filter over an existing board.
-    A project that marks work ready with a label needs a different query than one that
-    uses a status.
+    **One project, one epic.** :attr:`project_key` and :attr:`epic` together compose the
+    queue, through :func:`~sodbreak.jira.queries.epic_queue`. Every issue under the epic
+    that nobody has finished is work for sodbreak. So the query is derived rather than
+    configured, and the epic is the whole gate on what the agent touches. A board that
+    spells the epic link a different way still runs through ``sodbreak worker --jql``.
 
     Jira Cloud and Jira Data Center differ in two ways that reach the code. Cloud
     authenticates an email address and an API token through basic authentication, and Data
@@ -293,19 +307,60 @@ class JiraSettings(BaseModel):
     both. ``None`` derives the answer from :attr:`url`, because a Cloud site always sits
     under ``atlassian.net``.
 
-    Three fields default to an empty string, and that is the safe default rather than a
+    Four fields default to an empty string, and that is the safe default rather than a
     missing one. Each one is private, so the tracked configuration file leaves it blank. A
     default here would survive a replaced file, and ``SODBREAK_CONFIG_FILE`` pointing at an
-    absent path leaves nothing else. The query is the one that matters: it is the whole gate
-    on what the agent touches, because :meth:`~sodbreak.jira.queue.WorkQueue.refresh` writes
-    every matched issue into the store and nothing filters a second time. So an unconfigured
-    process reaches no board at all.
+    absent path leaves nothing else. So an unconfigured process reaches no board at all.
+
+    **The framework files its own issues.** A failing target gets one Jira issue, of type
+    :attr:`framework_type`, carrying a ``sbstandard:<target_id>`` label. That issue then
+    enters the same queue as any other. :attr:`auto_file_framework` decides whether the
+    worker files one on its own, and it is off by default. :attr:`max_framework_issues`
+    caps how many stay open at once, and :attr:`refile_after_days` stops a closed issue
+    from coming straight back.
+
+    :attr:`start_delay_seconds` holds a new issue back. A person writes an issue and then
+    keeps editing it, and a cycle that starts at once plans against half an issue. The clock
+    runs from the time Jira created the issue, so an edit does not move it. A person who
+    wants the work sooner starts one issue early from the web UI, the API, or
+    ``sodbreak work start``.
+
+    :attr:`summary_timezone` is the only display zone in the project. Every stored time is
+    UTC and stays UTC. A day heading in a summary comment is a reading aid though, and a
+    person reads it in their own day. A cycle that finishes at 18:30 Pacific is already the
+    next day in UTC, so a UTC heading would file half a week's work under the wrong date.
     """
 
     url: str = ""
     project_key: str = ""
-    jql: str = ""
+    epic: str = Field(
+        default="",
+        description="The epic every work issue hangs under, such as ABC-12.",
+    )
+    framework_type: str = Field(
+        default="",
+        description="The issue type a framework issue takes. Empty files nothing.",
+    )
+    auto_file_framework: bool = Field(
+        default=False,
+        description="Let the worker file an issue for a failing target with no person asking.",
+    )
+    max_framework_issues: int = Field(
+        default=3,
+        ge=1,
+        description="How many framework issues stay open in the epic at once, at most.",
+    )
+    refile_after_days: int = Field(
+        default=180,
+        ge=0,
+        description="How long a closed framework issue blocks a replacement. 0 never refiles.",
+    )
     lease_seconds: int = Field(default=3600, ge=60)
+    start_delay_seconds: int = Field(
+        default=21600,
+        ge=0,
+        description="How long a new issue waits after Jira created it. 0 starts work at once.",
+    )
     page_size: int = Field(default=50, ge=1, le=100)
     cloud: bool | None = Field(
         default=None,
@@ -315,6 +370,94 @@ class JiraSettings(BaseModel):
         default=True,
         description="Post a Jira comment when the loop needs a human answer.",
     )
+    comment_summary: bool = Field(
+        default=True,
+        description="Comment one executive summary per ISO week of delivered work.",
+    )
+    summary_timezone: str = Field(
+        default=DEFAULT_TIMEZONE,
+        description="The IANA zone that names the day in a summary comment. Stored times stay UTC.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_jql(cls, data: Any) -> Any:
+        """Refuse the removed ``jira.jql`` key by name.
+
+        The model sets ``extra="ignore"``, so a stale ``jql`` in a local file or in the
+        environment would otherwise drop in silence. The queue would then switch from the
+        query a person wrote to the epic, and nothing would say so. The whole gate on what
+        the agent touches must not move quietly.
+
+        :param data: The raw input, before validation.
+        :raises ValueError: The input carries ``jql``.
+        :returns: The input unchanged.
+        """
+        if isinstance(data, dict) and "jql" in data:
+            raise ValueError(
+                "jira.jql is gone. The queue is now jira.project_key plus jira.epic, and "
+                "sodbreak composes the query. Remove jql and set jira.epic, or export "
+                "SODBREAK_JIRA_EPIC. Unset SODBREAK_JIRA_JQL as well. To keep a hand written "
+                "query for one run, pass sodbreak worker --jql."
+            )
+        return data
+
+    @field_validator("epic")
+    @classmethod
+    def _issue_key_shape(cls, value: str) -> str:
+        """Refuse an epic that is not a Jira issue key.
+
+        A person reaches for the epic name or its summary here, and both load fine and
+        return an empty queue. An empty queue reads as a quiet board rather than as a
+        misconfiguration, so the shape is checked at startup instead.
+
+        :param value: The configured epic.
+        :raises ValueError: The value is not an issue key.
+        :returns: The value unchanged.
+        """
+        if value and not ISSUE_KEY_PATTERN.match(value):
+            raise ValueError(
+                f"jira.epic {value!r} is not a Jira issue key. It takes the shape ABC-12, "
+                "which is the project key, a hyphen, and the issue number."
+            )
+        return value
+
+    @field_validator("summary_timezone")
+    @classmethod
+    def _known_zone(cls, value: str) -> str:
+        """Refuse a zone name the system cannot resolve.
+
+        A typo here would otherwise pass startup and fail on the first finished cycle,
+        which is hours later and far from the cause.
+
+        :param value: The configured zone name.
+        :raises ValueError: The name is not an IANA zone on this system.
+        :returns: The name unchanged.
+        """
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"jira.summary_timezone {value!r} is not an IANA zone") from exc
+        return value
+
+    @model_validator(mode="after")
+    def _epic_belongs_to_the_project(self) -> JiraSettings:
+        """Refuse an epic from a different project than :attr:`project_key`.
+
+        A mismatched pair is a copy error, and it produces an empty queue with no stated
+        reason. The two values arrive from different places often enough for this to happen.
+
+        :raises ValueError: The epic carries a different project key.
+        :returns: The settings unchanged.
+        """
+        if self.epic and self.project_key:
+            prefix = self.epic.split("-", 1)[0]
+            if prefix != self.project_key:
+                raise ValueError(
+                    f"jira.epic {self.epic!r} belongs to project {prefix!r}, and "
+                    f"jira.project_key is {self.project_key!r}. One of the two is wrong."
+                )
+        return self
 
 
 class WorkerSettings(BaseModel):
@@ -348,7 +491,7 @@ class WorkerSettings(BaseModel):
 
 
 class ActSettings(BaseModel):
-    """The Act stage sandbox, its command allowlist, and its operator denylist.
+    r"""The Act stage sandbox, its command allowlist, and its operator denylist.
 
     :attr:`allowed_commands` matches the first token of a command and nothing else. The
     harness reads ``shlex.split(command)[0]`` and compares that one word. It does not
@@ -359,11 +502,34 @@ class ActSettings(BaseModel):
     Two layers remain porous even so. ``python`` and ``make`` run whatever a file tells
     them to, and the agent can write that file. So the allowlist stops an accident, and
     the container sandbox is the boundary.
+
+    The default list holds two groups. The first group builds and tests. The second group
+    reads and never writes, and it is there because the agent reaches for it to orient
+    itself. A refusal costs a retry, and one observed run ended after three consecutive
+    refusals of ``which``, ``command -v``, and ``ls``.
+
+    ``find``, ``xargs``, ``sed``, and ``awk`` stay out. Each one runs another program, and
+    the gate reads the first token alone, so ``find . -exec rm {} \;`` would pass on the
+    word ``find``. Every name in the second group only ever reads.
     """
 
     sandbox: Sandbox = Sandbox.DOCKER
     allowed_commands: list[str] = Field(
-        default_factory=lambda: ["git", "python", "uv", "pytest", "ruff", "make"]
+        default_factory=lambda: [
+            "git",
+            "python",
+            "uv",
+            "pytest",
+            "ruff",
+            "make",
+            "ls",
+            "cat",
+            "head",
+            "tail",
+            "wc",
+            "which",
+            "grep",
+        ]
     )
     denied_operators: list[str] = Field(
         default_factory=lambda: [";", "&&", "||", "|", "&", "$(", "`", ">", "<"],
@@ -419,14 +585,51 @@ class BudgetSettings(BaseModel):
 
     Note that ``UsageLimits.request_limit`` defaults to 50 even when a caller passes
     nothing. :attr:`act_request_limit` therefore sets it on purpose.
+
+    :attr:`turn_tokens` is the one ceiling a person's turn reads instead of
+    ``max_cycle_tokens``. A cycle that used its whole token ceiling would otherwise refuse
+    every turn, so a run that stopped mid plan could never be told to continue. See
+    :meth:`~sodbreak.loop.budget.CycleBudget.for_turn`.
+
+    The ``repair_*`` values bound the repair pass, which runs after an Act run fails the
+    verification gate. They sit apart from the ``act_*`` values because the task is
+    different. The repair agent reads a short prompt and fixes one check, where the Act
+    agent reads a repository and runs a plan. :attr:`repair_run_usd` at ``0.0`` turns the
+    pass off, which is why that one field allows zero where :attr:`act_run_usd` does not.
+
+    The ``summary_*`` values bound the paragraph a summarizer writes after a cycle
+    succeeds. That call reads one short prompt and uses no tool, so it needs far less than
+    a repair pass. :attr:`summary_run_usd` at ``0.0`` turns the call off, and the comment
+    then carries the commit subject alone.
     """
 
-    max_cycle_tokens: int = Field(default=2_000_000, gt=0)
+    max_cycle_tokens: int = Field(default=6_000_000, gt=0)
     max_cycle_usd: float = Field(default=25.0, gt=0.0)
+    turn_tokens: int = Field(
+        default=2_000_000,
+        gt=0,
+        description=(
+            "Tokens one Act turn a person asked for may use. It replaces max_cycle_tokens "
+            "for that turn, because that ceiling bounds the unattended loop."
+        ),
+    )
     max_act_runs: int = Field(default=3, ge=1)
     act_request_limit: int = Field(default=200, gt=0)
     act_tool_calls_limit: int = Field(default=400, gt=0)
     act_run_usd: float = Field(default=5.0, gt=0.0)
+    repair_run_usd: float = Field(
+        default=1.0,
+        ge=0.0,
+        description="Dollars one repair pass may spend. 0.0 turns the pass off.",
+    )
+    repair_request_limit: int = Field(default=40, gt=0)
+    repair_tool_calls_limit: int = Field(default=60, gt=0)
+    summary_run_usd: float = Field(
+        default=0.10,
+        ge=0.0,
+        description="Dollars one summary paragraph may spend. 0.0 turns the model call off.",
+    )
+    summary_request_limit: int = Field(default=4, gt=0)
     council_run_usd: float = Field(default=2.0, gt=0.0)
 
 
@@ -448,14 +651,19 @@ class StorageSettings(BaseModel):
 class WebSettings(BaseModel):
     """The Flask application and the API.
 
-    :attr:`htmx_url` is empty on purpose. htmx swaps the page fragments, and an empty value
-    loads no script at all. Every page still works without it. The council transcript stops
-    refreshing itself, and the page offers a refresh link instead.
+    :attr:`htmx_url` points at the vendored build this package ships. htmx swaps the page
+    fragments, so the council transcript and the requested turns panel refresh themselves.
 
-    An empty default is the safe one. A default pointing at a public CDN would load a third
-    party script on every page with nothing checking what arrived, which is the failure the
-    ``owasp-a08-integrity-failures`` target scores. So a deployment names the URL, and
-    :attr:`htmx_integrity` names the hash the browser checks it against.
+    The default is same origin rather than a CDN. A default pointing at a public CDN would
+    load a third party script on every page with nothing checking what arrived, which is the
+    failure the ``owasp-a08-integrity-failures`` target scores. ``web-assets.toml`` pins the
+    version and the digest, ``make vendor-htmx`` fetches it, and
+    :mod:`tests.test_web_assets` fails when the committed file stops matching the pin.
+
+    Two overrides stay available. An empty value loads no script at all, and every page still
+    works. The transcript stops refreshing itself and offers a refresh link instead. A value
+    naming a CDN wants :attr:`htmx_integrity` set to the ``integrity`` value in
+    ``web-assets.toml``, because a same origin file needs no such check and a remote one does.
     """
 
     host: str = "127.0.0.1"
@@ -466,12 +674,18 @@ class WebSettings(BaseModel):
     openapi_version: str = "3.1.0"
     debug: bool = False
     htmx_url: str = Field(
-        default="",
-        description="Where the pages load htmx from. Empty loads no script.",
+        default="/static/htmx.min.js",
+        description=(
+            "Where the pages load htmx from. The default serves the vendored build from "
+            "this package. Empty loads no script, and every page still works."
+        ),
     )
     htmx_integrity: str = Field(
         default="",
-        description="The subresource integrity hash of that script. Empty omits the check.",
+        description=(
+            "The subresource integrity hash of that script. Empty omits the check, which "
+            "is right for the same origin default and wrong for a CDN."
+        ),
     )
 
 

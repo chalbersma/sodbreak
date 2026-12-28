@@ -41,8 +41,41 @@
         and runs a new cycle. This record stays as it is, so the failure and the retry read
         beside each other.
       </p>
+      {% if cycle.limited_stages() %}
+        <p class="note warn">
+          A stage above used its whole token allowance. Raise the ceiling, or the next
+          attempt stops in the same place.
+        </p>
+      {% endif %}
+      <p class="note">
+        Check the origin box when you fixed this branch by hand and pushed. Without it the
+        next cycle starts from the commit sodbreak last wrote. With it the branch and the
+        worktree both reset onto the pushed commit, which discards whatever this run left
+        uncommitted.
+      </p>
+      <p class="note warn">
+        Check the discard box when this branch holds commits that are worse than nothing.
+        The branch resets onto the default branch, so every commit on it goes away. The next
+        push forces with a lease, and the open pull request shows the new work alone. Check
+        one box or neither, because the two ask for opposite moves.
+      </p>
       <form method="post" action="{{ url_for('work.requeue', issue_key=cycle.work_item_key) }}">
         {{ form.hidden_tag() }}
+        <p class="field">
+          {{ form.token_multiplier.label }}
+          {{ form.token_multiplier() }}
+          <span class="meta">{{ form.token_multiplier.description }}</span>
+        </p>
+        <p class="field">
+          {{ form.refresh_from_origin() }}
+          {{ form.refresh_from_origin.label }}
+          <span class="meta">{{ form.refresh_from_origin.description }}</span>
+        </p>
+        <p class="field">
+          {{ form.discard_commits() }}
+          {{ form.discard_commits.label }}
+          <span class="meta">{{ form.discard_commits.description }}</span>
+        </p>
         {{ form.requeue(class="button primary") }}
       </form>
     </section>
@@ -50,6 +83,39 @@
 
   <section>
     <h2>Stages</h2>
+    <p class="note">
+      The Output column names what the stage wrote to the blob store. A transcript label is
+      a link, and it opens the account of the run: every tool call, every argument, and
+      every answer. Read it when a summary says a stage failed and does not say why.
+    </p>
+    {% if cycle.limited_stages() %}
+      <p class="note warn">
+        One stage used its whole token allowance, so it stopped rather than finished. A run
+        that reaches the ceiling returns the work it did reach and reports the rest as
+        failed. Running it again under the same ceiling reaches the same place. The retry
+        form raises the ceiling for one attempt.
+      </p>
+    {% endif %}
+    {% if cycle.unverified_stages() %}
+      <p class="note warn">
+        One stage edited code and got no check to pass, so it committed nothing. The
+        worktree keeps the edits, and a retry starts from them. The failed checks are named
+        below.
+      </p>
+      <ul>
+        {% for record in cycle.unverified_stages() %}
+          <li>
+            {{ record.stage }} after {{ record.unverified.attempts }}
+            attempt{{ '' if record.unverified.attempts == 1 else 's' }}:
+            {% for command in record.unverified.failed_commands %}
+              <code>{{ command }}</code>{%- if not loop.last %}, {% endif %}
+            {% else %}
+              no check ran at all
+            {% endfor %}
+          </li>
+        {% endfor %}
+      </ul>
+    {% endif %}
     <table>
       <thead>
         <tr>
@@ -57,6 +123,7 @@
           <th>Status</th>
           <th>Summary</th>
           <th>Seconds</th>
+          <th>Tokens</th>
           <th>Output</th>
         </tr>
       </thead>
@@ -64,20 +131,74 @@
         {% for record in cycle.stages %}
           <tr class="status-{{ record.status }}">
             <td>{{ record.stage }}</td>
-            <td>{{ record.status }}</td>
+            <td>
+              {{ record.status }}
+              {% if record.hit_token_limit() %}
+                <span class="tag warn" title="This stage used its whole token allowance.">token limit</span>
+              {% endif %}
+              {% if record.unverified is not none %}
+                <span class="tag warn" title="This stage edited code and got no check to pass, so it committed nothing.">unverified</span>
+              {% endif %}
+            </td>
             <td>{{ record.error or record.summary }}</td>
             <td>{{ '%.1f'|format(record.elapsed_seconds()) if record.elapsed_seconds() is not none else '' }}</td>
             <td>
+              {{ record.usage.total_tokens }}
+              {% if record.token_share() is not none %}
+                <span class="meta">{{ '%.0f%%'|format(record.token_share() * 100) }} of {{ record.token_limit }}</span>
+              {% endif %}
+            </td>
+            <td>
               {% for label in record.blob_keys | sort %}
-                <code>{{ label }}</code>{% if not loop.last %}, {% endif %}
+                {% if label.startswith(transcript_label) %}
+                  <a href="{{ url_for('cycles.transcript', cycle_id=cycle.id, index=record.index, label=label) }}"
+                     title="Read what this stage did, call by call.">{{ label }}</a>
+                {% else %}
+                  <code>{{ label }}</code>
+                {% endif %}
+                {%- if not loop.last %}, {% endif %}
               {% endfor %}
             </td>
           </tr>
         {% else %}
-          <tr><td colspan="5">No stage has run yet.</td></tr>
+          <tr><td colspan="6">No stage has run yet.</td></tr>
         {% endfor %}
       </tbody>
     </table>
+  </section>
+
+  <section>
+    <h2>Another turn</h2>
+    <p class="note">
+      Tell the agent what to do next. The turn re-opens the saved Act conversation, so the
+      agent keeps what it already knows about this work. It writes its own transcript, which
+      appears in the Stages table above.
+    </p>
+    <p class="note">
+      The turn runs in a worker rather than in this request, because it takes minutes. One
+      cycle holds one waiting turn, so the form refuses a second ask until this one runs.
+    </p>
+    <p class="note">
+      A turn reads its own token ceiling, which is {{ "{:,}".format(turn_tokens) }} tokens.
+      It counts nothing this cycle already spent, so a cycle that ran out of tokens still
+      answers. Each turn costs that ceiling again, and nothing asks for a turn except you.
+    </p>
+    {% if cycle.conversation_id() %}
+      <form method="post" action="{{ url_for('cycles.say', cycle_id=cycle.id) }}">
+        {{ say_form.hidden_tag() }}
+        <p class="field">
+          {{ say_form.message.label }}
+          {{ say_form.message(rows=3) }}
+          <span class="meta">{{ say_form.message.description }}</span>
+        </p>
+        {{ say_form.say(class="button primary") }}
+      </form>
+    {% else %}
+      <p class="note warn">
+        No Act run on this cycle saved a conversation, so there is nothing to continue.
+      </p>
+    {% endif %}
+    {% include "cycles/_turns.html" %}
   </section>
 
   <section>

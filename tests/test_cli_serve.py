@@ -144,24 +144,34 @@ class TestTheCheckFlag:
         posts = {route["rule"] for route in check(capsys) if "POST" in route["methods"]}
         assert "/project/proposal" in posts
         assert "/work/<issue_key>/requeue" in posts
+        assert "/work/<issue_key>/start" in posts
+        assert "/targets/<target_id>/ticket" in posts
 
-    def test_the_api_accepts_one_write(
+    def test_the_api_accepts_three_writes(
         self,
         capsys: pytest.CaptureFixture[str],
         no_config_file: Any,
     ) -> None:
-        """The API reads, with one exception, and this check names it.
+        """The API reads, with three exceptions, and this check names them.
 
-        ``POST /api/v1/work/<issue_key>/requeue`` returns a failed issue to the queue. It
-        carries no authentication, so a person reading ``sodbreak serve --check`` before a
-        deployment should see it listed here rather than find it later.
+        ``POST /api/v1/work/<issue_key>/requeue`` returns a failed issue to the queue.
+        ``POST /api/v1/work/<issue_key>/start`` drops the start delay on a held issue.
+        ``POST /api/v1/targets/<target_id>/ticket`` makes the worker file a Jira issue.
+        None of the three carries authentication, so a person reading
+        ``sodbreak serve --check`` before a deployment should see all three listed here
+        rather than find them later. The ticket route is the one that reaches a system other
+        people read.
         """
         wrote = {
             route["rule"]
             for route in check(capsys)
             if route["rule"].startswith("/api/") and route["methods"] != ["GET"]
         }
-        assert wrote == {"/api/v1/work/<issue_key>/requeue"}
+        assert wrote == {
+            "/api/v1/targets/<target_id>/ticket",
+            "/api/v1/work/<issue_key>/requeue",
+            "/api/v1/work/<issue_key>/start",
+        }
 
     def test_it_serves_nothing(
         self,

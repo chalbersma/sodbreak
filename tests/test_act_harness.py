@@ -25,36 +25,49 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from pydantic_ai import Agent, DeferredToolRequests
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
-from pydantic_ai.messages import ModelResponse, ToolCallPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import (
+    AgentInfo,
+    DeltaToolCall,
+    DeltaToolCalls,
+    FunctionModel,
+)
 
+from sodbreak.act.checks import RepoChecks
 from sodbreak.act.harness import (
     ACTOR_ROLE,
+    ATTEMPT_CHARS,
     FILE_TOOLS,
+    REPAIRER_ROLE,
     SHELL_TOOLS,
+    VERIFICATION_ATTEMPTS,
     ActReport,
     HarnessExecutor,
     StepReport,
     act_prompt,
     build_capabilities,
+    mirror_path,
     outcomes_for,
     questions_for,
+    repair_prompt,
     sandbox_capability,
+    shell_rules,
 )
 from sodbreak.act.protocol import (
     ActError,
     ActExecutor,
     ActRequest,
     ActStepStatus,
+    ActUnverified,
     SandboxUnavailableError,
     StopReason,
 )
 from sodbreak.config import Sandbox, Settings
-from sodbreak.llm.registry import ModelRegistry
+from sodbreak.llm.registry import ModelRegistry, UnknownRoleError
 from sodbreak.models.plan import Plan, PlanStep, Risk
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncIterator, Callable, Sequence
 
     from pydantic_ai.messages import ModelMessage
 
@@ -85,6 +98,29 @@ def plan_for() -> Plan:
     )
 
 
+def make_worktree(tmp_path: Path, *, commondir: bool = True) -> tuple[Path, Path]:
+    """Build the file layout `git worktree add` writes, with no git binary.
+
+    Three pieces matter. The working tree holds a `.git` file rather than a directory. The
+    file names the gitdir by absolute path. The gitdir sits under `worktrees/<name>` inside
+    the mirror, and it carries a `commondir` file pointing back at the mirror.
+
+    :param tmp_path: The scratch directory.
+    :param commondir: Write the `commondir` file. ``False`` covers the fallback.
+    :returns: The working tree and the mirror.
+    """
+    mirror = tmp_path / "mirrors" / "repo.git"
+    gitdir = mirror / "worktrees" / "ISS-1"
+    gitdir.mkdir(parents=True)
+    if commondir:
+        (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+
+    root = tmp_path / "worktrees" / "ISS-1"
+    root.mkdir(parents=True)
+    (root / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    return root, mirror
+
+
 @pytest.fixture
 def settings() -> Settings:
     """Build settings with no configuration file in the way.
@@ -111,6 +147,39 @@ def act_request(tmp_path: Path) -> ActRequest:
     )
 
 
+def scripted(
+    answer: Callable[[list[ModelMessage], AgentInfo], ModelResponse],
+) -> FunctionModel:
+    """Build a model that answers the same way, whether the run streams or not.
+
+    The executor registers an ``on_event`` listener for the verification gate, and
+    pydantic-ai streams every node once a listener exists. A ``FunctionModel`` with no
+    ``stream_function`` then asserts rather than answering. So this renders the scripted
+    response a second time, as a delta stream.
+
+    :param answer: The scripted response.
+    :returns: The model, for both the plain path and the streamed one.
+    """
+
+    async def stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        """Render the scripted response as a stream of deltas.
+
+        :param messages: The history so far.
+        :param info: What the agent declared.
+        :returns: One delta per part.
+        """
+        response = answer(messages, info)
+        for index, part in enumerate(response.parts):
+            if isinstance(part, ToolCallPart):
+                yield {index: DeltaToolCall(name=part.tool_name, json_args=part.args_as_json_str())}
+            elif isinstance(part, TextPart):
+                yield part.content
+
+    return FunctionModel(answer, stream_function=stream)
+
+
 def reporting(report: ActReport) -> FunctionModel:
     """Build a model that answers once with one report.
 
@@ -121,7 +190,7 @@ def reporting(report: ActReport) -> FunctionModel:
     def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, report.model_dump())])
 
-    return FunctionModel(answer)
+    return scripted(answer)
 
 
 def raising(error: Exception) -> FunctionModel:
@@ -134,20 +203,44 @@ def raising(error: Exception) -> FunctionModel:
     def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         raise error
 
-    return FunctionModel(answer)
+    return scripted(answer)
 
 
-def executor_with(model: FunctionModel, settings: Settings) -> HarnessExecutor:
+def calling(tool: str, args: dict[str, Any]) -> FunctionModel:
+    """Build a model that calls one tool, over and over, and never reports.
+
+    The executor holds no capability, so no such tool exists and every call comes back
+    refused. The run then exhausts its retries and raises, which is the failure shape one
+    observed run hit on a refused ``shell`` call.
+
+    :param tool: The tool name to call.
+    :param args: The arguments to call it with.
+    :returns: The model.
+    """
+
+    def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(tool, args)])
+
+    return scripted(answer)
+
+
+def executor_with(
+    model: FunctionModel, settings: Settings, retries: int | None = None
+) -> HarnessExecutor:
     """Build an executor that holds no capability and so reaches no sandbox.
 
     :param model: The scripted model.
     :param settings: The resolved settings.
+    :param retries: Override the retry count. ``None`` keeps the shipped default, which is
+        what every test but the retry tests wants.
     :returns: The executor.
     """
+    extra = {} if retries is None else {"retries": retries}
     return HarnessExecutor(
         settings=settings,
         registry=ModelRegistry.for_testing([ACTOR_ROLE], model=model),
         capabilities=[],
+        **extra,
     )
 
 
@@ -215,6 +308,77 @@ class TestThePrompt:
         with pytest.raises(ActError, match="step-9"):
             act_prompt(act_request)
 
+    def test_the_rules_stay_out_unless_a_caller_passes_them(self, act_request: ActRequest) -> None:
+        """A caller with no settings still builds a prompt."""
+        assert "What the shell accepts" not in act_prompt(act_request)
+
+    def test_the_rules_sit_above_the_plan(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The model reads them before it writes its first command, or they do no work."""
+        text = act_prompt(act_request, rules=shell_rules(settings))
+        assert text.index("What the shell accepts") < text.index("The 2 steps to run")
+
+    def test_the_checks_stay_out_unless_a_caller_passes_them(self, act_request: ActRequest) -> None:
+        """A caller with no pre-flight result still builds a prompt."""
+        assert "How to check your work" not in act_prompt(act_request)
+
+    def test_the_checks_sit_above_the_plan(self, act_request: ActRequest) -> None:
+        """A named target is what stops the agent from guessing one.
+
+        A guessed target exits 2, and the failure then sticks in ``failed_commands`` for the
+        rest of the run.
+        """
+        checks = RepoChecks(found=["make test", "make lint"]).prompt_section()
+        text = act_prompt(act_request, checks=checks)
+        assert "`make test`" in text
+        assert text.index("How to check your work") < text.index("The 2 steps to run")
+
+    def test_an_empty_check_section_adds_no_blank_heading(self, act_request: ActRequest) -> None:
+        """A repository that answers nothing reads the same prompt as one with no Makefile."""
+        assert act_prompt(act_request, checks="") == act_prompt(act_request)
+
+
+class TestTheShellRules:
+    """The agent cannot follow a rule nobody told it.
+
+    One observed run wrote ``which python3``, then ``command -v python3``, then
+    ``ls /work/.venv/bin || echo no-venv``. Three consecutive refusals exhausted the retries
+    and raised, so the run ended while the agent was still working out which commands exist.
+    Raising the retry count does not fix a model that has to guess.
+    """
+
+    def test_every_allowed_command_appears(self, settings: Settings) -> None:
+        text = shell_rules(settings)
+        for name in settings.act.allowed_commands:
+            assert f"`{name}`" in text
+
+    def test_every_denied_operator_appears(self, settings: Settings) -> None:
+        """A refused operator is the one a shell author never expects.
+
+        `git status && git log` reads as one ordinary command, so the name of the command
+        gives no warning at all.
+        """
+        text = shell_rules(settings)
+        for operator in settings.act.denied_operators:
+            assert f"`{operator}`" in text
+
+    def test_it_names_the_tools_that_never_get_refused(self, settings: Settings) -> None:
+        """The agent reached for `grep` and `ls` while holding tools that do both."""
+        text = shell_rules(settings)
+        assert "`grep`" in text
+        assert "`list_files`" in text
+        assert "`read_file`" in text
+
+    def test_it_says_the_test_tools_run_through_uv(self, settings: Settings) -> None:
+        """The same cycle ran `ruff --version` and got `sh: 1: ruff: not found`."""
+        assert "uv run pytest" in shell_rules(settings)
+
+    def test_it_follows_the_configured_lists(self, settings: Settings) -> None:
+        """A changed allowlist has to change the prompt, or the prompt starts lying."""
+        settings.act.allowed_commands = ["git", "jq"]
+        assert "and no others: `git`, `jq`." in shell_rules(settings)
+
 
 class TestTheSandbox:
     """One setting picks the workspace, and it also picks the path the tools see."""
@@ -247,6 +411,45 @@ class TestTheSandbox:
             f"{tmp_path}:{settings.act.working_dir}",
         ]
 
+    def test_docker_mounts_the_mirror_a_worktree_points_at(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        """Without this the sandbox answers `not a git repository` to every git command.
+
+        A worktree keeps its objects in the mirror, and its `.git` file names that mirror by
+        absolute host path. A mount of the working tree alone leaves the path unresolvable.
+        One observed run worked that way and finished one step out of seven.
+        """
+        root, mirror = make_worktree(tmp_path)
+        capability, _ = sandbox_capability(settings, root)
+        assert list(capability.docker_args) == [
+            "--volume",
+            f"{root}:{settings.act.working_dir}",
+            "--volume",
+            f"{mirror}:{mirror}:ro",
+        ]
+
+    def test_the_mirror_mounts_read_only(self, settings: Settings, tmp_path: Path) -> None:
+        """Every worktree of one repository shares the mirror.
+
+        `WorkspaceManager.commit` runs in the worker, so the agent never writes here. A
+        writable mount would let one issue corrupt the store every other issue reads.
+        """
+        root, mirror = make_worktree(tmp_path)
+        capability, _ = sandbox_capability(settings, root)
+        assert f"{mirror}:{mirror}:ro" in list(capability.docker_args)
+
+    def test_an_ordinary_clone_needs_one_mount_alone(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        """A clone keeps its objects under its own `.git`, which the tree mount covers."""
+        (tmp_path / ".git").mkdir()
+        capability, _ = sandbox_capability(settings, tmp_path)
+        assert list(capability.docker_args) == [
+            "--volume",
+            f"{tmp_path}:{settings.act.working_dir}",
+        ]
+
     def test_docker_carries_the_configured_image(self, settings: Settings, tmp_path: Path) -> None:
         settings.act.container_image = "python:3.14-slim-trixie"
         capability, _ = sandbox_capability(settings, tmp_path)
@@ -259,6 +462,38 @@ class TestTheSandbox:
         settings.act.sandbox = Sandbox.KUBERNETES
         with pytest.raises(SandboxUnavailableError, match=r"sodbreak\[cluster\]"):
             sandbox_capability(settings, tmp_path)
+
+
+class TestFindingTheMirror:
+    """The sandbox mount needs the mirror, and only the worktree knows where it is."""
+
+    def test_it_reads_the_commondir_file(self, tmp_path: Path) -> None:
+        """Git writes `commondir` for every worktree, so reading it beats guessing."""
+        root, mirror = make_worktree(tmp_path)
+        assert mirror_path(root) == mirror.resolve()
+
+    def test_it_climbs_two_levels_without_a_commondir(self, tmp_path: Path) -> None:
+        """The fallback gives the same answer as the file.
+
+        Git has written the gitdir under `worktrees/<name>` inside the mirror for every
+        version that writes one at all.
+        """
+        root, mirror = make_worktree(tmp_path, commondir=False)
+        assert mirror_path(root) == mirror
+
+    def test_an_ordinary_clone_has_no_mirror(self, tmp_path: Path) -> None:
+        """A clone keeps its objects in its own `.git` directory."""
+        (tmp_path / ".git").mkdir()
+        assert mirror_path(tmp_path) is None
+
+    def test_a_tree_with_no_git_entry_has_no_mirror(self, tmp_path: Path) -> None:
+        """`sodbreak cycle run` against a plain directory must not raise here."""
+        assert mirror_path(tmp_path) is None
+
+    def test_a_pointer_with_no_gitdir_line_has_no_mirror(self, tmp_path: Path) -> None:
+        """A truncated or foreign `.git` file reports nothing rather than a bad path."""
+        (tmp_path / ".git").write_text("something else\n", encoding="utf-8")
+        assert mirror_path(tmp_path) is None
 
 
 class TestTheCapabilityList:
@@ -291,6 +526,8 @@ class TestTheCapabilityList:
             "PromptInjectionDefender",
             "ToolBudgets",
             "DetectLoops",
+            "RequireVerification",
+            "ToolOutputLimits",
             "WrapUpAtLimits",
         ]
 
@@ -350,6 +587,34 @@ class TestTheCapabilityList:
         settings.act.sandbox = Sandbox.LOCAL
         built = build_capabilities(settings, tmp_path, tool_budget=2)
         assert find(built, "ToolBudgets").total == 2
+
+    def test_the_gate_redirects_twice_before_it_gives_up(self, capabilities: list[Any]) -> None:
+        """Two redirects buy the model a chance to fix a real failure, and no more.
+
+        A higher count spends a request per attempt against a model that cannot fix the
+        break, and the stage commits nothing either way.
+        """
+        assert find(capabilities, "RequireVerification").max_attempts == VERIFICATION_ATTEMPTS
+
+    def test_the_gate_takes_the_discovered_patterns(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        """A discovered target has to become a recognized check, or the gate never passes.
+
+        :param settings: The resolved settings.
+        :param tmp_path: The pytest temporary directory.
+        """
+        settings.act.sandbox = Sandbox.LOCAL
+        checks = RepoChecks(found=["make coverage"])
+        built = build_capabilities(settings, tmp_path, checks=checks)
+
+        assert find(built, "RequireVerification").verification_commands == (
+            checks.verification_patterns()
+        )
+
+    def test_no_pre_flight_still_builds_a_gate(self, capabilities: list[Any]) -> None:
+        """A run with no discovery result falls back to the shipped patterns."""
+        assert find(capabilities, "RequireVerification").verification_commands
 
     def test_a_loop_stops_the_run(self, capabilities: list[Any]) -> None:
         assert find(capabilities, "DetectLoops").action == "error"
@@ -497,7 +762,12 @@ class TestRunning:
         assert brief.type == "brief"
         assert brief.payload["model"] == "test"
         assert brief.payload["steps"] == ["step-1", "step-2"]
-        assert [event.type for event in result.events] == ["brief", "tools", "result"]
+        assert [event.type for event in result.events] == [
+            "brief",
+            "attempts",
+            "tools",
+            "result",
+        ]
 
     async def test_the_usage_comes_back(self, settings: Settings, act_request: ActRequest) -> None:
         result = await executor_with(reporting(ActReport()), settings).run(act_request)
@@ -554,6 +824,14 @@ class TestRunning:
         assert result.usage.seconds >= 0.0
         assert result.events[-1].type == "stopped"
 
+    async def test_a_stopped_run_records_no_attempts_when_it_made_none(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """A model that raises before any tool call has nothing to show."""
+        result = await executor_with(raising(UsageLimitExceeded("stop")), settings).run(act_request)
+        assert [event.type for event in result.events] == ["brief", "stopped"]
+        assert result.events[-1].payload["tool_calls"] == 0
+
     async def test_an_absent_working_tree_raises(
         self, settings: Settings, act_request: ActRequest
     ) -> None:
@@ -590,6 +868,117 @@ class TestRunning:
             await executor.run(act_request)
 
 
+class TestReadingAFailedRun:
+    """A run that raised must still say what the model tried.
+
+    This class exists because of one observed run. It reached Act, made twelve model calls,
+    and failed with ``Tool 'shell' exceeded max retries count of 1``. Its transcript held
+    two lines, ``brief`` and ``stopped``, so nothing recorded which command the shell
+    refused. The diagnosis stopped there.
+
+    ``result.all_messages()`` cannot help, because a run that raised returns no result.
+    ``capture_run_messages`` fills a list as the run proceeds, so the messages survive the
+    exception. The tests below assert the arguments and the refusal text both land in the
+    transcript, because either one alone leaves the next reader guessing.
+    """
+
+    COMMAND = "cd src && pytest"
+
+    async def test_the_transcript_holds_every_attempt(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        model = calling("shell", {"command": self.COMMAND})
+        result = await executor_with(model, settings, retries=1).run(act_request)
+        assert result.stopped is StopReason.ERROR
+        assert [event.type for event in result.events] == ["brief", "attempts", "stopped"]
+
+    async def test_the_attempt_names_the_command_the_model_ran(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """This is the fact the old transcript lost, and the reason to read one at all."""
+        model = calling("shell", {"command": self.COMMAND})
+        result = await executor_with(model, settings, retries=1).run(act_request)
+        calls = result.events[1].payload["calls"]
+        assert calls[0]["tool"] == "shell"
+        assert self.COMMAND in calls[0]["args"]
+
+    async def test_the_attempt_carries_the_refusal_text(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The refusal says what the model did wrong, so it is half the diagnosis."""
+        model = calling("shell", {"command": self.COMMAND})
+        result = await executor_with(model, settings, retries=1).run(act_request)
+        first = result.events[1].payload["calls"][0]
+        assert first["refused"] is True
+        assert first["result"]
+
+    async def test_the_stop_event_counts_the_attempts(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """Zero tool calls and twenty tool calls are different failures.
+
+        The old summary read the same either way, so a reader could not tell a model that
+        never started from one that tried hard and got refused every time.
+        """
+        model = calling("shell", {"command": self.COMMAND})
+        result = await executor_with(model, settings, retries=1).run(act_request)
+        assert result.events[-1].payload["tool_calls"] >= 2
+
+    async def test_a_long_argument_is_cut_rather_than_stored_whole(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """``read_file`` returns a whole file, and a transcript is not a copy of the tree."""
+        model = calling("shell", {"command": "x" * (ATTEMPT_CHARS * 3)})
+        result = await executor_with(model, settings, retries=1).run(act_request)
+        args = result.events[1].payload["calls"][0]["args"]
+        assert "more characters]" in args
+        assert len(args) < ATTEMPT_CHARS * 2
+
+    async def test_a_higher_retry_count_gives_the_model_more_tries(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The reason the default moved from 1 to 3.
+
+        The ``Shell`` capability refuses a command for ordinary reasons, such as an
+        operator in ``act.denied_operators``. At 1 the second refusal ended the run with no
+        commit. A model that reads the refusal can write a command that passes, and it
+        needs a turn to do that.
+        """
+        model = calling("shell", {"command": self.COMMAND})
+        few = await executor_with(model, settings, retries=1).run(act_request)
+        many = await executor_with(model, settings, retries=3).run(act_request)
+        assert many.events[-1].payload["tool_calls"] > few.events[-1].payload["tool_calls"]
+
+    def test_the_shipped_default_is_three(self, settings: Settings) -> None:
+        """A test asserts the number, because the number is the fix."""
+        executor = HarnessExecutor(
+            settings=settings,
+            registry=ModelRegistry.for_testing([ACTOR_ROLE]),
+            capabilities=[],
+        )
+        assert executor.retries == 3
+
+    async def test_a_run_that_reported_also_holds_its_attempts(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """A failed step is the common failure, and it raises nothing.
+
+        One observed run reported one step done and six failed. It never raised, so it took
+        the reporting path, and that path recorded tool names alone.
+        Reproducing the failure by hand was the only way to read it. So both paths write
+        the attempts now.
+        """
+        report = ActReport(
+            summary="ran out of budget",
+            steps=[StepReport(step_id="step-1", done=False, summary="git would not run")],
+        )
+        result = await executor_with(reporting(report), settings).run(act_request)
+        assert result.succeeded is False
+        attempts = next(event for event in result.events if event.type == "attempts")
+        assert attempts.payload["calls"]
+        assert all("tool" in call and "args" in call for call in attempts.payload["calls"])
+
+
 class TestWaitingOnAPerson:
     """An approval stops the run, and the question reaches the queue."""
 
@@ -600,13 +989,20 @@ class TestWaitingOnAPerson:
         the same shape with no container, so the deferred path gets a direct test.
         """
 
-        def build_agent(self, request: ActRequest) -> Agent[None, Any]:
+        def build_agent(
+            self,
+            request: ActRequest,
+            checks: RepoChecks | None = None,
+            unverified: list[ActUnverified] | None = None,
+        ) -> Agent[None, Any]:
             """Add one approval gated tool to the ordinary agent.
 
             :param request: The run.
+            :param checks: What the pre-flight found.
+            :param unverified: Where the gate records its verdict.
             :returns: The agent.
             """
-            agent = super().build_agent(request)
+            agent = super().build_agent(request, checks=checks, unverified=unverified)
 
             @agent.tool_plain(requires_approval=True)
             def shell(command: str) -> str:
@@ -629,7 +1025,7 @@ class TestWaitingOnAPerson:
         def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             return ModelResponse(parts=[ToolCallPart("shell", {"command": "git push"})])
 
-        return FunctionModel(answer)
+        return scripted(answer)
 
     @pytest.fixture
     def executor(self, settings: Settings) -> HarnessExecutor:
@@ -689,3 +1085,419 @@ class TestChoosingTheCapabilityList:
             registry=ModelRegistry.for_testing([ACTOR_ROLE]),
         )
         assert "FileSystem" in names_of(executor.capabilities_for(act_request))
+
+
+class TestTheRepairCapabilityList:
+    """The repair pass reads its own three differences, and the rest of the list is shared.
+
+    The sharing matters as much as the differences. The repair agent gets the same sandbox,
+    the same path bound, the same command allowlist, and the same operator denylist. A
+    second list would be a second security surface to keep in step with the first.
+    """
+
+    @pytest.fixture
+    def executor(self, settings: Settings) -> HarnessExecutor:
+        """Build an executor that composes its own list.
+
+        :param settings: The resolved settings.
+        :returns: The executor.
+        """
+        settings.act.sandbox = Sandbox.LOCAL
+        return HarnessExecutor(
+            settings=settings,
+            registry=ModelRegistry.for_testing([ACTOR_ROLE]),
+        )
+
+    def test_it_never_waits_for_a_person(
+        self, executor: HarnessExecutor, act_request: ActRequest
+    ) -> None:
+        """An automatic remedy that blocks on a person is not a remedy."""
+        built = executor.repair_capabilities_for(act_request)
+        assert "DenyUnanswered" in names_of(built)
+
+    def test_it_denies_even_when_the_act_run_would_defer(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """``capabilities_for`` reads ``deny_unanswered``. This pass needs the opposite."""
+        settings.act.sandbox = Sandbox.LOCAL
+        executor = HarnessExecutor(
+            settings=settings,
+            registry=ModelRegistry.for_testing([ACTOR_ROLE]),
+            deny_unanswered=False,
+        )
+        assert "DenyUnanswered" not in names_of(executor.capabilities_for(act_request))
+        assert "DenyUnanswered" in names_of(executor.repair_capabilities_for(act_request))
+
+    def test_it_takes_the_repair_tool_budget(
+        self, executor: HarnessExecutor, act_request: ActRequest, settings: Settings
+    ) -> None:
+        built = executor.repair_capabilities_for(act_request)
+        assert find(built, "ToolBudgets").total == settings.budget.repair_tool_calls_limit
+
+    def test_it_persists_no_step(self, executor: HarnessExecutor, act_request: ActRequest) -> None:
+        """The pass runs no plan step, so there is nothing to resume."""
+        assert "StepPersistence" not in names_of(executor.repair_capabilities_for(act_request))
+
+    def test_it_keeps_the_gate(self, executor: HarnessExecutor, act_request: ActRequest) -> None:
+        """The gate judges the repair. Without it the model would judge itself."""
+        built = executor.repair_capabilities_for(act_request)
+        assert find(built, "RequireVerification").max_attempts == VERIFICATION_ATTEMPTS
+
+    def test_the_discovered_checks_reach_the_gate(
+        self, executor: HarnessExecutor, act_request: ActRequest
+    ) -> None:
+        """No second container probe runs, so the Act run's answer has to carry over."""
+        checks = RepoChecks(found=["make docs-lint"], reader="probe")
+        built = executor.repair_capabilities_for(act_request, checks)
+        assert find(built, "RequireVerification").verification_commands == (
+            checks.verification_patterns()
+        )
+
+    def test_it_keeps_the_command_allowlist(
+        self, executor: HarnessExecutor, act_request: ActRequest, settings: Settings
+    ) -> None:
+        built = executor.repair_capabilities_for(act_request)
+        assert find(built, "Shell").allowed_commands == list(settings.act.allowed_commands)
+
+    def test_an_injected_list_wins(self, settings: Settings, act_request: ActRequest) -> None:
+        """A test holds no capability, so the repair pass reaches no container either."""
+        executor = executor_with(reporting(ActReport()), settings)
+        assert executor.repair_capabilities_for(act_request) == []
+
+
+class TestTheRepairPrompt:
+    """The repair prompt is small, and it carries intent rather than instructions."""
+
+    @staticmethod
+    def verdict(*commands: str) -> ActUnverified:
+        """Build a gate verdict.
+
+        :param commands: The checks that failed.
+        :returns: The verdict.
+        """
+        return ActUnverified(attempts=2, failed_commands=list(commands))
+
+    def test_it_names_every_failed_check(self, act_request: ActRequest) -> None:
+        prompt = repair_prompt(act_request, self.verdict("make lint", "make test"))
+        assert "`make lint`" in prompt
+        assert "`make test`" in prompt
+
+    def test_an_empty_command_list_asks_for_every_check(self, act_request: ActRequest) -> None:
+        """An empty list means the run edited code and ran no check at all."""
+        prompt = repair_prompt(act_request, self.verdict())
+        assert "No check ran" in prompt
+
+    def test_it_carries_the_plan_intent(self, act_request: ActRequest) -> None:
+        """The agent has to keep the change, so it has to know what the change was for."""
+        prompt = repair_prompt(act_request, self.verdict("make lint"))
+        assert "Parameterize the user lookup query" in prompt
+        assert act_request.plan.rationale in prompt
+
+    def test_it_leaves_out_the_acceptance_criteria(self, act_request: ActRequest) -> None:
+        """Those are instructions for work another agent already did."""
+        prompt = repair_prompt(act_request, self.verdict("make lint"))
+        assert "No formatted SQL string remains" not in prompt
+
+    def test_it_leaves_out_the_file_list(self, act_request: ActRequest) -> None:
+        prompt = repair_prompt(act_request, self.verdict("make lint"))
+        assert "src/app/users.py" not in prompt
+
+    def test_it_is_much_shorter_than_the_act_prompt(self, act_request: ActRequest) -> None:
+        """The size is the point. A long prompt wastes the saving the pass exists for."""
+        assert len(repair_prompt(act_request, self.verdict("make lint"))) < len(
+            act_prompt(act_request)
+        )
+
+    def test_the_shell_rules_reach_it(self, settings: Settings, act_request: ActRequest) -> None:
+        """The agent runs commands, so it needs the same allowlist the Act agent read."""
+        prompt = repair_prompt(act_request, self.verdict("make lint"), rules=shell_rules(settings))
+        assert "one command per" in prompt.lower()
+
+    def test_the_check_list_reaches_it(self, act_request: ActRequest) -> None:
+        checks = RepoChecks(found=["make lint"], reader="probe")
+        prompt = repair_prompt(
+            act_request, self.verdict("make lint"), checks=checks.prompt_section()
+        )
+        assert checks.prompt_section() in prompt
+
+
+class TestTheRepairPass:
+    """A failed gate gets one bounded second agent, and the gate judges that one too.
+
+    Every test here scripts both agents. The Act gate and the repair gate are injected
+    rather than run, because ``RequireVerification`` needs a container to have anything to
+    verify. What these tests hold is the wiring: whether the pass runs, whose verdict
+    reaches the result, what the result reports, and what happens when the pass breaks.
+    """
+
+    FAILED = "make lint"
+
+    class Gated(HarnessExecutor):
+        """An executor whose two gates answer however a test asks.
+
+        :ivar repair_roles: Every role the repair pass asked for, so a test can read the
+            fallback rather than a log line.
+        """
+
+        def __init__(
+            self,
+            *,
+            act_failed: bool = True,
+            repair_failed: bool = False,
+            repair_raises: Exception | None = None,
+            **kwargs: Any,
+        ) -> None:
+            """Set up the executor.
+
+            :param act_failed: The Act gate reports a failed check.
+            :param repair_failed: The repair gate reports a failed check too.
+            :param repair_raises: What :meth:`build_repair_agent` raises instead of
+                answering.
+            :param kwargs: Passed on to :class:`HarnessExecutor`.
+            """
+            super().__init__(**kwargs)
+            self.act_failed = act_failed
+            self.repair_failed = repair_failed
+            self.repair_raises = repair_raises
+            self.repair_roles: list[str] = []
+
+        @staticmethod
+        def _verdict() -> ActUnverified:
+            """Build the verdict a gate reports.
+
+            :returns: The verdict.
+            """
+            return ActUnverified(attempts=2, failed_commands=[TestTheRepairPass.FAILED])
+
+        def build_agent(
+            self,
+            request: ActRequest,
+            checks: RepoChecks | None = None,
+            unverified: list[ActUnverified] | None = None,
+        ) -> Agent[None, Any]:
+            """Build the Act agent, and record the scripted verdict.
+
+            :param request: The run.
+            :param checks: What the pre-flight found.
+            :param unverified: Where the gate records its verdict.
+            :returns: The agent.
+            """
+            agent = super().build_agent(request, checks=checks, unverified=unverified)
+            if unverified is not None and self.act_failed:
+                unverified.append(self._verdict())
+            return agent
+
+        def build_repair_agent(
+            self,
+            request: ActRequest,
+            checks: RepoChecks | None,
+            unverified: list[ActUnverified],
+            role: str,
+        ) -> Agent[None, Any]:
+            """Build the repair agent, and record the scripted verdict.
+
+            :param request: The Act run that failed the gate.
+            :param checks: What the pre-flight found.
+            :param unverified: Where the gate records its verdict.
+            :param role: The role the pass runs as.
+            :returns: The agent.
+            """
+            self.repair_roles.append(role)
+            if self.repair_raises is not None:
+                raise self.repair_raises
+            agent = super().build_repair_agent(request, checks, unverified, role)
+            if self.repair_failed:
+                unverified.append(self._verdict())
+            return agent
+
+    @staticmethod
+    def answering(summary: str) -> FunctionModel:
+        """Build a model that answers once with a summary.
+
+        One payload validates for both output types. ``ActReport`` defaults its step list,
+        and ``RepairReport`` holds the summary alone.
+
+        :param summary: What the model says it did.
+        :returns: The model.
+        """
+
+        def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[ToolCallPart(info.output_tools[0].name, {"summary": summary})]
+            )
+
+        return scripted(answer)
+
+    def executor(
+        self,
+        settings: Settings,
+        *,
+        roles: Sequence[str] = (ACTOR_ROLE,),
+        **kwargs: Any,
+    ) -> Gated:
+        """Build the scripted executor.
+
+        :param settings: The resolved settings.
+        :param roles: The roles the registry answers. The default holds no ``repairer``,
+            which is the fallback case.
+        :param kwargs: Passed on to :class:`Gated`.
+        :returns: The executor.
+        """
+        return self.Gated(
+            settings=settings,
+            registry=ModelRegistry.for_testing(list(roles), model=self.answering("fixed it")),
+            capabilities=[],
+            **kwargs,
+        )
+
+    async def test_a_passing_act_run_gets_no_repair_pass(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The pass is a remedy, so nothing runs it when there is nothing to remedy."""
+        executor = self.executor(settings, act_failed=False)
+        result = await executor.run(act_request)
+        assert executor.repair_roles == []
+        assert result.unverified is None
+        assert [event.type for event in result.events].count("repair") == 0
+
+    async def test_a_failed_gate_starts_one_pass(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        executor = self.executor(settings)
+        result = await executor.run(act_request)
+        assert len(executor.repair_roles) == 1
+        assert [event.type for event in result.events].count("repair") == 1
+
+    async def test_a_passing_repair_clears_the_verdict(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """This is the saving. The stage then commits the Act run's work as normal."""
+        result = await self.executor(settings).run(act_request)
+        assert result.unverified is None
+
+    async def test_the_gate_judges_the_repair_and_not_the_model(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The agent reports a fix while its own gate still reports a failed check."""
+        result = await self.executor(settings, repair_failed=True).run(act_request)
+        assert result.unverified is not None
+        assert result.unverified.failed_commands == [self.FAILED]
+        assert result.succeeded is False
+
+    async def test_the_transcript_reads_as_one_story(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """One cycle page, one transcript. The Act run failed, the repair ran, here is why."""
+        result = await self.executor(settings).run(act_request)
+        types = [event.type for event in result.events]
+        assert types.index("unverified") < types.index("repair")
+        assert types[-1] == "repair_result"
+
+    async def test_the_repair_event_names_the_failing_check(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        result = await self.executor(settings).run(act_request)
+        started = next(event for event in result.events if event.type == "repair")
+        assert started.payload["failed_commands"] == [self.FAILED]
+        assert started.payload["model"]
+
+    async def test_the_result_event_reports_what_the_gate_said(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        result = await self.executor(settings, repair_failed=True).run(act_request)
+        done = next(event for event in result.events if event.type == "repair_result")
+        assert done.payload["verified"] is False
+        assert done.payload["failed_commands"] == [self.FAILED]
+
+    async def test_the_usage_holds_both_runs(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """``ctx.budget.record`` reads one number, so the pass has to be inside it."""
+        one = await self.executor(settings, act_failed=False).run(act_request)
+        two = await self.executor(settings).run(act_request)
+        assert two.usage.requests > one.usage.requests
+
+    async def test_the_summary_counts_both_runs_of_tool_calls(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """One result, one count. The stage record reads it, so the pass has to be in it."""
+        result = await self.executor(settings).run(act_request)
+        assert f"{len(result.tool_calls)} tool calls" in result.summary()
+
+    async def test_the_result_names_the_model_the_pass_ran_on(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The Act stage credits it as a commit co-author, so the result has to carry it."""
+        result = await self.executor(settings).run(act_request)
+        assert result.repair_model
+
+    async def test_no_pass_names_no_model(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """An empty string credits nobody, so no commit claims work nobody did."""
+        result = await self.executor(settings, act_failed=False).run(act_request)
+        assert result.repair_model == ""
+
+    async def test_a_pass_that_raised_names_no_model_either(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """It wrote nothing that reaches a commit, because nothing commits at all."""
+        broken = UsageLimitExceeded("the repair pass ran out")
+        result = await self.executor(settings, repair_raises=broken).run(act_request)
+        assert result.repair_model == ""
+
+    async def test_the_pass_falls_back_to_the_actor_role(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """A deployment that never configured ``repairer`` still gets the pass."""
+        executor = self.executor(settings)
+        await executor.run(act_request)
+        assert executor.repair_roles == [ACTOR_ROLE]
+
+    async def test_a_configured_role_wins(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        executor = self.executor(settings, roles=(ACTOR_ROLE, REPAIRER_ROLE))
+        await executor.run(act_request)
+        assert executor.repair_roles == [REPAIRER_ROLE]
+
+    async def test_zero_dollars_turns_the_pass_off(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The documented off switch. The Act verdict then passes through unchanged."""
+        settings.budget.repair_run_usd = 0.0
+        executor = self.executor(settings)
+        result = await executor.run(act_request)
+        assert executor.repair_roles == []
+        assert result.unverified is not None
+
+    async def test_a_pass_that_raises_leaves_the_verdict_alone(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """A remedy that breaks must not turn a clean failure into a crash."""
+        broken = UsageLimitExceeded("the repair pass ran out")
+        result = await self.executor(settings, repair_raises=broken).run(act_request)
+        assert result.unverified is not None
+        assert result.unverified.failed_commands == [self.FAILED]
+        stopped = next(event for event in result.events if event.type == "repair_stopped")
+        assert "ran out" in stopped.payload["reason"]
+
+    async def test_a_broken_repairer_model_raises_nothing(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """A typo in ``[models]`` costs a log line, not a cycle."""
+        broken = UnknownRoleError("the table holds no such role")
+        result = await self.executor(settings, repair_raises=broken).run(act_request)
+        assert result.unverified is not None
+        assert result.stopped is StopReason.FINISHED
+
+    async def test_the_act_conversation_stays_the_one_a_person_continues(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The regression this guards would break ``sodbreak cycle say``.
+
+        A saved repair context would move ``Cycle.conversation_id`` onto the small prompt,
+        and a later turn would then continue the repair rather than the work.
+        """
+        result = await self.executor(settings).run(act_request)
+        assert result.conversation_id is None

@@ -26,6 +26,7 @@ every ballot of one council, with no join and no second call.
 | --- | --- | --- |
 | `PROJECT#<id>` | `META` | The project and its maturity |
 | `PROJECT#<id>` | `TARGET#<target_id>` | One target's state and last score |
+| `PROJECT#<id>` | `TICKET#<target_id>` | The Jira issue sodbreak drafted for that target |
 | `CYCLE#<cycle_id>` | `META` | The cycle record |
 | `CYCLE#<cycle_id>` | `STAGE#<n>#<stage>` | One stage record |
 | `CYCLE#<cycle_id>` | `VERDICT#<target_id>` | One verdict |
@@ -34,6 +35,15 @@ every ballot of one council, with no join and no second call.
 | `COUNCIL#<id>` | `BALLOT#<round>#<member>` | One ballot |
 | `WORK#<issue_key>` | `META` | The Jira issue, its lease, and its branch |
 | `WORK#<issue_key>` | `QUESTION#<id>` | One question for a human |
+| `WORK#<issue_key>` | `SUMMARY#<iso_week>` | One week of delivered work, and its comment |
+| `WORKER` | `WORKER#<worker_id>` | One worker's own heartbeat |
+
+One query over `PROJECT#<id>` therefore reads the project, every target state, and every
+framework ticket together. The target index page reads the whole ticket column that way.
+
+The worker partition carries no id of its own. Every worker writes into that one partition,
+so the page header reads every worker with one query. A worker is the one record kind a
+reader wants as a whole set rather than one at a time.
 
 Never build a key by hand. {mod}`sodbreak.storage.keys` holds one function per key, and
 every caller uses it. A key built in two places drifts in one of them.
@@ -54,6 +64,10 @@ One global secondary index, named by `storage.status_index`, keys on `status` an
 The index is sparse on purpose. A record with no status never reaches it. So the queue
 views and the dashboard read only the running cycles, the leased work, and the failing
 targets, rather than filtering the whole table.
+
+A worker heartbeat carries no status, so it stays out of the index. The header reads the
+`WORKER` partition instead. A heartbeat rewrites itself every minute, and an indexed record
+that rewrites that often would churn the index for no reader.
 
 ## Records and payloads
 

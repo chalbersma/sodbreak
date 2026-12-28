@@ -23,6 +23,7 @@ from flask import current_app
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.config import Settings
     from sodbreak.jira.feedback import FeedbackChannel
+    from sodbreak.jira.groom import GroomChannel
     from sodbreak.targets.registry import TargetRegistry
     from sodbreak.web.reader import StoreReader
     from sodbreak.web.writer import StoreWriter
@@ -42,13 +43,16 @@ class WebContext:
     :ivar registry: The loaded target library.
     :ivar feedback: The question channel. It writes an answer and never posts to Jira,
         because the web process holds no Jira credential.
-    :ivar writer: The two project writes a person makes.
+    :ivar groom: The framework issue channel. It carries no queue, for the same reason, so
+        it composes a draft and files nothing.
+    :ivar writer: The project writes a person makes.
     """
 
     settings: Settings
     reader: StoreReader
     registry: TargetRegistry
     feedback: FeedbackChannel
+    groom: GroomChannel
     writer: StoreWriter
 
 

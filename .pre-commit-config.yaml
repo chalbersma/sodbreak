@@ -58,10 +58,16 @@ repos:
       - id: check-merge-conflict
       - id: check-case-conflict
       - id: detect-private-key
+      # The vendored htmx build is byte for byte what upstream published, and
+      # web-assets.toml records its digest. A hook that appended one newline would change
+      # that digest and fail tests/test_web_assets.py. So these three skip the path.
       - id: end-of-file-fixer
+        exclude: ^src/sodbreak/web/static/htmx\.min\.js$
       - id: trailing-whitespace
+        exclude: ^src/sodbreak/web/static/htmx\.min\.js$
       - id: mixed-line-ending
         args: [--fix=lf]
+        exclude: ^src/sodbreak/web/static/htmx\.min\.js$
       - id: no-commit-to-branch
         # A human reviews and merges every change. Nothing commits straight to main.
         args: [--branch, main, --branch, master]

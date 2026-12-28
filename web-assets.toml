@@ -1,0 +1,32 @@
+# The browser assets the pages load, pinned by version and by digest.
+#
+# This file is to a vendored script what mise.toml is to an OS tool. One place names the
+# version, one place records the digest, and `make vendor-htmx` fetches what both say. The
+# file itself is committed under src/sodbreak/web/static/, so a fresh clone serves it with no
+# fetch and a container gets it from the installed package.
+#
+# Three rules keep the pin honest.
+#
+# 1. The committed file is byte for byte what upstream published. So `sha256` below is the
+#    digest anyone can reproduce from the release URL. The whitespace hooks skip the path for
+#    that reason, and .pre-commit-config.yaml says so.
+# 2. tests/test_web_assets.py hashes the committed file and fails when it does not match.
+#    A swapped file is then a failed test rather than a silent change.
+# 3. `integrity` is the same bytes in subresource integrity form. The pages serve the file
+#    from their own origin and need no check. A deployment that points
+#    SODBREAK_WEB_HTMX_URL at a CDN serving this exact version wants this string in
+#    SODBREAK_WEB_HTMX_INTEGRITY.
+#
+# To move a version: edit `version`, run `make vendor-htmx`, and commit the file with the new
+# digests the command prints.
+
+[htmx]
+# htmx 2, not htmx 4. The templates use hx-get, hx-trigger, and hx-swap, which is the htmx 2
+# attribute set. htmx 4 ships an htmx-2-compat shim beside its own build, which is direct
+# evidence that it changed behaviour this project has not read yet. 2.0.11 shipped after
+# 4.0.0, so the 2 line is current rather than abandoned. possible_todo.md holds the upgrade.
+version = "2.0.11"
+url = "https://github.com/bigskysoftware/htmx/releases/download/v{version}/htmx.min.js"
+path = "src/sodbreak/web/static/htmx.min.js"
+sha256 = "d6fdc75f204e6bdefa99b69bf1e6d4ac69b8a364f77929f45c13476b4000f717"
+integrity = "sha384-2OatzQy1H+Zd/IIrjr1TcuDGqLXeHhbooAyJY1KdQMKnr4LZ22k31GBLdYKHmVjg"

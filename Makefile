@@ -11,7 +11,7 @@ UV ?= uv
 # Every Python path ruff checks. The pre-commit hook checks every tracked Python file, so
 # this list has to cover the same ground. A shorter list lets `make lint` pass while the
 # commit hook fails, which wastes a commit.
-PYTHON_SRC := src tests docs/conf.py docs/_tools
+PYTHON_SRC := src tests scripts docs/conf.py docs/_tools
 COV_MIN ?= 85
 
 .PHONY: help
@@ -24,11 +24,11 @@ help: ## Show this list
 # ---------------------------------------------------------------------------------------
 
 .PHONY: tools
-tools: ## Install the OS tools from mise.toml (python, uv, gitleaks)
+tools: ## Install the OS tools from mise.toml (python, uv, gitleaks, merman)
 	mise install
 
 .PHONY: tools-docs
-tools-docs: ## Install the diagram renderers from mise.docs.toml (java, plantuml, merman)
+tools-docs: ## Install the diagram renderers from mise.docs.toml (java, plantuml)
 	MISE_ENV=docs mise install
 
 .PHONY: tools-deploy
@@ -36,7 +36,7 @@ tools-deploy: ## Install the cluster tools from mise.deploy.toml (helm, kubectl,
 	MISE_ENV=deploy mise install
 
 .PHONY: tools-sandbox
-tools-sandbox: ## Install the Act sandbox tools from mise.sandbox.toml (ripgrep)
+tools-sandbox: ## Install the Act sandbox tools from mise.sandbox.toml (ripgrep, linters)
 	MISE_ENV=sandbox mise install
 
 .PHONY: tools-lock
@@ -49,6 +49,17 @@ tools-lock: ## Record the exact version of every tool in mise.lock and its sibli
 	MISE_ENV=sandbox mise install
 	MISE_ENV=docs mise install
 	MISE_ENV=deploy mise install
+
+.PHONY: vendor-htmx
+vendor-htmx: ## Fetch the pinned htmx build into the static directory and verify its digest
+	# web-assets.toml names the version and the digest. The file it writes is committed, so a
+	# fresh clone needs no network and the pages serve htmx from their own origin. Run this
+	# after you change the version in web-assets.toml, and commit what it writes.
+	$(UV) run python scripts/vendor_assets.py htmx
+
+.PHONY: vendor-check
+vendor-check: ## Report whether every committed browser asset matches its pin
+	$(UV) run python scripts/vendor_assets.py htmx --check
 
 .PHONY: install
 install: ## Create the virtual environment and install every dependency group
@@ -137,6 +148,18 @@ dev-check: ## Build the web application, print every route as JSON, and exit
 # ---------------------------------------------------------------------------------------
 
 COMPOSE ?= docker compose
+
+# The physical path, with every symlink resolved. bash sets PWD to the path you typed, so a
+# `cd` through a symlink leaves a logical path in it. Both paths name one directory on the
+# host, and the difference still breaks the worker, because the symlink does not exist inside
+# the container.
+#
+# git is what turns the difference into a failure. A worktree records an absolute path in two
+# files, so `git worktree add` under a logical path writes a `gitdir:` nothing in the container
+# can resolve. The next cycle then reports `not a git repository` and refuses the worktree it
+# wrote itself. `git worktree repair` rewrites those pointers, and resolving the path here
+# stops the need for it.
+export PWD := $(shell pwd -P)
 
 # The Act sandbox image. The worker starts a container from this per Act run, through the host
 # daemon, so the image has to exist on the host rather than inside the worker.

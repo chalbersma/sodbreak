@@ -42,8 +42,16 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from sodbreak.jira.queue import clear_reset_flags
 from sodbreak.loop.budget import CycleBudget
-from sodbreak.loop.stages import CycleState, ImproveStage, StageContext, StageOutcome, runner_for
+from sodbreak.loop.stages import (
+    CycleState,
+    ImproveStage,
+    StageContext,
+    StageOutcome,
+    next_turn,
+    runner_for,
+)
 from sodbreak.models.council import Verdict
 from sodbreak.models.cycle import Cycle, CycleStatus, Stage, StageRecord, StageStatus
 from sodbreak.models.plan import Plan
@@ -69,7 +77,7 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from pathlib import Path
 
     from sodbreak.act.protocol import ActExecutor
-    from sodbreak.config import ProjectSettings, Settings
+    from sodbreak.config import BudgetSettings, ProjectSettings, Settings
     from sodbreak.forges.base import Forge
     from sodbreak.forges.workspace import Workspace, WorkspaceManager
     from sodbreak.jira.feedback import FeedbackChannel
@@ -495,6 +503,9 @@ class CycleEngine:
         work_item: WorkItem | None = None,
         workspace: Workspace | None = None,
         state: CycleState | None = None,
+        instruction: str = "",
+        turn: int = 0,
+        force_push: bool = False,
     ) -> StageContext:
         """Build the context every stage reads.
 
@@ -503,6 +514,10 @@ class CycleEngine:
         :param work_item: The Jira issue, when one supplied the work.
         :param workspace: The worktree. ``None`` works in :attr:`root`.
         :param state: What the stages hand each other. ``None`` starts empty.
+        :param instruction: What a person told the Act run to do. Empty runs the plan.
+        :param turn: Which conversational turn this is. Zero is an ordinary cycle run.
+        :param force_push: This cycle discarded what the branch held, so its push needs a
+            lease. Every other cycle leaves this false.
         :returns: The context.
         """
         return StageContext(
@@ -524,10 +539,69 @@ class CycleEngine:
             use_cache=self.use_cache,
             test_models=self.test_models,
             concurrency=self.concurrency,
+            instruction=instruction,
+            turn=turn,
+            force_push=force_push,
         )
+
+    def budget_for(self, work_item: WorkItem | None) -> BudgetSettings:
+        """Return the ceilings this cycle runs under.
+
+        A person who requeues a failed item may ask for more tokens, and
+        ``WorkItem.token_multiplier`` carries that request. The multiplier scales
+        ``max_cycle_tokens`` alone. It leaves the dollar ceiling and the run ceilings as
+        configured, because a token ceiling is the one that stopped the last attempt.
+
+        The multiplier applies to one cycle. :meth:`sodbreak.jira.queue.WorkQueue.set_status`
+        clears it when the lease drops, so a later cycle runs under the configured ceiling
+        again.
+
+        :param work_item: The Jira issue, when one supplied the work.
+        :returns: The configured budget, scaled when the item asked for it.
+        """
+        budget = self.settings.budget
+        multiplier = None if work_item is None else work_item.token_multiplier
+        if not multiplier or multiplier == 1.0:
+            return budget
+        tokens = int(budget.max_cycle_tokens * multiplier)
+        LOGGER.info(
+            "work item %s asked for %.1fx tokens, so this cycle gets %d",
+            work_item.key if work_item else "?",
+            multiplier,
+            tokens,
+        )
+        return budget.model_copy(update={"max_cycle_tokens": tokens})
 
     def workspace_for(self, cycle: Cycle, work_item: WorkItem | None) -> Workspace | None:
         """Create or adopt the worktree this cycle works in.
+
+        A person may ask this cycle to move the work branch before it starts, and the work
+        item carries the request. Two requests exist, and they ask for opposite moves.
+
+        ``refresh_from_origin``
+            A person fixed the branch by hand and pushed. The branch moves forward onto
+            that commit.
+
+        ``discard_commits``
+            A cycle left the branch worse than it found it. The branch resets onto the
+            default branch, and every commit on it goes away.
+
+        The order here matters. The worktree comes first, then the reset runs inside it,
+        because ``git reset --hard`` moves the checked out branch. One path then covers
+        both a fresh worktree and an adopted one.
+
+        Each request applies to one cycle, so this clears both flags the moment the reset
+        runs. Without that, an item that blocks on a question and then gets an answer would
+        re-enter this method in the middle of its own cycle and reset a second time. For a
+        refresh that discards uncommitted work. For a discard it would throw the whole
+        cycle away and leave the branch at the default branch.
+        :meth:`sodbreak.jira.queue.WorkQueue.set_status` still clears both on release, for
+        a cycle that failed before it reached a workspace.
+
+        A discard sets ``Cycle.discarded_commits``, and that one stays set. The branch now
+        sits behind the commit origin holds, so every push this cycle makes needs a lease
+        until one of them lands. A cycle that blocks on a question before it ever pushed
+        would otherwise have its turn refused by git.
 
         :param cycle: The cycle being run.
         :param work_item: The Jira issue, when one supplied the work.
@@ -539,7 +613,20 @@ class CycleEngine:
             return None
         name = cycle.id if work_item is None else work_item.key
         branch = cycle.branch or f"{self.settings.forge.branch_prefix}{cycle.id}"
-        return self.git.add(name, branch)
+        workspace = self.git.add(name, branch)
+        if work_item is None:
+            return workspace
+        asked = work_item.discard_commits or work_item.refresh_from_origin
+        if work_item.discard_commits:
+            LOGGER.info("work item %s asked to discard every commit on %s", name, branch)
+            self.git.discard_branch(workspace)
+            cycle.discarded_commits = True
+        elif work_item.refresh_from_origin:
+            LOGGER.info("work item %s asked for the commit origin holds on %s", name, branch)
+            self.git.refresh_branch(workspace)
+        if asked and self.records is not None:
+            clear_reset_flags(self.records, work_item.key)
+        return workspace
 
     def rehydrate(self, ctx: StageContext) -> None:
         """Fill the shared state from the records of an interrupted cycle.
@@ -589,9 +676,15 @@ class CycleEngine:
         project = self.project_state()
         if cycle is None:
             cycle = self.new_cycle(work_item=work_item, dry_run=dry_run)
-        budget = CycleBudget.from_cycle(cycle, self.settings.budget)
+        budget = CycleBudget.from_cycle(cycle, self.budget_for(work_item))
         workspace = self.workspace_for(cycle, work_item)
-        ctx = self.context(cycle, budget, work_item=work_item, workspace=workspace)
+        ctx = self.context(
+            cycle,
+            budget,
+            work_item=work_item,
+            workspace=workspace,
+            force_push=cycle.discarded_commits,
+        )
         self.rehydrate(ctx)
 
         cycle.status = CycleStatus.RUNNING
@@ -617,6 +710,68 @@ class CycleEngine:
         )
         return CycleResult(cycle=cycle, state=ctx.state, project=project, outcomes=outcomes)
 
+    async def continue_act(
+        self,
+        cycle: Cycle,
+        *,
+        instruction: str,
+        work_item: WorkItem | None = None,
+    ) -> CycleResult:
+        """Run one more Act turn on a cycle, from what a person said.
+
+        This is how a person converses with a run. The turn continues the conversation the
+        last Act run saved, so the agent reads what it already wrote and what already
+        failed. The instruction replaces the built prompt, because the history carries the
+        plan already.
+
+        Six things make a turn different from a retry.
+
+        1. It runs Act alone. Improve, Plan, and Observe do not run again.
+        2. It does not spend one of ``max_act_runs``. See
+           :meth:`~sodbreak.loop.budget.CycleBudget.from_cycle`.
+        3. It reads ``budget.turn_tokens`` rather than ``max_cycle_tokens``. See
+           :meth:`~sodbreak.loop.budget.CycleBudget.for_turn`.
+        4. It writes its own transcript, labeled by the turn number.
+        5. It leaves the worktree alone. A person who talks once usually talks twice, and a
+           removed worktree would end the conversation.
+        6. It does not change the cycle status. See :meth:`_finish_turn`.
+        7. It pushes with a lease when the cycle discarded the branch, because a cycle that
+           blocked before it ever pushed still sits behind the commit origin holds.
+
+        The dollar ceiling still holds, and so does the turn token ceiling. A turn with
+        nothing left is refused, and the stage record names the ceiling that stopped it.
+
+        :param cycle: The cycle to continue. It needs a stored plan, which
+            :meth:`rehydrate` reads back.
+        :param instruction: What the person told the run to do.
+        :param work_item: The Jira issue, when one supplied the work.
+        :raises GitError: The worktree could not be adopted.
+        :returns: What the turn produced.
+        """
+        project = self.project_state()
+        budget = CycleBudget.for_turn(cycle, self.budget_for(work_item))
+        workspace = self.workspace_for(cycle, work_item)
+        ctx = self.context(
+            cycle,
+            budget,
+            work_item=work_item,
+            workspace=workspace,
+            instruction=instruction,
+            turn=next_turn(cycle),
+            force_push=cycle.discarded_commits,
+        )
+        self.rehydrate(ctx)
+
+        was = cycle.status
+        cycle.status = CycleStatus.RUNNING
+        self._save_cycle(cycle)
+        LOGGER.info("cycle %s starts turn %d: %s", cycle.id, ctx.turn, instruction)
+        outcome = await self._run_stage(ctx, Stage.ACT, project, budget)
+        self._save_stage(cycle.stages[-1])
+        self._finish_turn(ctx, outcome, was)
+        self._save_cycle(cycle)
+        return CycleResult(cycle=cycle, state=ctx.state, project=project, outcomes=[outcome])
+
     async def _run_stage(
         self,
         ctx: StageContext,
@@ -637,6 +792,7 @@ class CycleEngine:
         :returns: What the stage reported.
         """
         started = _now()
+        allowance = budget.remaining_tokens()
         reason = budget.overspend()
         if reason is not None:
             outcome = StageOutcome.failed(reason)
@@ -652,7 +808,7 @@ class CycleEngine:
                     f"the {stage} stage raised {type(exc).__name__}: {exc}"
                 )
         budget.record(outcome.usage)
-        self._append(ctx.cycle, stage, outcome, started)
+        self._append(ctx.cycle, stage, outcome, started, token_limit=allowance)
         return outcome
 
     @staticmethod
@@ -661,6 +817,8 @@ class CycleEngine:
         stage: Stage,
         outcome: StageOutcome,
         started: dt.datetime,
+        *,
+        token_limit: int | None = None,
     ) -> StageRecord:
         """Add one stage record to the cycle.
 
@@ -670,6 +828,9 @@ class CycleEngine:
         :param stage: The stage that ran.
         :param outcome: What it reported.
         :param started: When it started.
+        :param token_limit: The tokens the stage was allowed, which is what the cycle had
+            left when it began. ``StageRecord.hit_token_limit`` needs this, because a stage
+            that reached its ceiling returns normally and records nothing else about it.
         :returns: The record that was added.
         """
         record = StageRecord(
@@ -683,6 +844,9 @@ class CycleEngine:
             blob_keys=dict(outcome.blob_keys),
             summary=outcome.summary,
             error=outcome.error,
+            token_limit=token_limit,
+            unverified=outcome.unverified,
+            conversation_id=outcome.conversation_id,
         )
         cycle.stages.append(record)
         return record
@@ -728,6 +892,35 @@ class CycleEngine:
             cycle.status = CycleStatus.RUNNING
             return
         cycle.finished_at = _now()
+
+    @staticmethod
+    def _finish_turn(ctx: StageContext, outcome: StageOutcome, was: CycleStatus) -> None:
+        """Close one turn out without rewriting the cycle it continued.
+
+        :meth:`_finish` reads the outcomes of a whole cycle, so handing it one turn makes
+        that turn speak for every stage. A refused turn then marked a finished cycle
+        ``failed`` and moved its ``finished_at``, which destroyed the record of a cycle that
+        had succeeded. Asking a question must not rewrite the answer to an earlier one.
+
+        So a turn restores the status the cycle already held. The turn's own account lives
+        on its stage record and on its
+        :class:`~sodbreak.models.cycle.Continuation` record, which is where the person who
+        asked reads it.
+
+        One outcome still moves the cycle. A blocked turn means the agent waits on an
+        approval, and a cycle that waits on a person is genuinely blocked. Answering the
+        question resumes it.
+
+        :param ctx: The context the turn wrote to.
+        :param outcome: What the turn reported.
+        :param was: The status the cycle held before the turn started.
+        """
+        cycle = ctx.cycle
+        if ctx.state.pull_request_url:
+            cycle.pull_request_url = ctx.state.pull_request_url
+        if ctx.workspace is not None:
+            cycle.branch = ctx.workspace.branch
+        cycle.status = CycleStatus.BLOCKED if outcome.blocked else was
 
     def _cleanup(self, ctx: StageContext) -> None:
         """Remove the worktree, when the configuration asks and the cycle finished.

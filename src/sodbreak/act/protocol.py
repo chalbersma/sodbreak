@@ -24,7 +24,17 @@ An approval request is data, not a prompt
     :class:`ActQuestion`, and the engine writes it to the question queue. A person then
     answers in the web UI or in a Jira comment. Nothing waits on a terminal.
 
+:var ACTOR_ROLE: The ``[models]`` key the Act stage reads. The role sits here rather than in
+    an executor, because the engine needs the name too. It credits that model as a commit
+    co-author, and no executor reports which model ran. See :mod:`sodbreak.llm.authors`.
+:var REPAIRER_ROLE: The ``[models]`` key the repair pass reads. It sits beside
+    :data:`ACTOR_ROLE` for the same reason, and it falls back to it when the table holds no
+    such key.
 :var ALL_STEPS: What an empty :attr:`ActRequest.step_ids` means, for a reader of a log line.
+
+:class:`~sodbreak.models.cycle.ActUnverified` is re-exported here, because an executor
+builds one and the engine reads it. It is declared in :mod:`sodbreak.models.cycle` so that
+:class:`~sodbreak.models.cycle.StageRecord` can carry one without importing this module.
 """
 
 from __future__ import annotations
@@ -36,17 +46,21 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
 
+from sodbreak.models.cycle import ActUnverified
 from sodbreak.models.usage import Usage
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from pathlib import Path
 
+    from pydantic_ai import DeferredToolResults
     from pydantic_ai.usage import UsageLimits
 
     from sodbreak.models.plan import Plan, PlanStep
 
 __all__ = [
+    "ACTOR_ROLE",
     "ALL_STEPS",
+    "REPAIRER_ROLE",
     "ActError",
     "ActEvent",
     "ActExecutor",
@@ -55,9 +69,18 @@ __all__ = [
     "ActResult",
     "ActStepOutcome",
     "ActStepStatus",
+    "ActUnverified",
     "SandboxUnavailableError",
     "StopReason",
 ]
+
+#: The ``[models]`` key the Act stage reads. The engine resolves it to credit the model in a
+#: commit trailer, and an executor resolves it to build the agent.
+ACTOR_ROLE = "actor"
+
+#: The ``[models]`` key the repair pass reads. A table with no such key falls back to
+#: :data:`ACTOR_ROLE`, so the pass runs for a deployment that never configured it.
+REPAIRER_ROLE = "repairer"
 
 #: A request with no step ids runs the whole plan. The constant names that for a reader.
 ALL_STEPS = "all"
@@ -78,6 +101,10 @@ class SandboxUnavailableError(ActError):
     ``KubernetesSandbox`` needs the ``kubernetes`` extra, which pulls a gRPC stack. A
     missing extra raises an ``ImportError`` deep inside the harness, so this wraps it with
     the command that fixes it.
+
+    :mod:`sodbreak.act.sandbox` reports the same fault for a host that holds no sandbox
+    image, and ``sodbreak worker`` raises this error at startup rather than one cycle
+    later. Both faults stop every Act run, and both name one command that repairs them.
     """
 
 
@@ -189,6 +216,14 @@ class ActRequest:
     :ivar dry_run: Change nothing outside the working tree, and make no model call.
     :ivar limits: The per run ceiling from :mod:`sodbreak.loop.budget`.
     :ivar attempt: Which attempt this is, counting from zero. A retry gets a fresh id.
+    :ivar conversation_id: The conversation this run continues. ``None`` starts one under
+        :meth:`run_id`. See :class:`~sodbreak.act.conversations.BlobConversationStore`.
+    :ivar instruction: What a person told the run to do. A value here replaces the built
+        prompt, because the history already carries the task.
+    :ivar deferred_tool_results: The approvals a person answered. The executor passes them
+        to ``agent.run``, so the run goes on from the tool call rather than from zero.
+    :ivar turn: Which conversational turn this is, counting from zero. A turn above zero
+        writes its own transcript beside the Act transcript.
     """
 
     cycle_id: str
@@ -201,6 +236,10 @@ class ActRequest:
     dry_run: bool = False
     limits: UsageLimits | None = None
     attempt: int = 0
+    conversation_id: str | None = None
+    instruction: str = ""
+    deferred_tool_results: DeferredToolResults | None = None
+    turn: int = 0
 
     def steps(self) -> list[PlanStep]:
         """Return the steps this run has to carry out, in plan order.
@@ -224,10 +263,13 @@ class ActRequest:
         """Build the id this run records its transcript under.
 
         The id is deterministic, so a resumed run writes over its own transcript rather
-        than adding a second one.
+        than adding a second one. A conversational turn gets its own id, so the turn a
+        person started sits beside the Act transcript rather than over it.
 
         :returns: The run id.
         """
+        if self.turn:
+            return f"{self.cycle_id}-act-c{self.turn}"
         if self.attempt:
             return f"{self.cycle_id}-act-r{self.attempt}"
         return f"{self.cycle_id}-act"
@@ -251,6 +293,16 @@ class ActResult:
     :ivar stopped: Why the run stopped.
     :ivar error: The failure message, when the run raised.
     :ivar dry_run: The run made no model call and changed nothing.
+    :ivar unverified: Set when the run edited code and got no check to pass. The Act stage
+        commits nothing on that path. ``None`` means the gate was satisfied, or that the
+        run edited nothing.
+    :ivar conversation_id: The conversation this run saved its messages under. A later run
+        passes it back on :attr:`ActRequest.conversation_id` to continue from here.
+        ``None`` means nothing was saved, which a dry run and a failed save both do.
+    :ivar repair_model: The model a repair pass ran on, when one ran. The Act stage credits
+        it as a commit co-author, because a repair pass that cleared the gate wrote part of
+        what commits. An empty string means no pass ran, so nothing gets credited for work
+        nobody did. See :mod:`sodbreak.llm.authors`.
     """
 
     cycle_id: str
@@ -264,6 +316,9 @@ class ActResult:
     stopped: StopReason = StopReason.FINISHED
     error: str | None = None
     dry_run: bool = False
+    unverified: ActUnverified | None = None
+    conversation_id: str | None = None
+    repair_model: str = ""
 
     @property
     def blocked(self) -> bool:
@@ -279,9 +334,14 @@ class ActResult:
 
         A blocked run has not failed, and it has not succeeded either. It waits.
 
-        :returns: True when nothing raised, nothing blocked, and no step failed.
+        An unverified run has failed, whatever the model reported. The model's own account
+        of its work is not evidence that the work passes a check, and this gate exists
+        because one observed run reported every step done and broke the linter.
+
+        :returns: True when nothing raised, nothing blocked, every check the run ran
+            passed, and no step failed.
         """
-        if self.error is not None or self.blocked:
+        if self.error is not None or self.blocked or self.unverified is not None:
             return False
         return all(step.status is not ActStepStatus.FAILED for step in self.steps)
 
@@ -301,6 +361,8 @@ class ActResult:
         parts = [f"{done}/{len(self.steps)} steps", f"{len(self.tool_calls)} tool calls"]
         if self.questions:
             parts.append(f"{len(self.questions)} waiting on a person")
+        if self.unverified is not None:
+            parts.append(f"unverified ({self.unverified.summary()})")
         if self.stopped is not StopReason.FINISHED:
             parts.append(f"stopped: {self.stopped}")
         return ", ".join(parts)

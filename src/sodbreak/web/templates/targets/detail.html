@@ -52,6 +52,85 @@
   </section>
 
   <section>
+    <h2>The Jira issue for this target</h2>
+    {% if not fails %}
+      <p>
+        {% if verdict %}
+          This target passes at level {{ verdict.level }}, so it needs no issue.
+        {% else %}
+          No council has scored this target yet, so sodbreak has nothing to write about.
+        {% endif %}
+      </p>
+    {% elif ticket and ticket.state == 'filed' %}
+      <p>
+        <a href="{{ ticket.issue_url }}" rel="noopener noreferrer">{{ ticket.issue_key }}</a>
+        is open for this target. The worker claims it like any other issue.
+      </p>
+      <p class="note">
+        The label <code>sbstandard:{{ target.id }}</code> binds that issue to this target.
+        A cycle on it may advance this target and no other.
+      </p>
+    {% elif ticket and ticket.state == 'requested' %}
+      <p>
+        sodbreak will file this issue. The worker files it on its next idle poll, and this
+        page then shows the issue key.
+      </p>
+    {% else %}
+      {% if ticket and ticket.state == 'closed' %}
+        <p>
+          <a href="{{ ticket.issue_url }}" rel="noopener noreferrer">{{ ticket.issue_key }}</a>
+          closed and this target still fails.
+          {% if refile_after_days <= 0 %}
+            <code>jira.refile_after_days</code> reads 0, so sodbreak files no replacement by
+            itself.
+          {% elif ticket.refile_allowed(now, after_days=refile_after_days) %}
+            The refile window has elapsed.
+          {% else %}
+            sodbreak files no replacement for
+            {{ ticket.days_left(now, after_days=refile_after_days) }} more days.
+          {% endif %}
+        </p>
+        <p class="note">
+          A closed issue holds the slot, because a faulty council or a target nobody can
+          meet would otherwise refill the board on every poll. The window informs a person
+          rather than blocking one. Press the button to file a replacement now.
+        </p>
+      {% elif auto_file %}
+        <p class="note">
+          <code>jira.auto_file_framework</code> is on, so the worker files this issue on its
+          next idle poll. Press the button to file it sooner.
+        </p>
+      {% else %}
+        <p class="note">
+          sodbreak composed this issue from the verdict above. No model wrote it, so the
+          text below is the text Jira gets.
+        </p>
+      {% endif %}
+      {% if draft %}
+        <dl class="pairs">
+          <dt>Project</dt><dd>{{ draft.project_key or 'not configured' }}</dd>
+          <dt>Epic</dt><dd>{{ draft.parent or 'not configured' }}</dd>
+          <dt>Type</dt><dd>{{ draft.issue_type or 'not configured' }}</dd>
+          <dt>Labels</dt><dd><code>{{ draft.labels | join(', ') }}</code></dd>
+          <dt>Summary</dt><dd>{{ draft.summary }}</dd>
+        </dl>
+        {% if draft.missing() %}
+          <p class="note">{{ draft.missing() }}</p>
+        {% endif %}
+        <pre class="body">{{ draft.description }}</pre>
+      {% endif %}
+      <p class="note">
+        This button files nothing by itself. The web process holds no Jira credential. It
+        records the request, and the worker writes to the Jira board on its next idle poll.
+      </p>
+      <form method="post" action="{{ url_for('targets.ticket', target_id=target.id) }}">
+        {{ form.hidden_tag() }}
+        {{ form.request(class="button primary") }}
+      </form>
+    {% endif %}
+  </section>
+
+  <section>
     <h2>Guidance</h2>
     <p class="note">
       The body renders as plain text. A later phase may load a target from a repository
@@ -68,6 +147,20 @@
           <li><a href="{{ link }}" rel="noopener noreferrer">{{ link }}</a></li>
         {% endfor %}
       </ul>
+    </section>
+  {% endif %}
+
+  {% if ticket and ticket.state == 'failed' %}
+    <section>
+      <h2>Jira refused this issue</h2>
+      <p class="note">
+        Jira refuses a create for reasons that belong to one board, such as a mandatory
+        component or an issue type the project does not offer. The whole answer reads below,
+        because that text is the only way to learn which. Correct the board or
+        <code>jira.framework_type</code>, then press the button again.
+      </p>
+      <p>Recorded at {{ ticket.updated_at or 'an unrecorded time' }}.</p>
+      <pre class="body error">{{ ticket.error }}</pre>
     </section>
   {% endif %}
 {% endblock %}

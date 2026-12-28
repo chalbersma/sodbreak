@@ -61,10 +61,12 @@ concepts
 configuration
 storage
 targets
+opinions
 councils
 experiment
 loop
 act
+jira
 web
 cli
 running-locally

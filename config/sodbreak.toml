@@ -74,6 +74,14 @@ model_mix = ["planner.deep", "planner.deep", "planner.contrarian"]
 "planner.deep" = "fireworks:auto"
 "planner.contrarian" = "fireworks:nemotron-lightning-3p5-30b-a3b"
 "actor" = "fireworks:auto"
+# The repair pass, which runs after an Act run fails the repository's checks. Remove this
+# key and the pass runs on "actor" instead. Point it at a different model when a cheaper or
+# a more careful one fixes a lint error better than the model that wrote the change.
+"repairer" = "fireworks:auto"
+# Writes one paragraph per successful cycle, for the weekly Jira summary comment. It reads
+# what the cycle already wrote and uses no tool, so a small model suits it. Remove this key
+# and the paragraph runs on "actor" instead.
+"summarizer" = "fireworks:nemotron-lightning-3p5-30b-a3b"
 "evidence" = "fireworks:nemotron-lightning-3p5-30b-a3b"
 # A self hosted LiteLLM gateway works through the litellm prefix. It talks HTTP to the
 # gateway and needs no Python package.
@@ -113,16 +121,79 @@ model_mix = ["planner.deep", "planner.deep", "planner.contrarian"]
 # base_url = "http://gpu-box.internal:11434/v1"
 # api_key_var = "TEAM_OLLAMA_KEY"
 
-# Every value in this section is private. Set them in config/sodbreak.local.toml, or export
-# SODBREAK_JIRA_URL, SODBREAK_JIRA_PROJECT_KEY, and SODBREAK_JIRA_JQL. An empty url stops the
+# The first three values here are private. Set them in config/sodbreak.local.toml, or export
+# SODBREAK_JIRA_URL, SODBREAK_JIRA_PROJECT_KEY, and SODBREAK_JIRA_EPIC. An empty url stops the
 # queue with a clear error, so an unconfigured checkout cannot reach anyone's Jira.
 [jira]
 url = ""
 project_key = ""
-jql = ""
+
+# One project owns one epic, and every unfinished issue under it is work for sodbreak. So
+# sodbreak composes the query rather than reading one:
+#
+#   parent = "ABC-12" AND statusCategory != Done ORDER BY priority DESC, created ASC
+#
+# The epic is the whole gate on what the agent touches, because WorkQueue.refresh writes
+# every matched issue into the store and nothing filters a second time. Start with an epic
+# that holds one issue. One issue proves the loop.
+#
+# statusCategory answers whether anyone still expects work on the issue. A workflow can close
+# an issue without setting a resolution, so a resolution test would hold that issue in the
+# queue forever. A person can rename a status and cannot rename a category.
+#
+# A board that spells the epic link as "Epic Link" or cf[10014] rejects `parent`. Pass
+# `sodbreak worker --jql` on such a board.
+epic = ""
+
+# The issue type a framework issue takes, such as "Task" or "Story". A failing maturity
+# target gets one Jira issue of this type, carrying a sbstandard:<target-id> label. That
+# issue then joins the same queue as any other.
+#
+# Empty files nothing. An issue of the wrong type is worse than no issue, because a board
+# rejects it and the reason reaches nobody.
+framework_type = ""
+
+# Let the worker file that issue with no person asking. Off by default, because filing an
+# issue writes to a real board. With it off, the target page drafts the issue and a person
+# presses the button.
+auto_file_framework = false
+
+# How many framework issues stay open in the epic at once, at most. The cap stops a project
+# with twenty failing targets from filling a board on its first poll.
+max_framework_issues = 3
+
+# How long a closed framework issue blocks a replacement, in days. A person can close such an
+# issue without the target improving, from a faulty council or a stale maturity record. Six
+# months gives time to repair the cause before the board fills again.
+#
+# A person is never blocked. The button on the target page files the issue whatever this
+# says. Set 0 to stop the worker from refiling on its own at all.
+refile_after_days = 180
+
 lease_seconds = 3600
 page_size = 50
 comment_on_question = true
+
+# Hold a new issue back for six hours. A person writes an issue and then keeps editing it, so
+# a cycle that starts at once plans against half an issue. The clock runs from the time Jira
+# created the issue, which Jira never moves, so an edit does not extend the wait.
+#
+# Set 0 to start work on the next poll. To start one issue early, press the button on its
+# work page, post to /api/v1/work/<key>/start, or run `sodbreak work start <key>`.
+start_delay_seconds = 21600
+
+# Comment one executive summary per ISO week of delivered work. A cycle inside the week edits
+# the existing comment, so a long lived issue gets one comment per week rather than one per
+# cycle. A failed cycle writes nothing. See docs/jira.md.
+comment_summary = true
+
+# The zone that names a day in that comment. This is the only display zone in the project.
+# Every stored time is UTC and stays UTC.
+#
+# A cycle that finishes at 18:30 Pacific is already the next day in UTC, so a UTC heading
+# would file half a week's work under the wrong date. Any IANA name works, such as "UTC",
+# "Europe/Berlin", or "Asia/Kolkata". A name the system cannot resolve fails at startup.
+summary_timezone = "America/Los_Angeles"
 
 # The coordinates below are private too, for the same reason. Set them in
 # config/sodbreak.local.toml, or export SODBREAK_FORGE_ORG and SODBREAK_FORGE_REPO.
@@ -154,7 +225,42 @@ sandbox = "docker"
 # change and then fails the plan step that asks it to verify one. Adding a name means adding
 # the tool: put it in mise.sandbox.toml, or in the apt line of the sandbox stage when mise
 # packages no copy of it. tests/test_compose.py holds the two lists together.
-allowed_commands = ["git", "python", "uv", "pytest", "ruff", "make"]
+#
+# The second group reads and never writes. The agent reaches for these to orient itself, and
+# every refusal costs a retry, so leaving them out ended a run. One observed run spent its
+# whole retry budget on `which`, `command -v`, and `ls`. `act_prompt` now names this list, so
+# the agent reads the rule rather than guessing it.
+#
+# find, xargs, sed, and awk stay out on purpose. The gate reads the first token alone, so
+# `find . -exec rm {} \;` passes the allowlist on the word find. Each of those four runs
+# another program, which turns a read into an exec. Every name above only ever reads.
+#
+# The third group is the linter set. The Act stage checks its own work through a `make` target
+# rather than through one of these, and a program that make starts is a child process rather
+# than a tool call, so the gate never reads its name. See src/sodbreak/act/checks.py and
+# docs/opinions.md. Each name is here anyway, because the agent runs a linter against one file
+# while it iterates and that costs far less than a whole `make lint`.
+allowed_commands = [
+    "git",
+    "python",
+    "uv",
+    "pytest",
+    "ruff",
+    "make",
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "which",
+    "grep",
+    "shellcheck",
+    "hadolint",
+    "tflint",
+    "helm",
+    "cfn-lint",
+    "pymarkdown",
+]
 # The harness refuses a command that holds any of these substrings. Without them
 # "git status; curl http://elsewhere" passes the allowlist on the first word. The > entry
 # covers >> and the < entry covers a heredoc.
@@ -162,9 +268,9 @@ denied_operators = [";", "&&", "||", "|", "&", "$(", "`", ">", "<"]
 permissions_mode = "auto"
 shell_timeout = 120.0
 # The `sandbox` target in docker/Dockerfile. Build it with `make sandbox-build`. mise installs
-# python, uv, and ripgrep into it from mise.toml and mise.sandbox.toml, so the agent runs the
-# same versions the platform does. pytest and ruff come from the target repository through
-# `uv run`, which is what a developer on a uv project does.
+# python, uv, ripgrep, and every linter into it from mise.toml and mise.sandbox.toml, so the
+# agent runs the same versions the platform does. pytest and ruff come from the target
+# repository through `uv run`, which is what a developer on a uv project does.
 container_image = "sodbreak-sandbox:local"
 working_dir = "/work"
 # A sub agent bypasses Permissions unless SubAgents receives the shared capabilities.
@@ -182,15 +288,45 @@ heartbeat_fraction = 0.5
 remove_workspace = true
 
 [budget]
-max_cycle_tokens = 2000000
+# The whole cycle shares this, and Act gets whatever Plan left. An Act run reads files and
+# runs commands, and every result stays in the message history for every later request. So
+# one observed run spent 1.95M tokens across 33 requests, which is about 59,000 input tokens
+# per request, and it stopped with two plan steps of five finished.
+max_cycle_tokens = 6000000
 max_cycle_usd = 25.0
 max_act_runs = 3
+# One Act turn a person asked for reads this in place of max_cycle_tokens. A cycle that used
+# its whole ceiling would otherwise refuse every turn, which is the one case a person most
+# wants to continue. Nothing starts a turn except a person, so ten turns need ten asks.
+turn_tokens = 2000000
 # These three map onto harness UsageLimits fields. Note that request_limit defaults to 50
 # even when a caller passes nothing, so sodbreak always sets it on purpose.
 act_request_limit = 200
 act_tool_calls_limit = 400
 act_run_usd = 5.0
 council_run_usd = 2.0
+# The repair pass bounds, which are much smaller because the job is much smaller. The pass
+# reads a short prompt, runs one check, and fixes what the output names. It carries no Act
+# history, so it starts near zero rather than near 59,000 input tokens per request.
+#
+# These read no cycle remainder on purpose. A token limited Act run always ends unverified,
+# because the final request answers with no tools and no check can run after it. So the
+# cycle that most wants a repair pass is the one with nothing left, and a remainder would
+# refuse it. One bounded dollar is a better trade than throwing a 1.95M token run away over
+# a lint error.
+#
+# Set repair_run_usd to 0.0 to turn the pass off.
+repair_run_usd = 1.0
+repair_request_limit = 40
+repair_tool_calls_limit = 60
+# The summary paragraph bounds, which are smaller again. The summarizer reads what the cycle
+# already wrote, uses no tool, and answers with under 80 words. No tool call limit appears
+# here, because a model with no tools cannot run away through one.
+#
+# Set summary_run_usd to 0.0 to turn the model call off. The comment still goes out, with the
+# commit subject in place of the paragraph.
+summary_run_usd = 0.10
+summary_request_limit = 4
 
 [storage]
 # dynamo | memory

@@ -26,6 +26,7 @@ from sodbreak.cli import (
     serve_cmd,
     storage_cmd,
     targets_cmd,
+    work_cmd,
     worker_cmd,
 )
 from sodbreak.cli.common import EXIT_OK, EXIT_USAGE, add_global_arguments, settings_from_args
@@ -40,6 +41,7 @@ ARGPARSE_MODULES = [
     serve_cmd,
     storage_cmd,
     targets_cmd,
+    work_cmd,
     worker_cmd,
 ]
 

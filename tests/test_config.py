@@ -28,12 +28,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from sodbreak.config import (
     DEFAULT_CONFIG_PATHS,
+    DEFAULT_TIMEZONE,
     SECRET_FIELD_NAMES,
     ActSettings,
     Aggregator,
+    BudgetSettings,
     CouncilShape,
     ElectionStrategy,
     ForgeSettings,
+    JiraSettings,
     ProviderKind,
     ProviderSettings,
     Sandbox,
@@ -54,7 +57,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PRIVATE_KEYS: tuple[tuple[str, str], ...] = (
     ("jira", "url"),
     ("jira", "project_key"),
-    ("jira", "jql"),
+    ("jira", "epic"),
     ("forge", "base_url"),
     ("forge", "org"),
     ("forge", "repo"),
@@ -263,7 +266,7 @@ class TestPrivateValues:
         tracked = no_config_file / "config"
         tracked.mkdir()
         (tracked / "sodbreak.toml").write_text(
-            '[jira]\nurl = ""\njql = "project = TRACKED"\nlease_seconds = 1800\n',
+            '[jira]\nurl = ""\nframework_type = "Task"\nlease_seconds = 1800\n',
             encoding="utf-8",
         )
         (tracked / "sodbreak.local.toml").write_text(
@@ -271,7 +274,7 @@ class TestPrivateValues:
         )
         settings = load_settings()
         assert settings.jira.url == "https://private.example.com"
-        assert settings.jira.jql == "project = TRACKED"
+        assert settings.jira.framework_type == "Task"
         assert settings.jira.lease_seconds == 1800
 
     def test_the_environment_beats_the_overlay(
@@ -486,6 +489,160 @@ class TestWorkerSettings:
         settings = load_settings(None, worker={"max_cycles": 4, "remove_workspace": False})
         assert settings.worker.max_cycles == 4
         assert settings.worker.remove_workspace is False
+
+
+class TestTheSummarySettings:
+    """The weekly comment is the one feature that reads a display zone.
+
+    Every stored time in the project is UTC and stays UTC. A day heading is a reading aid
+    though, so it reads one setting. A typo in that setting has to fail at startup, because
+    the alternative is a cycle that runs for an hour and then cannot file its own work.
+    """
+
+    def test_the_comment_goes_out_by_default(self) -> None:
+        """A person who files a ticket wants an answer on the ticket."""
+        assert JiraSettings().comment_summary is True
+
+    def test_the_default_zone_is_the_one_constant(self) -> None:
+        assert JiraSettings().summary_timezone == DEFAULT_TIMEZONE
+
+    @pytest.mark.parametrize("zone", ["UTC", "Europe/Berlin", "Asia/Kolkata"])
+    def test_any_iana_name_is_accepted(self, zone: str) -> None:
+        assert JiraSettings(summary_timezone=zone).summary_timezone == zone
+
+    def test_an_unknown_zone_names_itself(self) -> None:
+        """A validation error that hides the bad value costs a person a grep."""
+        with pytest.raises(ValidationError, match="Mars/Olympus"):
+            JiraSettings(summary_timezone="Mars/Olympus")
+
+    def test_an_unknown_zone_stops_the_whole_load(self) -> None:
+        """The field sits under [jira], so a bad value has to fail ``Settings()`` as well."""
+        with pytest.raises(ValidationError, match="Mars/Olympus"):
+            Settings(jira={"summary_timezone": "Mars/Olympus"})  # type: ignore[arg-type]
+
+    def test_the_paragraph_has_a_cheap_default(self) -> None:
+        budget = BudgetSettings()
+        assert budget.summary_run_usd == pytest.approx(0.10)
+        assert budget.summary_request_limit == 4
+
+    def test_zero_dollars_is_accepted(self) -> None:
+        """Zero is the documented off switch, so validation must not reject it."""
+        assert BudgetSettings(summary_run_usd=0.0).summary_run_usd == pytest.approx(0.0)
+
+    def test_a_negative_price_is_rejected(self) -> None:
+        with pytest.raises(ValidationError):
+            BudgetSettings(summary_run_usd=-1.0)
+
+    def test_a_request_ceiling_of_zero_is_rejected(self) -> None:
+        """No request means no paragraph, and ``summary_run_usd`` is the off switch."""
+        with pytest.raises(ValidationError):
+            BudgetSettings(summary_request_limit=0)
+
+    def test_the_file_can_change_the_zone(self, no_config_file: Path) -> None:
+        settings = load_settings(None, jira={"summary_timezone": "UTC"})
+        assert settings.jira.summary_timezone == "UTC"
+
+
+class TestTheEpicQueue:
+    """The epic is the whole gate on what the agent touches, so it fails loudly.
+
+    ``JiraSettings`` inherits ``extra="ignore"``, so a wrong key drops in silence by
+    default. Two kinds of wrong key matter here. A removed ``jql`` would switch the queue
+    from the one a person wrote to the epic with no word, and a free text epic would return
+    an empty queue that reads like a quiet board.
+    """
+
+    def test_no_epic_is_the_default(self) -> None:
+        """A fresh checkout reaches no board at all."""
+        assert JiraSettings().epic == ""
+
+    @pytest.mark.parametrize("epic", ["ABC-12", "SOD-1", "A1-9", "LONG_KEY-4821"])
+    def test_an_issue_key_is_accepted(self, epic: str) -> None:
+        assert JiraSettings(epic=epic).epic == epic
+
+    @pytest.mark.parametrize(
+        "epic",
+        ["Agent Work", "abc-12", "ABC", "ABC-", "-12", "ABC-12 ", "2ABC-1"],
+    )
+    def test_anything_else_is_refused(self, epic: str) -> None:
+        """A person reaches for the epic name here, and that would load fine and match nothing."""
+        with pytest.raises(ValidationError, match="is not a Jira issue key"):
+            JiraSettings(epic=epic)
+
+    def test_the_refusal_names_the_value(self) -> None:
+        with pytest.raises(ValidationError, match="Agent Work"):
+            JiraSettings(epic="Agent Work")
+
+    def test_the_epic_must_belong_to_the_project(self) -> None:
+        """A mismatched pair is a copy error that returns an empty queue with no reason."""
+        with pytest.raises(ValidationError, match="OTHER"):
+            JiraSettings(project_key="SOD", epic="OTHER-3")
+
+    def test_the_matching_pair_passes(self) -> None:
+        assert JiraSettings(project_key="SOD", epic="SOD-1").epic == "SOD-1"
+
+    def test_an_epic_with_no_project_key_passes(self) -> None:
+        """Only one of the two is needed to compose the query, so neither one requires the other."""
+        assert JiraSettings(epic="SOD-1").epic == "SOD-1"
+
+    def test_the_removed_query_key_is_refused_by_name(self) -> None:
+        """``extra="ignore"`` would otherwise drop a stale local ``jql`` in silence."""
+        with pytest.raises(ValidationError, match=r"jira\.jql is gone"):
+            JiraSettings(jql="project = SOD")  # type: ignore[call-arg]
+
+    def test_the_refusal_names_the_replacement(self) -> None:
+        with pytest.raises(ValidationError, match=r"jira\.epic"):
+            JiraSettings(jql="project = SOD")  # type: ignore[call-arg]
+
+    def test_the_refusal_names_the_escape_hatch(self) -> None:
+        """A board that spells the epic link another way still needs a hand written query."""
+        with pytest.raises(ValidationError, match="--jql"):
+            JiraSettings(jql="project = SOD")  # type: ignore[call-arg]
+
+    def test_the_removed_key_stops_the_whole_load(self) -> None:
+        with pytest.raises(ValidationError, match=r"jira\.jql is gone"):
+            Settings(jira={"jql": "project = SOD"})  # type: ignore[arg-type]
+
+    def test_a_file_holding_the_removed_key_stops_the_load(self, no_config_file: Path) -> None:
+        """This is the case the validator exists for. A stale local file must not run."""
+        tracked = no_config_file / "config"
+        tracked.mkdir()
+        (tracked / "sodbreak.local.toml").write_text(
+            '[jira]\njql = "project = STALE"\n', encoding="utf-8"
+        )
+        with pytest.raises(ValidationError, match=r"jira\.jql is gone"):
+            load_settings()
+
+
+class TestTheFrameworkIssueSettings:
+    """The framework files its own issues, and three settings bound that."""
+
+    def test_auto_filing_is_off(self) -> None:
+        """Filing an issue writes to a real board, so a person asks for it."""
+        assert JiraSettings().auto_file_framework is False
+
+    def test_no_issue_type_is_the_default(self) -> None:
+        """An issue of the wrong type is worse than no issue, because the board rejects it."""
+        assert JiraSettings().framework_type == ""
+
+    def test_the_cap_is_three(self) -> None:
+        assert JiraSettings().max_framework_issues == 3
+
+    def test_a_cap_of_zero_is_refused(self) -> None:
+        """``auto_file_framework`` is the off switch, so a zero cap would be a second one."""
+        with pytest.raises(ValidationError):
+            JiraSettings(max_framework_issues=0)
+
+    def test_the_refile_window_is_about_six_months(self) -> None:
+        assert JiraSettings().refile_after_days == 180
+
+    def test_a_window_of_zero_is_accepted(self) -> None:
+        """Zero is the documented off switch, so validation must not reject it."""
+        assert JiraSettings(refile_after_days=0).refile_after_days == 0
+
+    def test_a_negative_window_is_refused(self) -> None:
+        with pytest.raises(ValidationError):
+            JiraSettings(refile_after_days=-1)
 
 
 class TestForgeSettings:

@@ -113,6 +113,13 @@ sweep columns.
 its stage records. `report` renders the verdicts of one cycle as a table, as JSON, or as a
 SARIF 2.1.0 document. See [the cycle loop](loop.md) for the stages and the records.
 
+`say` runs one more Act turn on a stored cycle, from what `--message` tells it. The turn
+continues the conversation the last Act run saved, so the agent reads its own earlier work.
+It runs in process, which suits an operator at a terminal. `say` always reads the configured
+stores, because only those hold the saved conversation. It refuses a cycle the store does not
+hold, and it refuses `--executor none`. See [a person can re-open a
+run](act.md#a-person-can-re-open-a-run).
+
 Three flags make a first run safe. `--models test` needs no key and opens no socket.
 `--dry-run` pushes nothing and opens no pull request. `--no-git` reads `--root` in place and
 commits nothing. `--strict` on a report returns exit code 3 when a target blocks, which
@@ -150,6 +157,42 @@ Both actions repeat safely, so a deployment hook runs `init` on every upgrade. S
 :module: sodbreak.cli.storage_cmd
 :func: get_argparse
 :prog: sodbreak storage
+```
+
+## sodbreak work
+
+Read the work queue, and start one held issue early. A new issue waits
+`jira.start_delay_seconds` after Jira created it, because a person often keeps editing an
+issue after writing it. `list` and `show` print that wait, so a person reads why nothing is
+running before reaching for the override.
+
+`start` drops the wait on one issue. It sets one stored flag and nothing else. It runs no
+cycle, and the worker claims the issue on its next poll. The flag never clears, which makes a
+repeated call safe.
+
+`groom` runs the pass that files the issues the maturity framework asks for. It is the same
+pass the worker runs on an idle poll, from a terminal. `--dry-run` prints what a real pass
+would file and writes nothing, so it needs no Jira credential at all. `--library DIR` reads
+the target library from somewhere other than the configured root.
+
+```console
+$ sodbreak work groom --dry-run
+$ sodbreak work groom --format json
+```
+
+`groom` exits 2 when the target library is unreadable, when the Jira credential is absent, or
+when at least one create failed. A drafted target is not a failure. It waits on a person, and
+the output says where to read it. See
+[how a framework issue gets filed](jira.md#how-a-framework-issue-gets-filed).
+
+Note that `sodbreak cycle run --work-item ABC-412` never waits. It reads the issue straight
+from Jira and takes no lease, so the delay does not reach it. See
+[the cycle loop](loop.md) for the clock and the fail open rule.
+
+```{argparse}
+:module: sodbreak.cli.work_cmd
+:func: get_argparse
+:prog: sodbreak work
 ```
 
 ## sodbreak worker

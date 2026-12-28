@@ -16,6 +16,11 @@ Reacquiring would open a window for a second worker between the release and the 
 One property is deliberate and worth stating. :meth:`WorkQueue.refresh` never overwrites
 the sodbreak status or the lease of an issue it already knows. A Jira refresh updates the
 text, the labels, and the Jira status only. Otherwise every poll would drop a live lease.
+
+A start delay holds a new issue back from every claim. :meth:`WorkQueue.claim` is the gate,
+because the web process reaches it too. The clock runs from the time Jira created the issue,
+so an edit does not extend the wait. A person starts one issue early, and
+:meth:`WorkQueue.refresh` leaves that choice alone.
 """
 
 from __future__ import annotations
@@ -35,7 +40,11 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.jira.client import JiraClient
     from sodbreak.storage.base import RecordStore
 
-__all__ = ["WorkQueue", "work_record", "worker_id"]
+__all__ = ["RESET_FLAGS", "WorkQueue", "clear_reset_flags", "work_record", "worker_id"]
+
+#: The fields that ask one cycle to move the work branch before it starts. Each one applies
+#: to one cycle, so each one clears as soon as the move runs.
+RESET_FLAGS = ("refresh_from_origin", "discard_commits")
 
 
 def work_record(item: WorkItem, *, version: int) -> Record:
@@ -65,6 +74,40 @@ def work_record(item: WorkItem, *, version: int) -> Record:
         status=item.status.value,
         version=version,
     )
+
+
+def clear_reset_flags(records: RecordStore, issue_key: str) -> WorkItem | None:
+    """Clear both branch reset flags on one stored work item.
+
+    The engine calls this the moment it carries out the reset, which is what keeps the
+    request to one cycle. :meth:`WorkQueue.set_status` clears the same two fields when the
+    lease drops, as a second line of defence for a cycle that never reached a workspace.
+
+    Clearing at the reset rather than at the claim is deliberate. A cycle that died before
+    it built a workspace carried out no reset, so it has to keep the request.
+
+    This is a module function rather than a method, because the engine holds a record store
+    and no queue. It is a read, a copy, and a conditional write, so a lost race leaves the
+    stored item alone and this returns ``None``.
+
+    :param records: The record store.
+    :param issue_key: The Jira issue key.
+    :returns: The item with both flags clear, or ``None`` when the store holds no such item,
+        the flags were already clear, or another writer got there first.
+    """
+    pk, sk = work_key(issue_key)
+    record = records.get(pk, sk)
+    if record is None:
+        return None
+    item = WorkItem.model_validate(record.data)
+    if not any(getattr(item, flag) for flag in RESET_FLAGS):
+        return None
+    cleared = item.model_copy(update=dict.fromkeys(RESET_FLAGS, False) | {"updated_at": _now()})
+    if not records.put_if_unchanged(
+        work_record(cleared, version=record.version + 1), record.version
+    ):
+        return None
+    return cleared
 
 
 def worker_id() -> str:
@@ -98,6 +141,9 @@ class WorkQueue:
     :ivar lease_seconds: How long one claim holds.
     :ivar owner: This worker's id.
     :ivar branch_prefix: The work branch prefix, from ``forge.branch_prefix``.
+    :ivar start_delay_seconds: How long a new issue waits after Jira created it. ``0``
+        starts work on the next poll. The default is ``0`` rather than the configured
+        21600, because a caller that builds the queue by hand asks for no delay.
     """
 
     client: JiraClient
@@ -105,6 +151,7 @@ class WorkQueue:
     lease_seconds: int = 3600
     owner: str = ""
     branch_prefix: str = "sodbreak/"
+    start_delay_seconds: int = 0
 
     def __post_init__(self) -> None:
         """Fill in the owner when the caller left it empty."""
@@ -134,6 +181,7 @@ class WorkQueue:
             lease_seconds=settings.jira.lease_seconds,
             owner=owner,
             branch_prefix=settings.forge.branch_prefix,
+            start_delay_seconds=settings.jira.start_delay_seconds,
         )
 
     def stored(self, issue_key: str) -> tuple[WorkItem, int] | None:
@@ -170,7 +218,11 @@ class WorkQueue:
         and its cycle history. Only the Jira side of the item changes. A refresh that
         overwrote the lease would drop a live claim on every poll.
 
-        :param jql: The query. ``None`` uses ``jira.jql``.
+        ``skip_start_delay`` stays out of the merge below for the same reason. A person sets
+        that flag to start one issue early, and a refresh runs on every poll, so merging it
+        would put the issue back on hold seconds later.
+
+        :param jql: The query. ``None`` composes one from ``jira.epic``.
         :param max_issues: Stop after this many issues.
         :returns: The items the query matched, as the store now holds them.
         """
@@ -192,6 +244,11 @@ class WorkQueue:
                     "labels": fresh.labels,
                     "url": fresh.url,
                     "jira_status": fresh.jira_status,
+                    "status_category": fresh.status_category,
+                    "parent_key": fresh.parent_key,
+                    "jira_created_at": fresh.jira_created_at,
+                    "jira_updated_at": fresh.jira_updated_at,
+                    "resolved_at": fresh.resolved_at,
                 }
             )
             self.save(merged, expected_version=version)
@@ -201,16 +258,20 @@ class WorkQueue:
     def claim(self, issue_key: str) -> WorkItem | None:
         """Take the lease on one issue.
 
+        This is the gate for the start delay, not :meth:`next_item`. The web process and a
+        second worker both reach this method, so a check in the poll loop alone would leave
+        those paths open.
+
         :param issue_key: The Jira issue key.
-        :returns: The leased item, or None when the item is unclaimable or another worker
-            won the race.
+        :returns: The leased item, or None when the item is unclaimable, the start delay
+            still holds it, or another worker won the race.
         """
         held = self.stored(issue_key)
         if held is None:
             return None
         item, version = held
         now = _now()
-        if not item.is_claimable(now):
+        if not item.is_claimable(now) or item.is_held(now, self.start_delay_seconds):
             return None
         leased = item.model_copy(
             update={
@@ -230,11 +291,12 @@ class WorkQueue:
     def next_item(self, jql: str | None = None) -> WorkItem | None:
         """Refresh the queue and claim the first issue this worker can take.
 
-        :param jql: The query. ``None`` uses ``jira.jql``.
+        :param jql: The query. ``None`` composes one from ``jira.epic``.
         :returns: The leased item, or None when nothing is claimable.
         """
         for item in self.refresh(jql):
-            if not item.is_claimable(_now()):
+            now = _now()
+            if not item.is_claimable(now) or item.is_held(now, self.start_delay_seconds):
                 continue
             claimed = self.claim(item.key)
             if claimed is not None:
@@ -269,6 +331,25 @@ class WorkQueue:
     ) -> WorkItem | None:
         """Move one issue to a new sodbreak status.
 
+        A released item also loses its token multiplier. That value raises the cycle token
+        ceiling for one attempt, and the attempt is over once the lease drops. Leaving it
+        set would raise the ceiling for every later cycle, which is a standing spend rise
+        that nobody asked for.
+
+        A released item loses both branch reset flags for the same reason. Each one moves
+        the work branch before the cycle starts, and the origin discard throws every commit
+        on the branch away. A person asked for that once, for one attempt. Leaving either
+        set would move the branch again at the moment a later cycle started.
+
+        This is the second line of defence rather than the first.
+        :func:`clear_reset_flags` clears both the moment the reset runs, so an item that
+        reached a workspace comes here with both already false. This covers a cycle that
+        failed before it built one.
+
+        A blocked item keeps its ceiling, because it keeps its lease. The same cycle
+        resumes after a person answers, and it needs the ceiling it started with. It keeps
+        no reset flag, because :func:`clear_reset_flags` already cleared both.
+
         :param issue_key: The Jira issue key.
         :param status: The new status.
         :param release: Drop the lease as well. A finished item needs no claim.
@@ -283,6 +364,8 @@ class WorkQueue:
         changes: dict[str, object] = {"status": status}
         if release:
             changes["lease"] = None
+            changes["token_multiplier"] = None
+            changes.update(dict.fromkeys(RESET_FLAGS, False))
         if cycle_id is not None and cycle_id not in item.cycle_ids:
             changes["cycle_ids"] = [*item.cycle_ids, cycle_id]
         updated = item.model_copy(update=changes)

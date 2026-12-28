@@ -31,20 +31,29 @@ instead. :class:`JiraApi` makes that injection a contract rather than a trick.
 
 from __future__ import annotations
 
+import io
+import logging
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from requests.exceptions import HTTPError, RequestException
 
+from sodbreak.jira.queries import epic_queue
 from sodbreak.models.work import WorkItem
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from collections.abc import Callable, Iterator
+    from typing import BinaryIO
 
     import requests
     from pydantic import SecretStr
 
     from sodbreak.config import Settings
+
+    # The draft is composed in :mod:`sodbreak.jira.groom`, which imports this module. So the
+    # type arrives here for the checker alone, and no import cycle exists at run time.
+    from sodbreak.jira.groom import TicketDraft
 
 __all__ = [
     "CLOUD_HOSTS",
@@ -60,6 +69,8 @@ __all__ = [
     "raise_for_status",
 ]
 
+LOGGER = logging.getLogger(__name__)
+
 #: The issue fields one work item needs.
 FIELDS = (
     "summary",
@@ -68,7 +79,10 @@ FIELDS = (
     "priority",
     "labels",
     "status",
+    "parent",
+    "created",
     "updated",
+    "resolutiondate",
 )
 
 #: How many issues one page holds, at most. Jira caps a search page at 100.
@@ -131,8 +145,18 @@ def raise_for_status(status: int, body: str, *, what: str, hint: str = "") -> No
 class JiraApi(Protocol):
     """The part of ``atlassian.Jira`` that sodbreak calls.
 
-    Four methods out of several hundred. Naming them makes the test double small, and it
+    Nine methods out of several hundred. Naming them makes the test double small, and it
     makes the upgrade surface obvious when the library moves.
+
+    Three of the nine carry a signature this project did not choose. ``issue_edit_comment``
+    and ``add_attachment_object`` both take a keyword the library spells its own way, and
+    ``remove_attachment`` takes an id rather than an issue key. A Protocol that tidied any of
+    them would stop matching the call site.
+
+    ``get_issue_types`` is deliberately absent. :meth:`JiraClient.create_issue` reads it off
+    the API object when it is there, as a diagnostic for a rejected issue type, and it skips
+    the diagnostic when it is not. A Protocol method would force every test double to carry
+    a call that only ever logs.
     """
 
     def jql(self, jql: str, fields: Any = "*all", start: int = 0, limit: int | None = None) -> Any:
@@ -157,12 +181,51 @@ class JiraApi(Protocol):
         """Read one issue."""
         ...
 
+    def issue_create(self, fields: dict) -> Any:
+        """Create one issue from a field mapping.
+
+        The argument is the whole ``fields`` object the REST route takes, so the caller
+        names the project, the issue type, and the parent itself. The library declares the
+        bare ``dict``, and this Protocol has to match the call site.
+        """
+        ...
+
     def issue_add_comment(self, issue_key: str, comment: str) -> Any:
         """Add one comment to an issue."""
         ...
 
     def issue_get_comments(self, issue_id: str) -> Any:
         """Read every comment on an issue."""
+        ...
+
+    def issue_edit_comment(
+        self,
+        issue_key: str,
+        comment_id: str,
+        comment: str,
+        visibility: dict[str, Any] | None = None,
+        notify_users: bool = True,  # a positional boolean, because the library declares one
+    ) -> Any:
+        """Replace the body of one comment.
+
+        ``notify_users`` is a positional boolean, which this project would not write. The
+        library declares it that way and the call site has to match.
+        """
+        ...
+
+    def add_attachment_object(
+        self, issue_key: str, attachment: BinaryIO, filename: str | None = None
+    ) -> Any:
+        """Upload one file to an issue, from an open handle.
+
+        This takes a handle rather than a path, which is why it is here and
+        ``add_attachment`` is not. A path would name the file in Jira after whatever
+        temporary file held the bytes, and a comment has to name the attachment.
+        """
+        ...
+
+    def remove_attachment(self, attachment_id: str) -> Any:
+        """Delete one attachment, by its own id rather than by an issue key."""
         ...
 
 
@@ -227,6 +290,60 @@ def _named(value: Any) -> str:
     return ""
 
 
+def _keyed(value: Any) -> str:
+    """Read the ``key`` out of a Jira sub-object.
+
+    A parent arrives as a whole issue object rather than as a key, so this is the second
+    reader beside :func:`_named`. The parent carries both a key and a name, and the key is
+    the one that identifies the epic.
+
+    :param value: The sub-object, such as ``{"key": "ABC-12"}``.
+    :returns: The key, or an empty string.
+    """
+    if isinstance(value, dict):
+        return str(value.get("key", ""))
+    return ""
+
+
+def _category(value: Any) -> str:
+    """Read the status category key out of a Jira status object.
+
+    Jira nests the category inside the status, and ``FIELDS`` already asks for the status,
+    so this costs no extra field. The key is one of ``new``, ``indeterminate``, and
+    ``done``, and no board owner can rename it.
+
+    :param value: The status sub-object, such as ``{"statusCategory": {"key": "done"}}``.
+    :returns: The category key, or an empty string.
+    """
+    if not isinstance(value, dict):
+        return ""
+    category = value.get("statusCategory")
+    if not isinstance(category, dict):
+        return ""
+    return str(category.get("key", ""))
+
+
+def _timestamp(value: Any) -> datetime | None:
+    """Read one Jira timestamp.
+
+    Jira writes ``2026-12-27T14:46:48.000-0800`` on Data Center and a bare ``Z`` on some
+    Cloud routes. :func:`datetime.datetime.fromisoformat` reads both on Python 3.11 and
+    later, so this needs no hand written parser.
+
+    An unreadable value returns ``None`` rather than raising. The start delay fails open on
+    an absent create time, and one odd timestamp must not stop a whole poll.
+
+    :param value: The raw field value.
+    :returns: The time, or ``None``.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+
+
 @dataclass(slots=True)
 class JiraClient:
     """Read issues from Jira, and write comments back.
@@ -248,7 +365,7 @@ class JiraClient:
     api: JiraApi | None = None
     session: requests.Session | None = None
     project_key: str = ""
-    _jql: str = field(default="", repr=False)
+    _epic: str = field(default="", repr=False)
 
     @classmethod
     def from_settings(
@@ -276,16 +393,29 @@ class JiraClient:
             api=api,
             session=session,
             project_key=jira.project_key,
-            _jql=jira.jql,
+            _epic=jira.epic,
         )
 
     @property
-    def default_jql(self) -> str:
-        """Return the configured query.
+    def epic(self) -> str:
+        """Return the epic the queue reads.
 
-        :returns: The JQL from ``jira.jql``.
+        :returns: The epic key from ``jira.epic``, or an empty string.
         """
-        return self._jql
+        return self._epic
+
+    @property
+    def default_jql(self) -> str:
+        """Return the composed work queue.
+
+        The query is derived from ``jira.epic`` rather than configured.
+        :func:`~sodbreak.jira.queries.epic_queue` holds the composition and states why each
+        clause is there.
+
+        :returns: The query. An empty epic returns an empty string, and :meth:`search`
+            reports it.
+        """
+        return epic_queue(self._epic)
 
     def ensure_api(self) -> JiraApi:
         """Return the API object, building it on the first call.
@@ -429,17 +559,17 @@ class JiraClient:
         A generator rather than a list, because a board may hold thousands of issues and
         the queue stops at the first claimable one.
 
-        :param jql: The query. ``None`` uses ``jira.jql``.
+        :param jql: The query. ``None`` composes one from ``jira.epic``.
         :param max_issues: Stop after this many issues.
-        :raises JiraError: Jira answered with no object, or no query is configured.
+        :raises JiraError: Jira answered with no object, or no epic is configured.
         :yields: One raw issue object per matched issue.
         """
-        query = jql if jql is not None else self._jql
+        query = jql if jql is not None else self.default_jql
         if not query:
             raise JiraError(
-                "jira.jql is empty. The query is private, so the tracked configuration file "
-                "leaves it blank. Set it in config/sodbreak.local.toml, or export "
-                "SODBREAK_JIRA_JQL."
+                "jira.epic is empty, so sodbreak can compose no work queue. The epic is "
+                "private, so the tracked configuration file leaves it blank. Set it in "
+                "config/sodbreak.local.toml, or export SODBREAK_JIRA_EPIC."
             )
         seen = 0
         start = 0
@@ -505,6 +635,11 @@ class JiraClient:
             labels=[str(label) for label in fields.get("labels") or []],
             url=self.browse_url(str(key)),
             jira_status=_named(fields.get("status")),
+            status_category=_category(fields.get("status")),
+            parent_key=_keyed(fields.get("parent")),
+            jira_created_at=_timestamp(fields.get("created")),
+            jira_updated_at=_timestamp(fields.get("updated")),
+            resolved_at=_timestamp(fields.get("resolutiondate")),
         )
 
     def work_items(
@@ -512,11 +647,102 @@ class JiraClient:
     ) -> list[WorkItem]:
         """Read one query straight into work items.
 
-        :param jql: The query. ``None`` uses ``jira.jql``.
+        :param jql: The query. ``None`` composes one from ``jira.epic``.
         :param max_issues: Stop after this many issues.
         :returns: The work items, in the order Jira returned them.
         """
         return [self.work_item(issue) for issue in self.search(jql, max_issues=max_issues)]
+
+    def create_issue(self, draft: TicketDraft) -> WorkItem:
+        """File one drafted issue, and read it back as a work item.
+
+        The create is the one irreversible step in the groom pass, so it carries two rules
+        the other calls do not.
+
+        **A rejection is reported whole.** :func:`raise_for_status` truncates a body to
+        :data:`MAX_DETAIL` characters, because a Jira error page can run to a whole HTML
+        document. A create rejection is the exception. A project with mandatory fields names
+        every one of them in the body, and that list is exactly what a person has to read.
+        So this reads the body itself and raises a :class:`JiraError` holding all of it.
+
+        **A rejection also logs the issue types.** The commonest cause is an issue type the
+        project does not offer, and the error names what sodbreak sent rather than what the
+        board allows. So the log line names both.
+
+        The issue is read back rather than assembled from the draft. Jira fills the status,
+        the create time, and the status category, and the queue reads all three.
+
+        :param draft: The composed issue.
+        :raises JiraError: The draft names no project, epic, or issue type, or Jira refused
+            the create, or the answer carries no key.
+        :returns: The filed issue, as a work item.
+        """
+        missing = draft.missing()
+        if missing:
+            raise JiraError(f"sodbreak can file no framework issue: {missing}")
+        api = self.ensure_api()
+        try:
+            answer = api.issue_create(draft.fields())
+        except HTTPError as exc:
+            raise JiraError(self._create_failed(exc, draft)) from exc
+        except RequestException as exc:
+            raise JiraError(f"Creating a Jira issue failed to reach {self.url}: {exc}") from exc
+        key = answer.get("key") if isinstance(answer, dict) else None
+        if not key:
+            raise JiraError(
+                "Jira accepted the create and returned no key, so sodbreak cannot tell "
+                f"which issue it filed. Search the epic for the label {draft.labels[0]!r} "
+                "before filing again."
+            )
+        return self.work_item(self.get_issue(str(key)))
+
+    def _create_failed(self, exc: HTTPError, draft: TicketDraft) -> str:
+        """Compose the message one refused create reports.
+
+        :param exc: What ``atlassian-python-api`` raised.
+        :param draft: The issue Jira refused.
+        :returns: The message, holding the whole response body.
+        """
+        response = getattr(exc, "response", None)
+        status = int(getattr(response, "status_code", 0) or 0)
+        body = str(getattr(response, "text", "") or exc).strip()
+        LOGGER.warning(
+            "Jira refused a %r issue in project %s under %s with HTTP %s. The project offers: %s",
+            draft.issue_type,
+            draft.project_key,
+            draft.parent,
+            status,
+            self.issue_type_names(),
+        )
+        return (
+            f"Creating a {draft.issue_type!r} issue in project {draft.project_key} failed "
+            f"with HTTP {status}: {body}"
+        )
+
+    def issue_type_names(self) -> str:
+        """List the issue types this site offers, for an error message alone.
+
+        A refused create names what sodbreak sent and not what the board allows, and
+        ``jira.framework_type`` is the field a person then has to correct. So the rejection
+        carries this list.
+
+        The call is best effort. It is absent from :class:`JiraApi` on purpose, it runs only
+        after a failure, and a second failure here would hide the first one. So every fault
+        returns a sentence rather than raising.
+
+        :returns: The type names, comma separated, or one sentence saying why not.
+        """
+        read = getattr(self.api, "get_issue_types", None)
+        if read is None:
+            return "unknown, because this Jira object offers no get_issue_types"
+        try:
+            found = read()
+        except Exception as exc:  # a diagnostic must never raise over the fault it explains
+            return f"unknown, because reading the issue types also failed: {exc}"
+        if not isinstance(found, list):
+            return "unknown, because Jira returned no list of issue types"
+        names = sorted({_named(entry) for entry in found if _named(entry)})
+        return ", ".join(names) if names else "unknown, because Jira named no issue type"
 
     def add_comment(self, issue_key: str, body: str) -> str:
         """Add one comment to an issue.
@@ -537,6 +763,38 @@ class JiraClient:
         if isinstance(answer, dict):
             return str(answer.get("id", ""))
         return ""
+
+    def edit_comment(
+        self, issue_key: str, comment_id: str, body: str, *, notify: bool = False
+    ) -> bool:
+        """Replace the body of one comment this project already posted.
+
+        The default is quiet. A weekly summary comment gets edited once per cycle, and
+        ``notify_users=True`` would email every watcher each time. A caller that wants the
+        mail asks for it.
+
+        A missing comment returns ``False`` rather than raising. A person may delete a
+        comment at any time, and the caller's repair is to post a new one. Every other
+        failure raises, exactly as :meth:`add_comment` does.
+
+        :param issue_key: The Jira issue key.
+        :param comment_id: The comment to replace.
+        :param body: The new comment text.
+        :param notify: Email the watchers.
+        :raises JiraError: The comment body is empty, or Jira refused the write.
+        :returns: True when Jira replaced the comment. False when no such comment exists.
+        """
+        if not body.strip():
+            raise JiraError("A Jira comment needs a body")
+        api = self.ensure_api()
+        try:
+            self._call(
+                f"Editing comment {comment_id} on Jira issue {issue_key}",
+                lambda: api.issue_edit_comment(issue_key, comment_id, body, notify_users=notify),
+            )
+        except JiraNotFoundError:
+            return False
+        return True
 
     def comments(self, issue_key: str, *, since_id: str | None = None) -> list[dict[str, Any]]:
         """Read the comments on one issue.
@@ -567,6 +825,52 @@ class JiraClient:
             if number > floor:
                 later.append(comment)
         return later
+
+    def attach(self, issue_key: str, name: str, data: bytes) -> str:
+        """Upload one file to an issue, under a name this project chooses.
+
+        The name matters. A wiki markup comment embeds an image by name, so the caller
+        has to know what Jira called the file. ``add_attachment`` takes a path and sends
+        no name, which leaves Jira naming the file after the scratch file that held the
+        bytes. So this wraps the bytes in a handle and names them.
+
+        :param issue_key: The Jira issue key.
+        :param name: The file name Jira shows, such as ``chart.png``.
+        :param data: The file content.
+        :raises JiraError: The file is empty, or Jira refused the upload.
+        :returns: The attachment id, or an empty string when the answer is unreadable.
+        """
+        if not data:
+            raise JiraError("A Jira attachment needs content")
+        api = self.ensure_api()
+        answer = self._call(
+            f"Attaching {name} to Jira issue {issue_key}",
+            lambda: api.add_attachment_object(issue_key, io.BytesIO(data), filename=name),
+        )
+        if isinstance(answer, list) and answer:
+            answer = answer[0]
+        if isinstance(answer, dict):
+            return str(answer.get("id", ""))
+        return ""
+
+    def remove_attachment(self, attachment_id: str) -> None:
+        """Delete one attachment.
+
+        A missing attachment is the wanted state, so this swallows
+        :class:`JiraNotFoundError`. The caller removes a chart it replaced, and a chart a
+        person already deleted needs no second removal.
+
+        :param attachment_id: The attachment to delete.
+        :raises JiraError: Jira refused the delete for any other reason.
+        """
+        api = self.ensure_api()
+        try:
+            self._call(
+                f"Removing Jira attachment {attachment_id}",
+                lambda: api.remove_attachment(attachment_id),
+            )
+        except JiraNotFoundError:
+            return
 
     @staticmethod
     def comment_text(comment: dict[str, Any]) -> str:

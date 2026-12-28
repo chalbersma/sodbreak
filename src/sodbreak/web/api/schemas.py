@@ -13,10 +13,10 @@ load the result, and rebuild the model. The rebuilt model equals the original.
 ``tests/test_web_adapters.py`` asserts that for every pair. A field added to a model and
 forgotten here fails that test rather than quietly vanishing from the API.
 
-Two schemas are deliberately not full copies. :class:`TargetSummarySchema` and
+Three schemas are deliberately not full copies. :class:`TargetSummarySchema` and
 :class:`CycleSummarySchema` serve a list page, where the full body or the full stage list
-would make the response large for no reader. Both are dump only, and neither sits in the
-round trip registry.
+would make the response large for no reader. :class:`TicketViewSchema` joins two models into
+one answer. All three are dump only, and none sits in the round trip registry.
 
 One dump rule matters. Dump from the pydantic instance, never from
 ``model_dump(mode="json")``. :class:`marshmallow.fields.Enum` wants a real enum member and
@@ -34,9 +34,10 @@ from sodbreak.models.cycle import CycleStatus, Stage, StageStatus
 from sodbreak.models.plan import Risk
 from sodbreak.models.score import ComplianceStatus, Direction, MaturityMove
 from sodbreak.models.target import TargetStatus
-from sodbreak.models.work import QuestionKind, QuestionStatus, WorkItemStatus
+from sodbreak.models.work import QuestionKind, QuestionStatus, TicketState, WorkItemStatus
 
 __all__ = [
+    "ActUnverifiedSchema",
     "BallotSchema",
     "BandSchema",
     "CitationSchema",
@@ -58,6 +59,9 @@ __all__ = [
     "TargetSchema",
     "TargetScoreSchema",
     "TargetSummarySchema",
+    "TicketDraftSchema",
+    "TicketSchema",
+    "TicketViewSchema",
     "TranscriptEventSchema",
     "UsageSchema",
     "VerdictSchema",
@@ -229,6 +233,75 @@ class TargetSummarySchema(_Base):
     tags = ma.fields.List(ma.fields.String(), dump_only=True)
 
 
+class TicketDraftSchema(_Base):
+    """One Jira issue, composed and not yet filed.
+
+    sodbreak composes the draft from the target and the verdict. No model writes it, so the
+    text a client reads here is the text Jira gets.
+    """
+
+    target_id = ma.fields.String(required=True)
+    project_key = ma.fields.String(load_default="")
+    parent = ma.fields.String(load_default="")
+    issue_type = ma.fields.String(load_default="")
+    summary = ma.fields.String(load_default="")
+    description = ma.fields.String(load_default="")
+    labels = ma.fields.List(
+        ma.fields.String(),
+        load_default=tuple,
+        metadata={"description": "The sbstandard: label that binds the issue to the target."},
+    )
+
+
+class TicketSchema(_Base):
+    """What sodbreak recorded about the Jira issue for one target."""
+
+    project_id = ma.fields.String(required=True)
+    target_id = ma.fields.String(required=True)
+    state = ma.fields.Enum(TicketState, by_value=True, load_default=TicketState.DRAFT)
+    issue_key = ma.fields.String(load_default="")
+    issue_url = ma.fields.String(load_default="")
+    summary = ma.fields.String(load_default="")
+    requested_by = ma.fields.String(load_default="")
+    closed_at = ma.fields.AwareDateTime(
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "When the issue resolved. The refile window measures here."},
+    )
+    error = ma.fields.String(
+        load_default="",
+        metadata={"description": "The Jira rejection body, whole. Nothing truncates it."},
+    )
+    created_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
+    updated_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
+
+
+class TicketViewSchema(_Base):
+    """The draft and the record together, as the targets page reads them.
+
+    Both halves answer one question, so one read returns both. The schema is dump only, and
+    it is not in the round trip registry for that reason.
+    """
+
+    target_id = ma.fields.String(dump_only=True)
+    fails = ma.fields.Boolean(
+        dump_only=True,
+        metadata={"description": "Whether the target scores below the pass level right now."},
+    )
+    draft = ma.fields.Nested(
+        TicketDraftSchema,
+        allow_none=True,
+        dump_only=True,
+        metadata={"description": "The composed issue. Null when the target needs none."},
+    )
+    ticket = ma.fields.Nested(
+        TicketSchema,
+        allow_none=True,
+        dump_only=True,
+        metadata={"description": "What sodbreak recorded. Null when nobody asked yet."},
+    )
+
+
 # --- councils ------------------------------------------------------------------------
 
 
@@ -371,11 +444,32 @@ class PlanSchema(_Base):
     steps = ma.fields.List(ma.fields.Nested(PlanStepSchema), load_default=list)
     rationale = ma.fields.String(load_default="")
     president_id = ma.fields.String(allow_none=True, load_default=None)
+    president_model = ma.fields.String(
+        load_default="",
+        metadata={
+            "description": "The model that merged the drafts. The commit trailer credits it."
+        },
+    )
     work_item_key = ma.fields.String(allow_none=True, load_default=None)
     created_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
 
 
 # --- cycles --------------------------------------------------------------------------
+
+
+class ActUnverifiedSchema(_Base):
+    """Why the Act stage committed nothing."""
+
+    attempts = ma.fields.Integer(
+        load_default=0,
+        validate=ma.validate.Range(min=0),
+        metadata={"description": "How many times the gate sent the model back to its tools."},
+    )
+    failed_commands = ma.fields.List(
+        ma.fields.String(),
+        load_default=list,
+        metadata={"description": "Every check whose latest run since the last edit failed."},
+    )
 
 
 class StageRecordSchema(_Base):
@@ -396,6 +490,23 @@ class StageRecordSchema(_Base):
     )
     summary = ma.fields.String(load_default="")
     error = ma.fields.String(allow_none=True, load_default=None)
+    token_limit = ma.fields.Integer(
+        allow_none=True,
+        load_default=None,
+        validate=ma.validate.Range(min=0),
+        metadata={"description": "The tokens this stage was allowed, from the cycle ceiling."},
+    )
+    unverified = ma.fields.Nested(
+        ActUnverifiedSchema,
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "Set when the Act run got no check to pass. Nothing committed."},
+    )
+    conversation_id = ma.fields.String(
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "The Act conversation this stage saved, which a turn re-opens."},
+    )
 
 
 class CycleSchema(_Base):
@@ -409,6 +520,14 @@ class CycleSchema(_Base):
     stages = ma.fields.List(ma.fields.Nested(StageRecordSchema), load_default=list)
     dry_run = ma.fields.Boolean(load_default=False)
     branch = ma.fields.String(allow_none=True, load_default=None)
+    discarded_commits = ma.fields.Boolean(
+        load_default=False,
+        metadata={
+            "description": (
+                "This cycle threw the branch away, so every push it makes needs a lease."
+            )
+        },
+    )
     pull_request_url = ma.fields.String(allow_none=True, load_default=None)
     created_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
     finished_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
@@ -456,11 +575,64 @@ class WorkItemSchema(_Base):
     labels = ma.fields.List(ma.fields.String(), load_default=list)
     url = ma.fields.String(load_default="")
     jira_status = ma.fields.String(load_default="")
+    status_category = ma.fields.String(
+        load_default="",
+        metadata={
+            "description": (
+                "The built in category of the Jira status: new, indeterminate, or done. A "
+                "board owner renames a status freely and cannot rename a category."
+            )
+        },
+    )
+    parent_key = ma.fields.String(
+        load_default="",
+        metadata={"description": "The epic the issue hangs under."},
+    )
+    jira_created_at = ma.fields.AwareDateTime(
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "When Jira created the issue. The start delay runs from this."},
+    )
+    jira_updated_at = ma.fields.AwareDateTime(
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "When Jira last changed the issue."},
+    )
+    resolved_at = ma.fields.AwareDateTime(
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "When Jira resolved the issue. Null means no resolution."},
+    )
     status = ma.fields.Enum(WorkItemStatus, by_value=True, load_default=WorkItemStatus.QUEUED)
     lease = ma.fields.Nested(LeaseSchema, allow_none=True, load_default=None)
     branch = ma.fields.String(allow_none=True, load_default=None)
     workspace = ma.fields.String(allow_none=True, load_default=None)
     cycle_ids = ma.fields.List(ma.fields.String(), load_default=list)
+    token_multiplier = ma.fields.Float(
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "The token ceiling scale the next cycle runs under."},
+    )
+    skip_start_delay = ma.fields.Boolean(
+        load_default=False,
+        metadata={"description": "A person asked to start this issue before the delay elapsed."},
+    )
+    refresh_from_origin = ma.fields.Boolean(
+        load_default=False,
+        metadata={
+            "description": (
+                "Pull the work branch forward from origin before the next cycle starts."
+            )
+        },
+    )
+    discard_commits = ma.fields.Boolean(
+        load_default=False,
+        metadata={
+            "description": (
+                "Throw the work branch away and start the next cycle from the default branch."
+            )
+        },
+    )
     updated_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
 
 
@@ -479,6 +651,11 @@ class QuestionSchema(_Base):
     )
     cycle_id = ma.fields.String(allow_none=True, load_default=None)
     step_id = ma.fields.String(allow_none=True, load_default=None)
+    tool_call_id = ma.fields.String(
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "The harness tool call an approval answers. None otherwise."},
+    )
     status = ma.fields.Enum(QuestionStatus, by_value=True, load_default=QuestionStatus.OPEN)
     answer = ma.fields.String(allow_none=True, load_default=None)
     answered_by = ma.fields.String(allow_none=True, load_default=None)

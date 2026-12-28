@@ -13,6 +13,7 @@ imports them. One application builder keeps the two halves on one configuration.
 
 from __future__ import annotations
 
+import datetime as dt
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -20,10 +21,12 @@ from flask import Flask
 from flask_smorest import Api
 
 from sodbreak.config import Settings
-from sodbreak.models.work import WorkItemStatus
+from sodbreak.models.work import FrameworkTicket, TicketState, WorkItemStatus
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
 from sodbreak.web.api import API_NAME_PREFIX, BLUEPRINT_MODULES, CSRF_EXEMPT, register_api
 from sodbreak.web.app import create_app
+from sodbreak.web.context import EXTENSION_KEY
+from sodbreak.web.writer import MAX_TOKEN_MULTIPLIER
 from test_web_reader import (
     ANSWERED_QUESTION_ID,
     COUNCIL_ID,
@@ -518,6 +521,89 @@ class TestWork:
         }
 
 
+class TestTheTargetTicket:
+    """Cover the draft read and the request write.
+
+    The channel this process holds carries no queue, so nothing here reaches a Jira board.
+    :mod:`tests.test_jira_groom` covers the filing itself.
+    """
+
+    #: The target the seeded store scores below the pass level.
+    FAILING = TARGET_IDS[1]
+
+    def test_a_failing_target_returns_the_draft(self, client: FlaskClient) -> None:
+        """An API client reads what the page shows, from the same composed draft."""
+        body = get(client, f"/targets/{self.FAILING}/ticket")
+        assert body["fails"] is True
+        assert body["draft"]["labels"] == [f"sbstandard:{self.FAILING}"]
+        assert body["draft"]["target_id"] == self.FAILING
+        assert body["ticket"] is None
+
+    def test_a_passing_target_returns_no_draft(self, client: FlaskClient) -> None:
+        """A target that needs no issue is an answer rather than an error."""
+        body = get(client, f"/targets/{TARGET_IDS[0]}/ticket")
+        assert body["fails"] is False
+        assert body["draft"] is None
+
+    def test_an_unscored_target_returns_no_draft(self, client: FlaskClient) -> None:
+        """No verdict counts as passing, so this must not read as a failing target."""
+        body = get(client, f"/targets/{TARGET_IDS[2]}/ticket")
+        assert body["fails"] is False
+        assert body["draft"] is None
+        assert body["ticket"] is None
+
+    def test_an_unknown_target_is_a_404(self, client: FlaskClient) -> None:
+        """The message says loaded rather than recorded, because a target is a file."""
+        response = client.get(f"{PREFIX}/targets/nope/ticket")
+        assert response.status_code == 404
+        assert "loaded" in response.get_json()["message"]
+
+    def test_the_post_records_a_request(self, app: Flask, client: FlaskClient) -> None:
+        """The route writes a record. The worker reaches the Jira board, and nothing else does."""
+        response = client.post(f"{PREFIX}/targets/{self.FAILING}/ticket")
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["state"] == "requested"
+        assert response.get_json()["requested_by"] == "api"
+        held = app.extensions[EXTENSION_KEY].groom.get(self.FAILING)
+        assert held is not None
+        assert held.state is TicketState.REQUESTED
+
+    def test_the_ticket_then_reads_back(self, client: FlaskClient) -> None:
+        """A client that wrote the request needs to read the state it produced."""
+        client.post(f"{PREFIX}/targets/{self.FAILING}/ticket")
+        assert get(client, f"/targets/{self.FAILING}/ticket")["ticket"]["state"] == "requested"
+
+    def test_a_repeat_post_is_safe(self, app: Flask, client: FlaskClient) -> None:
+        """A client that retries on a timeout must not get two issues."""
+        client.post(f"{PREFIX}/targets/{self.FAILING}/ticket")
+        assert client.post(f"{PREFIX}/targets/{self.FAILING}/ticket").status_code == 200
+        assert len(app.extensions[EXTENSION_KEY].groom.tickets()) == 1
+
+    def test_an_unknown_target_refuses_the_post(self, client: FlaskClient) -> None:
+        """A 404 names the cause. A 409 would say the request was understood."""
+        assert client.post(f"{PREFIX}/targets/nope/ticket").status_code == 404
+
+    def test_a_passing_target_refuses_the_post(self, client: FlaskClient) -> None:
+        """The request names a real target and asks for a change the target does not need."""
+        response = client.post(f"{PREFIX}/targets/{TARGET_IDS[0]}/ticket")
+        assert response.status_code == 409
+        assert "does not fail right now" in response.get_json()["message"]
+
+    def test_an_open_issue_refuses_the_post(self, app: Flask, client: FlaskClient) -> None:
+        """A second issue for one target is a duplicate rather than a decision."""
+        app.extensions[EXTENSION_KEY].groom.save(
+            FrameworkTicket(
+                project_id=PROJECT_ID,
+                target_id=self.FAILING,
+                state=TicketState.FILED,
+                issue_key="ABC-401",
+            )
+        )
+        response = client.post(f"{PREFIX}/targets/{self.FAILING}/ticket")
+        assert response.status_code == 409
+        assert "ABC-401 is already open" in response.get_json()["message"]
+
+
 class TestWorkRequeue:
     """Cover the one write in the API.
 
@@ -585,8 +671,300 @@ class TestWorkRequeue:
         assert "post" in paths[f"{PREFIX}/work/{{issue_key}}/requeue"]
 
     def test_the_document_says_the_api_is_not_read_only(self, client: FlaskClient) -> None:
-        """The description claimed every endpoint was a read. One is not."""
-        assert "requeue" in get(client, "/openapi.json")["info"]["description"]
+        """The description claimed every endpoint was a read. Two are not."""
+        description = get(client, "/openapi.json")["info"]["description"]
+        assert "requeue" in description
+        assert "start" in description
+
+
+class TestTheRequeueTokenMultiplier:
+    """The body may raise the token ceiling for the next cycle alone."""
+
+    @staticmethod
+    def fail(records: MemoryRecordStore) -> None:
+        """Make the seeded issue read failed, with no lease.
+
+        :param records: The record store.
+        """
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+
+    def test_an_absent_body_still_works(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The field is an addition, so every caller that predates it keeps working."""
+        self.fail(records)
+        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["token_multiplier"] is None
+
+    def test_an_empty_body_still_works(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue", json={})
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["token_multiplier"] is None
+
+    def test_a_multiplier_lands_on_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"token_multiplier": 2.0},
+        )
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["token_multiplier"] == 2.0
+
+    def test_one_times_the_ceiling_reads_back_as_absent(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """One representation keeps the engine from carrying two cases."""
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"token_multiplier": 1.0},
+        )
+        assert response.get_json()["token_multiplier"] is None
+
+    def test_a_multiplier_above_the_ceiling_is_a_422(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The schema range catches it before the writer does, so the error names the field."""
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"token_multiplier": MAX_TOKEN_MULTIPLIER + 1},
+        )
+        assert response.status_code == 422
+
+    def test_a_multiplier_below_one_is_a_422(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Lowering the ceiling is not what this field is for."""
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"token_multiplier": 0.5},
+        )
+        assert response.status_code == 422
+
+    def test_a_refused_body_leaves_the_item_failed(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A 422 must not queue the item under the old ceiling."""
+        self.fail(records)
+        client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue", json={"token_multiplier": 99})
+        assert get(client, f"/work/{ISSUE_KEY}")["status"] == "failed"
+
+    def test_the_field_appears_in_the_document(self, client: FlaskClient) -> None:
+        """A caller reads the ceiling from the document rather than from a 422."""
+        schemas = get(client, "/openapi.json")["components"]["schemas"]
+        field = schemas["RequeueArgs"]["properties"]["token_multiplier"]
+        assert field["maximum"] == MAX_TOKEN_MULTIPLIER
+
+    def test_an_absent_body_asks_for_no_refresh(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The refresh discards work, so no caller gets it by accident."""
+        self.fail(records)
+        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        assert response.get_json()["refresh_from_origin"] is False
+
+    def test_the_refresh_lands_on_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"refresh_from_origin": True},
+        )
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["refresh_from_origin"] is True
+
+    def test_the_refresh_survives_a_read(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The worker reads the stored item, so the write has to reach the record."""
+        self.fail(records)
+        client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue", json={"refresh_from_origin": True})
+        assert get(client, f"/work/{ISSUE_KEY}")["refresh_from_origin"] is True
+
+    def test_both_options_travel_together(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"token_multiplier": 2.0, "refresh_from_origin": True},
+        )
+        body = response.get_json()
+        assert body["token_multiplier"] == 2.0
+        assert body["refresh_from_origin"] is True
+
+    def test_the_refresh_appears_in_the_document(self, client: FlaskClient) -> None:
+        """A caller finds the option by reading the document, not by guessing a name."""
+        schemas = get(client, "/openapi.json")["components"]["schemas"]
+        assert "refresh_from_origin" in schemas["RequeueArgs"]["properties"]
+
+    def test_an_absent_body_asks_for_no_discard(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The discard throws every commit away, so no caller gets it by accident."""
+        self.fail(records)
+        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        assert response.get_json()["discard_commits"] is False
+
+    def test_the_discard_lands_on_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"discard_commits": True},
+        )
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["discard_commits"] is True
+
+    def test_the_discard_survives_a_read(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue", json={"discard_commits": True})
+        assert get(client, f"/work/{ISSUE_KEY}")["discard_commits"] is True
+
+    def test_both_resets_together_answer_422(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """They ask for opposite moves. A 422 names the field, and a 409 would not."""
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"refresh_from_origin": True, "discard_commits": True},
+        )
+        assert response.status_code == 422
+        assert "Pick one" in str(response.get_json())
+
+    def test_a_refused_pair_writes_nothing(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"refresh_from_origin": True, "discard_commits": True},
+        )
+        assert get(client, f"/work/{ISSUE_KEY}")["status"] == WorkItemStatus.FAILED.value
+
+    def test_the_discard_appears_in_the_document(self, client: FlaskClient) -> None:
+        schemas = get(client, "/openapi.json")["components"]["schemas"]
+        assert "discard_commits" in schemas["RequeueArgs"]["properties"]
+
+
+class TestWorkStart:
+    """A caller says the writing is finished, and the issue stops waiting.
+
+    A new issue waits six hours after Jira created it, because a person writes an issue and
+    then keeps editing it. This endpoint drops the wait on one issue. It starts no cycle.
+    The worker claims the item on its next poll.
+
+    The create time comes from the real clock rather than from ``SEEDED_NOW``. The schema
+    reads :func:`datetime.datetime.now` through the model, so an item seeded in the past is
+    never held.
+    """
+
+    @staticmethod
+    def hold(records: MemoryRecordStore) -> None:
+        """Make the seeded issue read queued, with a create time of now.
+
+        :param records: The record store.
+        """
+        put_work(
+            records,
+            make_work_item(status=WorkItemStatus.QUEUED, leased=False).model_copy(
+                update={"jira_created_at": dt.datetime.now(tz=dt.UTC)}
+            ),
+        )
+
+    def test_a_held_item_stops_waiting(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """This is the whole endpoint. Everything else is a refusal."""
+        self.hold(records)
+        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/start")
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["skip_start_delay"] is True
+
+    def test_the_read_endpoint_then_agrees(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A write the next read cannot see is a write that reached no store."""
+        self.hold(records)
+        client.post(f"{PREFIX}/work/{ISSUE_KEY}/start")
+        assert get(client, f"/work/{ISSUE_KEY}")["skip_start_delay"] is True
+
+    def test_the_status_does_not_move(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The endpoint waives a wait. It claims nothing and it runs nothing."""
+        self.hold(records)
+        assert client.post(f"{PREFIX}/work/{ISSUE_KEY}/start").get_json()["status"] == "queued"
+
+    def test_an_unknown_issue_is_a_404(self, client: FlaskClient) -> None:
+        """The request names an item that does not exist, so nothing can act on it."""
+        assert client.post(f"{PREFIX}/work/SOD-999/start").status_code == 404
+
+    def test_an_item_that_is_not_queued_is_a_409(self, client: FlaskClient) -> None:
+        """The seeded item is running. It names a real item and asks for an illegal change."""
+        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/start")
+        assert response.status_code == 409
+        assert "A start needs queued" in response.get_json()["message"]
+
+    def test_a_get_is_not_allowed(self, client: FlaskClient) -> None:
+        """A write behind a GET would run from a link, and this one leads to real spend."""
+        assert status(client, f"/work/{ISSUE_KEY}/start") == 405
+
+    def test_the_endpoint_appears_in_the_document(self, client: FlaskClient) -> None:
+        """A write nobody documents is a write nobody audits."""
+        paths = get(client, "/openapi.json")["paths"]
+        assert "post" in paths[f"{PREFIX}/work/{{issue_key}}/start"]
 
 
 class TestTheCsrfExemption:
@@ -626,6 +1004,18 @@ class TestTheCsrfExemption:
     ) -> None:
         """Without the exemption this answers 400, and no client could ever reach it."""
         assert guarded.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue").status_code == 200
+
+    def test_the_start_endpoint_takes_a_post_with_no_token(
+        self,
+        guarded: FlaskClient,
+    ) -> None:
+        """Without the exemption this answers 400, and no client could ever reach it.
+
+        The fixture seeds a failed item, so the handler refuses the start with a 409. That
+        refusal is the proof. It comes from the handler, which means the request passed the
+        token check.
+        """
+        assert guarded.post(f"{PREFIX}/work/{ISSUE_KEY}/start").status_code == 409
 
     def test_every_exempt_name_is_a_registered_blueprint(self) -> None:
         """A typo here would leave the route unreachable rather than fail loudly."""
@@ -686,13 +1076,20 @@ class TestQuestions:
 class TestTheApiWrites:
     """Hold the API to one write.
 
-    The API was read only until the requeue endpoint landed. One write is a decision rather
-    than an accident, so this class names it and refuses every other one. A missed
+    The API was read only until the requeue endpoint landed. Each write is a decision rather
+    than an accident, so this class names them and refuses every other one. A missed
     :class:`flask.views.MethodView` method would otherwise open a write path in silence.
+
+    The ticket route is the widest of the three. It makes the worker write to a real Jira
+    board, so it belongs on this list more than either of the others.
     """
 
     #: Every route the API may answer with something other than a read.
-    WRITES = (f"{PREFIX}/work/<issue_key>/requeue",)
+    WRITES = (
+        f"{PREFIX}/targets/<target_id>/ticket",
+        f"{PREFIX}/work/<issue_key>/requeue",
+        f"{PREFIX}/work/<issue_key>/start",
+    )
 
     @pytest.mark.parametrize(
         "path",

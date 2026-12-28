@@ -33,6 +33,13 @@ class "WORK#<issue_key>" as work <<partition>> {
   QUESTION#<id> : one question for a human
 }
 
+class "WORKER" as worker <<partition>> {
+  WORKER#<worker_id> : one worker's heartbeat
+  --
+  One partition holds every worker, so
+  the page header reads them all at once.
+}
+
 class "gsi_status" as gsi <<index>> {
   hash  : status
   range : updated_at
@@ -50,6 +57,7 @@ end note
 project ..> cycle : a cycle advances\na project
 cycle ..> council : a verdict cites\nits ballots
 work ..> cycle : an issue starts\na cycle
+worker ..> work : a heartbeat names\nthe issue it holds
 cycle ..> gsi : running cycles
 work ..> gsi : leased work
 project ..> gsi : failing targets

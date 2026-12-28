@@ -30,8 +30,78 @@
         free
       {% endif %}
     </dd>
+    {# Claimable answers about the lease alone. The start delay is a second question, so it
+       gets its own row rather than folding into this one. #}
     <dt>Claimable</dt><dd>{{ 'yes' if item.is_claimable(now) else 'no' }}</dd>
+    <dt>Jira created</dt><dd>{{ item.jira_created_at or 'not recorded' }}</dd>
+    <dt>Start delay</dt>
+    <dd>
+      {% if item.is_held(now, start_delay) %}
+        <span class="tag warn">held</span> until {{ item.held_until(start_delay) }}.
+        A new issue waits, because a person often keeps editing one after writing it.
+      {% elif item.skip_start_delay %}
+        a person already started this issue
+      {% elif start_delay <= 0 %}
+        off. Every issue starts on the next poll.
+      {% elif not item.jira_created_at %}
+        nothing holds this issue. Jira recorded no create time.
+      {% else %}
+        elapsed at {{ item.held_until(start_delay) }}
+      {% endif %}
+    </dd>
+    <dt>Token ceiling</dt>
+    <dd>
+      {% if item.token_multiplier %}
+        <span class="tag warn">{{ '%g'|format(item.token_multiplier) }}x</span>
+        the next cycle alone. The queue clears it when that cycle releases the lease.
+      {% else %}
+        as configured
+      {% endif %}
+    </dd>
+    <dt>Origin refresh</dt>
+    <dd>
+      {% if item.refresh_from_origin %}
+        <span class="tag warn">asked for</span>
+        The next cycle resets this branch onto the commit origin holds, and it discards
+        whatever the worktree holds uncommitted. sodbreak clears the request as soon as the
+        reset runs.
+      {% else %}
+        none asked for
+      {% endif %}
+    </dd>
+    <dt>Commit discard</dt>
+    <dd>
+      {% if item.discard_commits %}
+        <span class="tag warn">asked for</span>
+        The next cycle resets this branch onto the default branch, so every commit the
+        branch holds goes away. That cycle then pushes with a lease, and the open pull
+        request shows the new work alone. sodbreak clears the request as soon as the reset
+        runs.
+      {% else %}
+        none asked for
+      {% endif %}
+    </dd>
   </dl>
+
+  {% if item.is_held(now, start_delay) %}
+    <section>
+      <h2>Start now</h2>
+      <p class="note">
+        This issue waits until {{ item.held_until(start_delay) }}. The clock runs from the
+        time Jira created the issue, which Jira never moves, so an edit does not extend the
+        wait. A person writes an issue and then keeps editing it, and a cycle that starts at
+        once plans against half an issue.
+      </p>
+      <p class="note">
+        Press this when the writing is finished. It starts no cycle. It drops the wait on
+        this one issue, and the worker claims it on the next poll.
+      </p>
+      <form method="post" action="{{ url_for('work.start', issue_key=item.key) }}">
+        {{ start_form.hidden_tag() }}
+        {{ start_form.start(class="button primary") }}
+      </form>
+    </section>
+  {% endif %}
 
   {% if item.status == 'failed' %}
     <section>
@@ -42,8 +112,50 @@
         the lease. The worker claims it on the next poll and runs a new cycle. The failed
         cycle above stays as it is.
       </p>
+      <p class="note">
+        The token ceiling applies to the next cycle alone. A cycle that ends with a stage
+        marked <span class="tag warn">token limit</span> stopped rather than finished, and a
+        retry under the same ceiling stops in the same place. The queue clears the raise once
+        the next cycle releases its lease.
+      </p>
+      <p class="note">
+        Check the origin box when you fixed this branch by hand and pushed. Without it the
+        next cycle starts from the commit sodbreak last wrote, because the mirror keeps a
+        pushed commit under its remote refs and nothing moves the work branch onto it. With
+        it the branch and the worktree both reset onto the pushed commit. That discards
+        whatever the failed run left uncommitted. Origin holding no such branch is not an
+        error, and the cycle then starts from what it has.
+      </p>
+      <p class="note warn">
+        Check the discard box when this branch holds commits that are worse than nothing. A
+        half applied plan step, an abandoned refactor, or three commits that solve the wrong
+        problem all stay on the branch, and every later cycle builds on them. The discard
+        resets the branch onto the default branch, so every commit on it goes away. The next
+        push then forces, and the open pull request shows the new work alone. The force
+        carries a lease, so a commit you pushed to this branch yourself stops the push rather
+        than disappearing.
+      </p>
+      <p class="note">
+        Check one box or neither. The two ask for opposite moves, so sodbreak refuses the
+        pair rather than guessing which one you meant.
+      </p>
       <form method="post" action="{{ url_for('work.requeue', issue_key=item.key) }}">
         {{ form.hidden_tag() }}
+        <p class="field">
+          {{ form.token_multiplier.label }}
+          {{ form.token_multiplier() }}
+          <span class="meta">{{ form.token_multiplier.description }}</span>
+        </p>
+        <p class="field">
+          {{ form.refresh_from_origin() }}
+          {{ form.refresh_from_origin.label }}
+          <span class="meta">{{ form.refresh_from_origin.description }}</span>
+        </p>
+        <p class="field">
+          {{ form.discard_commits() }}
+          {{ form.discard_commits.label }}
+          <span class="meta">{{ form.discard_commits.description }}</span>
+        </p>
         {{ form.requeue(class="button primary") }}
       </form>
     </section>
@@ -60,9 +172,14 @@
 
   <section>
     <h2>Cycles</h2>
+    {# Newest first. An item that failed several times buries its last run at the bottom
+       otherwise, and the last run is the one a person opened this page to read. #}
     <ul>
-      {% for cycle_id in item.cycle_ids %}
-        <li><a href="{{ url_for('cycles.detail', cycle_id=cycle_id) }}">{{ cycle_id }}</a></li>
+      {% for cycle_id in item.recent_cycle_ids() %}
+        <li>
+          <a href="{{ url_for('cycles.detail', cycle_id=cycle_id) }}">{{ cycle_id }}</a>
+          {% if loop.first %}<span class="tag">latest</span>{% endif %}
+        </li>
       {% else %}
         <li>No cycle has run against this issue.</li>
       {% endfor %}

@@ -19,3 +19,4 @@ Submodules
    sodbreak.models.target
    sodbreak.models.usage
    sodbreak.models.work
+   sodbreak.models.worker

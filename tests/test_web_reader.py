@@ -25,6 +25,7 @@ from typing import Any
 
 import pytest
 
+from sodbreak.act.protocol import ActEvent
 from sodbreak.config import Settings, load_settings
 from sodbreak.loop.engine import project_record
 from sodbreak.loop.stages import scoring_cycle_id
@@ -56,6 +57,7 @@ from sodbreak.models.work import (
     WorkItem,
     WorkItemStatus,
 )
+from sodbreak.models.worker import WorkerHeartbeat, WorkerState
 from sodbreak.storage.base import Record, RecordKind, StorageError
 from sodbreak.storage.keys import (
     ballot_key,
@@ -68,6 +70,7 @@ from sodbreak.storage.keys import (
     transcript_blob_key,
     verdict_key,
     work_key,
+    worker_key,
 )
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
 from sodbreak.targets.registry import TargetRegistry
@@ -96,6 +99,9 @@ OPEN_QUESTION_ID = "q-open"
 
 #: The question somebody already answered.
 ANSWERED_QUESTION_ID = "q-done"
+
+#: The worker the seeded store describes. One worker, idle, having written just now.
+WORKER_ID = "box-123"
 
 #: The targets the seeded library holds, lowest maturity first.
 TARGET_IDS = ("demo-one", "demo-two", "demo-three")
@@ -383,6 +389,76 @@ def make_events(council_id: str = COUNCIL_ID) -> list[TranscriptEvent]:
     ]
 
 
+def make_act_events() -> list[ActEvent]:
+    """Build one Act transcript, with the events the stage page renders.
+
+    An Act event is not a :class:`~sodbreak.models.council.TranscriptEvent`. Its ``type`` is
+    a plain string rather than a closed enum, and it carries no council id. So the stage
+    page reads this shape, and a test that used the council builder would prove nothing.
+
+    The ``attempts`` event is the one that matters. It holds one mapping per tool call, and
+    it is what a person reads after a stage failed and the summary did not say why. So the
+    calls here cover the three cases: a call that answered, a call the sandbox refused, and
+    a call the run ended before.
+
+    :returns: The events, in the order an Act run writes them.
+    """
+    return [
+        ActEvent(
+            type="brief",
+            at=SEEDED_NOW,
+            payload={"executor": "harness", "branch": f"sodbreak/{ISSUE_KEY.lower()}"},
+        ),
+        ActEvent(
+            type="attempts",
+            at=SEEDED_NOW + dt.timedelta(seconds=1),
+            payload={
+                "calls": [
+                    {
+                        "tool": "read_file",
+                        "args": "{'path': 'src/sodbreak/config.py'}",
+                        "result": "the file contents",
+                        "refused": False,
+                    },
+                    {
+                        "tool": "shell",
+                        "args": "{'command': 'cd src && pytest'}",
+                        "result": "the operator && is not allowed",
+                        "refused": True,
+                    },
+                    {"tool": "write_file", "args": "{'path': 'x.py'}", "result": None},
+                ]
+            },
+        ),
+        ActEvent(
+            type="tools",
+            at=SEEDED_NOW + dt.timedelta(seconds=2),
+            payload={"calls": ["read_file", "shell", "write_file"]},
+        ),
+        ActEvent(
+            type="stopped",
+            at=SEEDED_NOW + dt.timedelta(seconds=3),
+            payload={"reason": "limit", "detail": "the token ceiling came close"},
+        ),
+    ]
+
+
+def put_act_transcript(
+    blobs: MemoryBlobStore,
+    key: str,
+    events: list[ActEvent] | None = None,
+) -> None:
+    """Write one Act transcript as JSON Lines.
+
+    :param blobs: The blob store.
+    :param key: The object key, which the stage record holds.
+    :param events: The events to write, or the built-in set.
+    """
+    chosen = make_act_events() if events is None else events
+    body = "".join(f"{event.to_jsonl()}\n" for event in chosen)
+    blobs.put_text(key, body, content_type="application/x-ndjson")
+
+
 def make_work_item(
     *,
     status: WorkItemStatus = WorkItemStatus.RUNNING,
@@ -412,6 +488,11 @@ def make_work_item(
         labels=["agent", "security"],
         url=f"https://example.invalid/browse/{ISSUE_KEY}",
         jira_status="Ready for Agent",
+        parent_key="SOD-1",
+        # A day before the seeded clock, so the six hour start delay has long elapsed. A
+        # test that wants a held item sets this itself.
+        jira_created_at=SEEDED_NOW - dt.timedelta(days=1),
+        jira_updated_at=SEEDED_NOW,
         status=status,
         lease=lease,
         branch=f"sodbreak/{ISSUE_KEY.lower()}",
@@ -620,6 +701,43 @@ def put_question(records: MemoryRecordStore, question: Question) -> None:
     )
 
 
+def make_beat(
+    worker_id: str = WORKER_ID,
+    *,
+    state: WorkerState = WorkerState.IDLE,
+    age: float = 0.0,
+    **extra: Any,
+) -> WorkerHeartbeat:
+    """Build one worker heartbeat.
+
+    :param worker_id: The worker id.
+    :param state: What the worker said it was doing.
+    :param age: How many seconds before :data:`SEEDED_NOW` the worker wrote.
+    :param extra: Anything else a test sets, such as ``issue_key``.
+    :returns: The heartbeat.
+    """
+    return WorkerHeartbeat(
+        worker_id=worker_id,
+        state=state,
+        interval_seconds=30.0,
+        updated_at=SEEDED_NOW - dt.timedelta(seconds=age),
+        **extra,
+    )
+
+
+def put_worker(records: MemoryRecordStore, beat: WorkerHeartbeat) -> None:
+    """Write one worker heartbeat.
+
+    The record carries no status on purpose. The status index is sparse, and a heartbeat
+    that rewrote itself every minute would churn the index for no reader.
+
+    :param records: The record store.
+    :param beat: The heartbeat to write.
+    """
+    pk, sk = worker_key(beat.worker_id)
+    records.put(Record(pk=pk, sk=sk, kind=RecordKind.WORKER, data=beat.model_dump(mode="json")))
+
+
 def put_transcript(
     blobs: MemoryBlobStore,
     run: CouncilRun,
@@ -688,6 +806,7 @@ def seed(records: MemoryRecordStore, blobs: MemoryBlobStore) -> None:
             answer="Push it.",
         ),
     )
+    put_worker(records, make_beat())
 
 
 @pytest.fixture
@@ -953,6 +1072,111 @@ class TestCouncils:
         assert events[0].type is TranscriptEventType.BRIEF
 
 
+class TestTheStageTranscript:
+    """One stage transcript, read for the cycle page.
+
+    ``TranscriptEvent`` cannot read an Act line. Its ``type`` is a closed enum and its
+    ``council_id`` is required, so every Act event would validate to ``None`` and the page
+    would report an empty file. ``stage_transcript`` reads ``ActEvent`` instead.
+    """
+
+    @staticmethod
+    def act_stage(blobs: MemoryBlobStore) -> StageRecord:
+        """Return a stage record whose transcript is an Act transcript.
+
+        :param blobs: The blob store, which receives the transcript.
+        :returns: The Act stage record of the seeded cycle.
+        """
+        record = make_stages()[2]
+        put_act_transcript(blobs, record.blob_keys["transcript"])
+        return record
+
+    def test_every_act_event_arrives(
+        self,
+        seeded: StoreReader,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        record = self.act_stage(blobs)
+        events = seeded.stage_transcript(record, "transcript")
+        assert [event.type for event in events] == ["brief", "attempts", "tools", "stopped"]
+
+    def test_the_tool_calls_survive_the_read(
+        self,
+        seeded: StoreReader,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """The refusal text is the whole reason the page exists."""
+        record = self.act_stage(blobs)
+        calls = seeded.stage_transcript(record, "transcript")[1].payload["calls"]
+        assert [one["tool"] for one in calls] == ["read_file", "shell", "write_file"]
+        assert calls[1]["refused"] is True
+
+    def test_a_council_transcript_reads_too(self, seeded: StoreReader) -> None:
+        """The seeded stages point at the council transcript, so one page reads both."""
+        events = seeded.stage_transcript(make_stages()[0], "transcript")
+        assert len(events) == 8
+        assert events[0].type == "brief"
+
+    def test_a_council_line_keeps_its_author(self, seeded: StoreReader) -> None:
+        """The merge is what keeps the author.
+
+        ``member_id`` and ``round`` sit beside the payload rather than inside it. A page that
+        dropped them would name no author.
+        """
+        payload = seeded.stage_transcript(make_stages()[0], "transcript")[1].payload
+        assert payload["member_id"] == "m-2"
+        assert payload["round"] == 2
+
+    def test_a_label_the_stage_does_not_hold_reads_as_empty(self, seeded: StoreReader) -> None:
+        """The route checks the label too. This must not raise on the way there."""
+        assert seeded.stage_transcript(make_stages()[0], "diff") == []
+
+    def test_a_stage_with_no_blob_keys_reads_as_empty(self, seeded: StoreReader) -> None:
+        record = make_stages()[0].model_copy(update={"blob_keys": {}})
+        assert seeded.stage_transcript(record, "transcript") == []
+
+    def test_a_line_with_no_type_is_skipped(
+        self,
+        seeded: StoreReader,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """``ActEvent`` needs a type and a time. A line holding neither is not an event."""
+        record = make_stages()[2]
+        key = record.blob_keys["transcript"]
+        blobs.put_text(key, json.dumps({"payload": {"note": "no type and no time"}}) + "\n")
+        assert seeded.stage_transcript(record, "transcript") == []
+
+    def test_a_payload_that_is_not_a_mapping_still_reads(
+        self,
+        seeded: StoreReader,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """Nothing writes this shape today. The page must not 500 if something starts to."""
+        record = make_stages()[2]
+        line = {"type": "odd", "at": SEEDED_NOW.isoformat(), "payload": ["one", "two"]}
+        blobs.put_text(record.blob_keys["transcript"], json.dumps(line) + "\n")
+        events = seeded.stage_transcript(record, "transcript")
+        assert events[0].payload == {"value": ["one", "two"]}
+
+
+class TestTheJsonLinesReader:
+    def test_an_empty_key_costs_no_read(self, seeded: StoreReader) -> None:
+        assert seeded.jsonl("") == []
+
+    def test_an_absent_object_reads_as_empty(self, seeded: StoreReader) -> None:
+        """BlobNotFoundError subclasses StorageError, so one clause covers both."""
+        assert seeded.jsonl("transcripts/nope/nope.jsonl") == []
+
+    def test_a_line_that_is_not_a_mapping_is_skipped(
+        self,
+        seeded: StoreReader,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """A bare JSON string parses, and it is not an event."""
+        blobs.put_text("odd.jsonl", '"a string"\n[1, 2]\n{"type": "real"}\n')
+        assert seeded.jsonl("odd.jsonl") == [{"type": "real"}]
+
+
 class TestWorkQueue:
     def test_a_listing_reads_the_status_index(self, seeded: StoreReader) -> None:
         """The one seeded item arrives."""
@@ -1017,6 +1241,74 @@ class TestQuestions:
     def test_the_header_count_reads_the_open_questions(self, seeded: StoreReader) -> None:
         """Every page header shows this count."""
         assert [question.id for question in seeded.open_questions()] == [OPEN_QUESTION_ID]
+
+
+class TestWorkers:
+    """The one read that says whether anything runs.
+
+    The web process shares nothing with the worker but these two stores. So this query is
+    the only honest answer a page has.
+    """
+
+    def test_the_seeded_worker_reads_back(self, seeded: StoreReader) -> None:
+        assert [beat.worker_id for beat in seeded.workers()] == [WORKER_ID]
+
+    def test_every_worker_reads_with_one_query(
+        self, records: MemoryRecordStore, seeded: StoreReader
+    ) -> None:
+        """Every worker writes into one partition, which is what makes this one read."""
+        put_worker(records, make_beat("box-456"))
+        assert {beat.worker_id for beat in seeded.workers()} == {WORKER_ID, "box-456"}
+
+    def test_the_freshest_worker_comes_first(
+        self, records: MemoryRecordStore, seeded: StoreReader
+    ) -> None:
+        put_worker(records, make_beat("box-old", age=600.0))
+        assert seeded.workers()[0].worker_id == WORKER_ID
+
+    def test_the_limit_stops_the_listing(
+        self, records: MemoryRecordStore, seeded: StoreReader
+    ) -> None:
+        put_worker(records, make_beat("box-456"))
+        assert len(seeded.workers(limit=1)) == 1
+
+    def test_an_empty_store_reads_as_no_worker(self, empty: StoreReader) -> None:
+        """Nothing has ever run, which is not the same as a death."""
+        assert empty.workers() == []
+        assert empty.fleet(SEEDED_NOW).label == "none"
+
+    def test_a_work_item_is_not_a_worker(self, seeded: StoreReader) -> None:
+        """The work partition and the worker partition share four letters and no more."""
+        assert [beat.worker_id for beat in seeded.workers()] == [WORKER_ID]
+
+    def test_a_stale_record_drops_rather_than_raising(
+        self, records: MemoryRecordStore, seeded: StoreReader
+    ) -> None:
+        """A page that loses one worker row beats a page that returns a 500."""
+        pk, sk = worker_key("box-broken")
+        records.put(Record(pk=pk, sk=sk, kind=RecordKind.WORKER, data={"nope": True}))
+        assert [beat.worker_id for beat in seeded.workers()] == [WORKER_ID]
+
+    def test_the_fleet_reads_the_waiting_worker(self, seeded: StoreReader) -> None:
+        fleet = seeded.fleet(SEEDED_NOW)
+        assert (fleet.label, fleet.tone) == ("idle", "ok")
+        assert WORKER_ID in fleet.detail
+
+    def test_the_fleet_reads_a_working_worker(
+        self, records: MemoryRecordStore, seeded: StoreReader
+    ) -> None:
+        put_worker(records, make_beat(state=WorkerState.RUNNING, issue_key=ISSUE_KEY))
+        fleet = seeded.fleet(SEEDED_NOW)
+        assert fleet.label == "running"
+        assert ISSUE_KEY in fleet.detail
+
+    def test_a_worker_that_stopped_writing_reads_as_down(self, seeded: StoreReader) -> None:
+        """The seeded record is fresh at the seeded moment and stale a day later."""
+        assert seeded.fleet(SEEDED_NOW + dt.timedelta(days=1)).label == "down"
+
+    def test_the_fleet_reads_the_clock_when_no_moment_arrives(self, seeded: StoreReader) -> None:
+        """Every page calls it that way, because a page has no moment of its own."""
+        assert seeded.fleet().label == "down"
 
 
 class TestHealth:

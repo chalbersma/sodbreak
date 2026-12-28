@@ -9,6 +9,8 @@ ceilings itself, because the harness sees one run at a time and cannot see a tot
 several runs.
 
 :var STAGE_ORDER: The four stages, in the order they run.
+:var TOKEN_LIMIT_SHARE: The share of its token allowance a stage reaches to count as limited.
+:var CONTINUE_LABEL: What a conversational Act turn labels its transcript with.
 """
 
 from __future__ import annotations
@@ -21,7 +23,12 @@ from pydantic import BaseModel, Field
 from sodbreak.models.usage import Usage
 
 __all__ = [
+    "CONTINUE_LABEL",
     "STAGE_ORDER",
+    "TOKEN_LIMIT_SHARE",
+    "ActUnverified",
+    "Continuation",
+    "ContinuationStatus",
     "Cycle",
     "CycleStatus",
     "Stage",
@@ -41,6 +48,24 @@ class Stage(enum.StrEnum):
 
 #: The stages in the order they run. The engine walks this tuple.
 STAGE_ORDER: tuple[Stage, ...] = (Stage.IMPROVE, Stage.PLAN, Stage.ACT, Stage.OBSERVE)
+
+#: The share of its token allowance a stage reaches to count as limited.
+#:
+#: A stage never uses its allowance exactly. The harness checks the total before each
+#: request, so a run stops on the request that would cross the line rather than on the token
+#: that crosses it. One observed Act run finished at 0.9928 of its allowance, which is 14,146
+#: tokens short on a ceiling near two million.
+#:
+#: So the threshold sits at 0.95. That is low enough to catch a run the harness stopped, and
+#: high enough that a stage which simply did a lot of work does not trip it.
+TOKEN_LIMIT_SHARE: float = 0.95
+
+#: What a conversational Act turn labels its transcript with. The turn number follows it.
+#:
+#: The label is how a stage record says a person asked for that run. Nothing else records it,
+#: and two rules read it. ``max_act_runs`` bounds the autonomous retries rather than the
+#: turns, and the next turn number counts the turns already written.
+CONTINUE_LABEL: str = "transcript:continue:"
 
 
 class StageStatus(enum.StrEnum):
@@ -67,6 +92,96 @@ class CycleStatus(enum.StrEnum):
     FAILED = "failed"
 
 
+class ContinuationStatus(enum.StrEnum):
+    """How one requested turn stands."""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+
+
+class Continuation(BaseModel):
+    """What a person told one cycle to do, and whether a worker has run it.
+
+    The web process must not run an agent turn inside a request. A turn takes minutes and a
+    request answers in milliseconds. So a person writes one of these, the worker claims it
+    on its next poll, and the page polls until the status moves.
+
+    :attr:`turn` records which turn the worker ran, so the page can link the transcript the
+    turn wrote. It stays at zero until a worker finishes the run.
+    """
+
+    id: str = Field(min_length=1)
+    cycle_id: str = Field(min_length=1)
+    message: str = Field(min_length=1, description="What the person told the Act run to do.")
+    status: ContinuationStatus = ContinuationStatus.QUEUED
+    asked_by: str = Field(default="web", description="Who asked. It goes into the log line.")
+    turn: int = Field(default=0, ge=0, description="Which turn ran it. Zero means none yet.")
+    error: str | None = Field(default=None, description="Why the turn failed, when it did.")
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def is_waiting(self) -> bool:
+        """Report whether a worker has yet to claim this turn.
+
+        :returns: True while the turn sits in the queue.
+        """
+        return self.status is ContinuationStatus.QUEUED
+
+    def is_finished(self) -> bool:
+        """Report whether the turn needs no more work.
+
+        :returns: True when the turn is done or failed.
+        """
+        return self.status in (ContinuationStatus.DONE, ContinuationStatus.FAILED)
+
+
+class ActUnverified(BaseModel):
+    """One Act run edited code and never got a check to pass.
+
+    The Act stage refuses to commit a run that carries one of these. A commit that breaks
+    the linter is worse than no commit, because a person then finds the break by reading CI
+    rather than by reading a stage record.
+
+    Three paths end here, and all three are correct.
+
+    1. The checks ran and one of them failed. :attr:`failed_commands` names it.
+    2. The run edited code and ran no check at all, through every redirect the gate had.
+       :attr:`failed_commands` is then empty, which is the signal to read.
+    3. The run reached a token ceiling. ``WrapUpAtLimits`` makes the final request answer
+       with no tools, so no check can run after it. The record then reads both
+       :meth:`StageRecord.hit_token_limit` and this, and a retry raises the ceiling.
+
+    The worktree keeps the edits either way, so a retry under ``max_act_runs`` loses no
+    work.
+
+    This sits here rather than in :mod:`sodbreak.act.protocol` so that
+    :class:`StageRecord` can carry one. :mod:`sodbreak.models` is the lowest layer, and it
+    imports no stage code. :mod:`sodbreak.act.protocol` re-exports the name.
+    """
+
+    attempts: int = Field(
+        default=0,
+        ge=0,
+        description="How many times the gate sent the model back to its tools.",
+    )
+    failed_commands: list[str] = Field(
+        default_factory=list,
+        description="Every check whose latest run since the last edit failed.",
+    )
+
+    def summary(self) -> str:
+        """Render the one line the stage record carries.
+
+        :returns: A short sentence for the dashboard.
+        """
+        if not self.failed_commands:
+            return f"no check ran after {self.attempts} redirects"
+        named = ", ".join(self.failed_commands)
+        return f"these checks failed after {self.attempts} redirects: {named}"
+
+
 class StageRecord(BaseModel):
     """What happened in one stage.
 
@@ -88,6 +203,30 @@ class StageRecord(BaseModel):
     )
     summary: str = Field(default="", description="One line for the dashboard.")
     error: str | None = Field(default=None, description="Why the stage failed, when it did.")
+    token_limit: int | None = Field(
+        default=None,
+        ge=0,
+        description="The tokens this stage was allowed, which is what the cycle had left.",
+    )
+    unverified: ActUnverified | None = Field(
+        default=None,
+        description="Set when the Act run edited code and got no check to pass. Nothing committed.",
+    )
+    conversation_id: str | None = Field(
+        default=None,
+        description="The Act conversation this stage saved, which `sodbreak cycle say` re-opens.",
+    )
+
+    def is_continuation(self) -> bool:
+        """Report whether a person asked for this run rather than the engine.
+
+        A conversational turn labels its transcript with :data:`CONTINUE_LABEL`, so the
+        label is the record of who asked. ``max_act_runs`` reads this and skips a turn,
+        because that ceiling bounds an autonomous retry loop rather than a person.
+
+        :returns: True when this record came from a turn a person started.
+        """
+        return any(label.startswith(CONTINUE_LABEL) for label in self.blob_keys)
 
     def elapsed_seconds(self) -> float | None:
         """Return the wall time the stage took.
@@ -97,6 +236,32 @@ class StageRecord(BaseModel):
         if self.started_at is None or self.finished_at is None:
             return None
         return (self.finished_at - self.started_at).total_seconds()
+
+    def token_share(self) -> float | None:
+        """Report how much of its token allowance this stage used.
+
+        :returns: The share, from 0.0 upward, or None when no allowance was recorded.
+        """
+        if not self.token_limit:
+            return None
+        return self.usage.total_tokens / self.token_limit
+
+    def hit_token_limit(self) -> bool:
+        """Report whether this stage stopped because it ran out of tokens.
+
+        Nothing raises on this path, which is why the flag has to be derived. ``Act`` runs
+        under ``WrapUpAtLimits``, so a run that nears its ceiling returns a partial report
+        rather than an error. The stage then reads ``failed`` because plan steps failed, and
+        no record says the ceiling was the reason.
+
+        So this compares what the stage used against what it was allowed. A stage at or
+        above :data:`TOKEN_LIMIT_SHARE` of its allowance had no room to continue, whatever
+        its report says.
+
+        :returns: True when the stage used its whole token allowance.
+        """
+        share = self.token_share()
+        return share is not None and share >= TOKEN_LIMIT_SHARE
 
 
 class Cycle(BaseModel):
@@ -116,6 +281,10 @@ class Cycle(BaseModel):
         description="Run every stage but open no pull request and push no branch.",
     )
     branch: str | None = None
+    discarded_commits: bool = Field(
+        default=False,
+        description="This cycle threw the branch away, so every push it makes needs a lease.",
+    )
     pull_request_url: str | None = None
     created_at: datetime | None = None
     finished_at: datetime | None = None
@@ -140,6 +309,43 @@ class Cycle(BaseModel):
         :returns: The rolled up usage.
         """
         return Usage.total([record.usage for record in self.stages])
+
+    def limited_stages(self) -> list[StageRecord]:
+        """Return every stage that used its whole token allowance.
+
+        The cycle detail page reads this to decide whether to explain the retry form. A
+        template cannot call :meth:`StageRecord.hit_token_limit` through ``selectattr``,
+        because Jinja takes the bound method rather than its result.
+
+        :returns: The limited stage records, in the order they ran.
+        """
+        return [record for record in self.stages if record.hit_token_limit()]
+
+    def unverified_stages(self) -> list[StageRecord]:
+        """Return every stage that edited code and got no check to pass.
+
+        The cycle detail page reads this to explain why a run with edits in it committed
+        nothing.
+
+        :returns: The unverified stage records, in the order they ran.
+        """
+        return [record for record in self.stages if record.unverified is not None]
+
+    def conversation_id(self) -> str | None:
+        """Return the Act conversation this cycle may continue.
+
+        A cycle runs Act more than once. A retry and an answered approval both write their
+        own record, so the newest saved conversation is the one a further turn continues.
+        Reading the records rather than a counter is what makes a resumed cycle honest,
+        which is the same reason
+        :meth:`~sodbreak.loop.budget.CycleBudget.from_cycle` reads them.
+
+        :returns: The conversation id, or ``None`` when no Act run saved one.
+        """
+        for record in reversed(self.stages):
+            if record.stage is Stage.ACT and record.conversation_id:
+                return record.conversation_id
+        return None
 
     def is_finished(self) -> bool:
         """Report whether the cycle needs no more work.

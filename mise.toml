@@ -34,3 +34,10 @@ python = "3.14"
 # Scans staged changes for secrets. The pre-commit hook runs this binary rather than downloading
 # its own copy, so the hook and a manual run use one version.
 gitleaks = "8.30.1"
+# Renders Mermaid in Rust, with no browser and no Node.
+#
+# Two things run it, which is why it sits here rather than in mise.docs.toml. `make docs` renders
+# a diagram through docs/_tools/mmdc.py. The worker renders a Gantt chart for the Jira summary
+# comment, through src/sodbreak/mermaid.py. The worker image builds on the `tools` stage, so a
+# docs-only pin would leave the worker with no renderer.
+"github:Latias94/merman" = { version = "0.12.0", bin = "merman-cli" }

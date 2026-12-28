@@ -178,7 +178,8 @@ services:
       # reports `jira_token` as null here even when your shell holds one.
       SODBREAK_JIRA_URL:
       SODBREAK_JIRA_PROJECT_KEY:
-      SODBREAK_JIRA_JQL:
+      SODBREAK_JIRA_EPIC:
+      SODBREAK_JIRA_FRAMEWORK_TYPE:
       SODBREAK_FORGE_KIND:
       SODBREAK_FORGE_ORG:
       SODBREAK_FORGE_REPO:
@@ -259,13 +260,14 @@ services:
       # the local store. A shell export does not beat a pinned value, so Bedrock calls from
       # this container always reach us-east-1. Pass `--bedrock-region` to move them.
       AWS_BEARER_TOKEN_BEDROCK:
-      # The site, the project key, and the query are private rather than secret. The tracked
+      # The site, the project key, and the epic are private rather than secret. The tracked
       # configuration file leaves all three blank, because this repository is public. Set
       # them in config/sodbreak.local.toml, which the mount below carries. Export one to
       # override that file for a single run.
       SODBREAK_JIRA_URL:
       SODBREAK_JIRA_PROJECT_KEY:
-      SODBREAK_JIRA_JQL:
+      SODBREAK_JIRA_EPIC:
+      SODBREAK_JIRA_FRAMEWORK_TYPE:
       SODBREAK_JIRA_USER:
       SODBREAK_JIRA_TOKEN:
       SODBREAK_FORGE_KIND:

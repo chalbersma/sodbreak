@@ -1,0 +1,51 @@
+{#
+  The requested turns fragment. htmx polls this URL and swaps it in place.
+
+  The fragment carries the poll attributes itself, so the swapped content keeps polling.
+  The outer div keeps its id, because htmx replaces the element that matches it.
+
+  The poll stops when no turn is waiting or running. A finished list never changes, so a
+  page left open on an old cycle costs the web process nothing.
+#}
+<div id="turns"
+     {% if pending %}
+     hx-get="{{ url_for('cycles.turns', cycle_id=cycle_id) }}"
+     hx-trigger="every {{ poll_seconds }}s"
+     hx-swap="outerHTML"
+     {% endif %}>
+  {% if pending and not htmx_url %}
+    <p class="note">
+      This panel does not refresh itself, because no htmx source is configured.
+      <a href="{{ url_for('cycles.detail', cycle_id=cycle_id) }}">Reload</a>.
+    </p>
+  {% endif %}
+  <table>
+    <thead>
+      <tr>
+        <th>Asked</th>
+        <th>Status</th>
+        <th>Message</th>
+        <th>Turn</th>
+        <th>Asked by</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for turn in turns %}
+        <tr class="status-{{ turn.status }}">
+          <td>{{ turn.created_at or '' }}</td>
+          <td>
+            {{ turn.status }}
+            {% if turn.is_waiting() %}
+              <span class="tag" title="A worker claims this on its next poll.">queued</span>
+            {% endif %}
+          </td>
+          <td>{{ turn.error or turn.message }}</td>
+          <td>{{ turn.turn or '' }}</td>
+          <td>{{ turn.asked_by }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="5">Nobody has asked this cycle for another turn.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>

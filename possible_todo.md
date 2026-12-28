@@ -177,8 +177,10 @@ Four limits come out of the phase 4 work. The first two bound what a sweep can m
   them and the rubric needs tightening first. This gates the whole experiment, so run it early.
 - Try the harness `skills` extra. It would let the target library ship as agent skills rather
   than as pasted prompt text, which may score better.
-- Evaluate `TrajectoryJudge` and `RequireVerification` as an automatic gate before a pull
-  request reaches a human.
+- Evaluate `TrajectoryJudge` as an automatic gate before a pull request reaches a human.
+  `RequireVerification` already ships. See `src/sodbreak/act/checks.py` and
+  [the opinions page](docs/opinions.md). A judge answers a different question, which is
+  whether the run took a sensible path rather than whether a check passed.
 - Add a council cost ceiling that halts a sweep when spend passes a limit.
 - Move the last instruction prose out of the code side renderers. `_scorecard_text`,
   `_work_item_text`, and `_draft_text` in `councils.meta` each carry a sentence of
@@ -231,6 +233,20 @@ the package is Alpha.
 - Note that `WorkspaceManager.commit` disables the target repository's git hooks, with
   `--no-verify` and `-c core.hooksPath=/dev/null`. A hook is a script inside the working tree,
   and the agent can write one. It would then run on the host rather than inside the sandbox.
+- Bound the stored conversation. `BlobConversationStore` appends every entry and prunes
+  nothing, so each requested turn re-sends a longer history and costs more than the one
+  before. `ToolOutputLimits` bounds one message and not the count. Three options exist, and
+  the right one needs a measurement first: cap the entries a turn loads, summarize the older
+  entries into one, or start a new conversation after a set number of turns. Measure the
+  token cost per turn on a real cycle before choosing.
+- Note that `BlobConversationStore` does not implement `write_details`, so no conversation
+  carries a title. The method is optional in the contract. sodbreak names a conversation by
+  its cycle, and a stored title would be one more thing a save has to preserve.
+- Note that a delete leaves the entries behind. One file holds every conversation in a cycle,
+  so a delete cannot tell this conversation's entries from a sibling's.
+  `MongoConversationStore` documents the same behavior for the same reason. A per
+  conversation file would fix it and break `read_entry`, which takes an entry id and no
+  conversation id.
 
 ## The loop and the worker
 
@@ -255,6 +271,35 @@ later reader does not read it as an oversight.
 - Note that `WorkspaceManager.head` carries a `# pragma: no cover` on its empty output guard.
   `git rev-parse HEAD` exits non-zero on a repository with no commit, so the error path runs
   first and the empty string branch is unreachable in practice.
+- Retry a failed plan step rather than failing the whole cycle. `max_act_runs` governs the
+  `result.unverified` path alone, so one malformed step still costs a cycle that delivered
+  every other step. That is the second half of the failure that produced the two source
+  split. The split stops a framework step reaching a documentation cycle. It does nothing
+  for a step that is in scope and still impossible. The shape this probably wants: record
+  the failed step id, drop it from the plan, and run the remaining steps, rather than
+  rerunning the whole Act stage.
+- Give the Act prompt its quality guidance on a ticket cycle. `ActStage.request` renders
+  target guidance from the targets the plan steps name, so an untagged ticket cycle names
+  none and the agent reads no statement of what good means. Two things cover it for now. The
+  framework files its own issues, so quality work is scheduled rather than smuggled, and
+  `make lint`, `make test`, and `make docs` still gate every change. The shape this probably
+  wants: render the guidance for every passing target a step touches, as a "do not regress"
+  section rather than a work list.
+- Reach the two branch resets from a terminal. The plan for the commit discard named a
+  `sodbreak work requeue --discard-commits` flag, and `sodbreak work` carries no requeue
+  action at all. `refresh_from_origin` reaches no terminal either, so both flags are web
+  only today. The shape this probably wants: a `requeue` action beside `start`, taking
+  `--tokens`, `--refresh-from-origin`, and `--discard-commits`, calling `StoreWriter.requeue`
+  so the one refusal rule covers every caller.
+- Refetch once when a forced push loses its lease. `WorkspaceManager.push` builds the lease
+  from the sha the mirror held at the last fetch. A mirror that fetched minutes ago can carry
+  a stale sha, so a push that nobody raced still fails. The refusal is the safe answer and it
+  reads as a failure a person has to diagnose. The shape this probably wants: fetch, compare
+  the sha, and fail only when it moved.
+- Note that `Cycle.discarded_commits` never clears. A cycle that discarded its branch and
+  then blocked on a question has pushed nothing yet, so its later turn still needs the lease.
+  Leaving the field set for the cycle's whole life is safe, because a lease that matches
+  behaves like an ordinary push and still refuses a genuinely lost race.
 
 ## The web UI and the API
 
@@ -296,11 +341,24 @@ Work worth doing, then notes from the phase 6 build.
 - Record the path that `sodbreak serve --config PATH` read. The flag resolves the settings
   before `create_app` runs, and nothing keeps the path. So the Settings page lists the
   default candidates and says it cannot see the flag. One field on `Settings` would fix it.
-- Vendor htmx, or name a URL and a hash. `web.htmx_url` and `web.htmx_integrity` default to
-  empty, so no page loads a script and the council transcript does not refresh itself. A
-  deployment sets `SODBREAK_WEB_HTMX_URL` and `SODBREAK_WEB_HTMX_INTEGRITY`, or it drops the
-  file into `src/sodbreak/web/static/`. An empty default beats a public CDN default, because
-  an unchecked third party script is the failure `owasp-a08-integrity-failures` scores.
+- Evaluate htmx 4. `web-assets.toml` pins 2.0.11, because the templates use `hx-get`,
+  `hx-trigger`, and `hx-swap`, which is the htmx 2 attribute set. htmx 4 ships an
+  `htmx-2-compat` shim beside its own build, so it changed behavior this project has not read
+  yet. The 2 line is current rather than abandoned, because 2.0.11 shipped after 4.0.0. Read
+  the htmx 4 migration notes, then either bump the pin or record why 2 stays.
+- Teach `scripts/vendor_assets.py` to write the pin it computed. It prints the `sha256` and
+  the `integrity` value, and a person copies both into `web-assets.toml` by hand. A version
+  bump then takes two edits rather than one, and a copy error fails the test rather than the
+  build. A `--update-pin` flag that rewrites the two fields would close that gap.
+- Ask for an Act turn through the API. The cycle page posts to `/cycles/<id>/say`, and the
+  API serves no twin. This one waits on the authentication entry above rather than on a
+  design decision. A turn spends model money, so an unauthenticated write endpoint for it is
+  worse than the requeue endpoint, which only moves a status.
+- Serve a stage transcript through the API. The web UI renders one at
+  `/cycles/<id>/stages/<n>/transcript`, and the API serves no twin. A client that wanted the
+  account of an Act run has to read the blob store itself, so it needs the bucket name and
+  the key layout. One endpoint returning the parsed events would hide both. Decide the shape
+  first: raw JSON Lines is cheaper to serve, and parsed events match what the page shows.
 - Give `StoreWriter.confirm_proposal` a conditional write. It reads the project record, then
   writes it back. Two people who confirm one proposal at the same moment both read the same
   record, so the second write wins. The window is small and the damage is one duplicate
@@ -362,6 +420,38 @@ Work worth doing, then notes from the phase 6 build.
   today, and `forge_for` raises much later. An enum would refuse it at load time, which is
   where a configuration error belongs. `sodbreak.forges.workspace.GIT_USERNAMES` and the
   `forge_for` dispatch table would then key on one type rather than on two string literals.
+- Read the epic through a custom field on a board that spells it that way. `epic_queue`
+  composes `parent = "<epic>"`. A company managed Jira Cloud project from before the issue
+  hierarchy change, and many Data Center versions, spell the epic as `"Epic Link"` or as
+  `cf[10014]` instead. On those boards the query fails with "Field 'parent' does not exist",
+  and the message names no fix. Two things would cover it. A one row preflight on the first
+  poll, which runs the query with `maxResults=1` and turns that error into a sentence naming
+  `jira.epic` and the alternative spellings. Then a setting such as `jira.epic_field`, which
+  composes the clause from the configured field name. `sodbreak worker --jql` covers such a
+  board today.
+- Let a model write the prose on a framework issue. `sodbreak.jira.groom.draft_for` composes
+  the description from the facts the verdict already holds, and it makes no model call. That
+  was the right first shape. The page stays fast, the draft costs nothing, and the preview and
+  the filed issue are the same bytes. A model would earn its place on one part alone: turning
+  the recommendation list into a sentence a person who did not read the rubric can act on. If
+  that ever happens, keep the deterministic draft as the fallback, and store the written
+  description so the preview still matches what Jira got.
+- Close a framework issue when its target starts passing. Nothing closes one today. A pull
+  request and a person do it, which is the honest default, because sodbreak cannot tell a
+  real fix from a council that scored generously. The refile window exists for exactly that
+  reason. A close would need two things before it is safe: a verdict at or above the pass
+  level in two consecutive cycles, and a comment on the issue saying which cycle raised it.
+  Without the second one a person reads a closed issue and cannot tell who closed it or why.
+- Count the framework issues the groom never looked at. `jira.max_framework_issues` counts
+  stored ticket records reading `filed`, and `GroomChannel.settle` writes a record only for a
+  target that fails right now. So an open `sbstandard:` issue on a target that has since
+  started passing holds a board slot and counts toward nothing. The cap then lets the epic
+  carry more framework issues than it says. One query over the epic for the label prefix would
+  count every one, at the cost of a second Jira call per pass. The current reading is the
+  cheaper one and it is the one that undercounts.
+- Say on the target page that the cap holds. `sodbreak work groom` prints a note naming it,
+  and `/targets/<target-id>` does not. The page is where a person presses the button and then
+  wonders why no issue appeared, so the page is where the sentence belongs.
 - Move the Jira search to `/rest/api/3/search/jql`. Jira Cloud has deprecated the offset based
   `/search` endpoint, and `atlassian-python-api` still calls it. The Data Center paging path
   sodbreak uses has the longer life of the two, so this is not urgent.
@@ -384,6 +474,21 @@ Work worth doing, then notes from the phase 6 build.
 - Note that `@respx.mock` as a class decorator skips the class without a word. A test class
   that needs a route must take the `respx_mock: respx.MockRouter` fixture parameter instead.
   A silently skipped test reads as a passing test, so this one is worth remembering.
+- Show the weekly summary in the dashboard. `SummaryChannel.weeks` already reads every week
+  of one issue, oldest first, and the work detail page shows the cycle list beside it. A
+  reader of the dashboard currently has to open Jira to read the prose a cycle wrote about
+  itself. The page would render `IssueSummary.days()` the same way the comment does, and it
+  could render the chart inline through the Mermaid directive rather than through a PNG.
+- Print one summary from the command line, as `sodbreak work summary SOD-412`. It reads the
+  stored record and needs no Jira token, so it is the cheapest way to check what a comment
+  will say before it goes out. A `--week` flag would pick an older one.
+- Declare the summary in the web API. The API exposes no summary field today, so no adapter
+  and no drift test moves. A `GET /api/v1/work/<key>/summaries` would serve the same records
+  the dashboard view wants, and the two should land together.
+- Give the Act agent `merman-cli` in `act.allowed_commands`. The sandbox image already carries
+  the binary, because `mise.toml` installs it for every image. So an agent asked to add a
+  diagram to a target repository could render one and check that it parses. That is a separate
+  feature from the summary chart, which the worker renders outside the sandbox.
 
 ## Platform
 
@@ -415,6 +520,13 @@ Work worth doing, then notes from the phase 6 build.
   traceback behind `--log-level DEBUG`, because a developer wants it.
 - Add a `bitbucket-pipelines.yml` beside the GitHub Actions workflow. sodbreak must run
   against both forges, and only one has CI today.
+- Write `make coverage` for sodbreak itself. The `coverage-gate` target activates at maturity
+  3 and asks for it. `make test` already runs coverage under `--cov-fail-under`, so the new
+  target is close to an alias. The Act check pre-flight finds a target by name, and it cannot
+  see a floor that another target enforces.
+- Write `make shellcheck` for sodbreak itself. The `lint-shell-shellcheck` target activates at
+  maturity 2 and asks for it. The repository holds few shell scripts today, and `docs/_tools/mmdc`
+  is Python on purpose. So decide whether sodbreak scores this one exempt or writes the target.
 - Evaluate `ctlptl` with a local registry, which mise can install, for a faster inner loop
   than build-and-import.
 - Add drift detection for the CloudFormation stacks. `cfn-ci-helper` does not provide it, so
@@ -496,6 +608,12 @@ Work worth doing, then notes from the phase 6 build.
   is one command: start a container from `act.container_image` and run `command -v` per
   allowed name. That needs a daemon and a built image, so it belongs behind a marker such as
   `-m container`, out of the default run and in CI next to the image build.
+- Read the sandbox image in `sodbreak cycle run` too. `sodbreak worker` reads it before its
+  first poll, through `sodbreak.act.sandbox.sandbox_problem`. The one cycle command does not,
+  so a person who runs a cycle by hand still meets the harness `WorkspaceUnavailableError`
+  and its `pull access denied` text. The same two lines would cover it. The worker came first
+  because it is the path that runs unattended, and a cycle a person watches at least tells
+  them something immediately.
 - Pin the Debian release the apt tools come from. `git` and `make` arrive through apt in the
   `tools` stage, because mise packages neither. git has no registry entry at all, and make
   has only a conda backend and an asdf source build. So those two versions follow

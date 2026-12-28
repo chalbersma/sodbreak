@@ -2,53 +2,6 @@
 
 lockfile_version = 5
 
-[[tools."github:Latias94/merman"]]
-version = "0.12.0"
-backend = "github:Latias94/merman"
-specifiers = ["0.12.0"]
-
-[tools."github:Latias94/merman"."platforms.linux-arm64"]
-checksum = "sha256:454e147740bb250164dfdfca00a061c5302e8d8eefcc64bc736e6426d168cda0"
-url = "https://github.com/Latias94/merman/releases/download/v0.12.0/merman-cli-aarch64-unknown-linux-gnu.tar.xz"
-url_api = "https://api.github.com/repos/Latias94/merman/releases/assets/832552168"
-provenance = "github-attestations"
-
-[tools."github:Latias94/merman"."platforms.linux-arm64-musl"]
-checksum = "sha256:454e147740bb250164dfdfca00a061c5302e8d8eefcc64bc736e6426d168cda0"
-url = "https://github.com/Latias94/merman/releases/download/v0.12.0/merman-cli-aarch64-unknown-linux-gnu.tar.xz"
-url_api = "https://api.github.com/repos/Latias94/merman/releases/assets/832552168"
-provenance = "github-attestations"
-
-[tools."github:Latias94/merman"."platforms.linux-x64"]
-checksum = "sha256:12e26d1e9707aedf814c3424e37143cba0758008adf7ff0fdd3663286ee3fa87"
-url = "https://github.com/Latias94/merman/releases/download/v0.12.0/merman-cli-x86_64-unknown-linux-gnu.tar.xz"
-url_api = "https://api.github.com/repos/Latias94/merman/releases/assets/832552120"
-provenance = "github-attestations"
-
-[tools."github:Latias94/merman"."platforms.linux-x64-musl"]
-checksum = "sha256:12e26d1e9707aedf814c3424e37143cba0758008adf7ff0fdd3663286ee3fa87"
-url = "https://github.com/Latias94/merman/releases/download/v0.12.0/merman-cli-x86_64-unknown-linux-gnu.tar.xz"
-url_api = "https://api.github.com/repos/Latias94/merman/releases/assets/832552120"
-provenance = "github-attestations"
-
-[tools."github:Latias94/merman"."platforms.macos-arm64"]
-checksum = "sha256:5e10d0ee621e64be51120bcdd65e4eccd282b845324e3e5e9f8e67796c2f6498"
-url = "https://github.com/Latias94/merman/releases/download/v0.12.0/merman-cli-aarch64-apple-darwin.tar.xz"
-url_api = "https://api.github.com/repos/Latias94/merman/releases/assets/832552346"
-provenance = "github-attestations"
-
-[tools."github:Latias94/merman"."platforms.macos-x64"]
-checksum = "sha256:549e7b4a88a3e26a7f03f90742dc9de51258778858c4cb2eeb620cee3cd4bcb1"
-url = "https://github.com/Latias94/merman/releases/download/v0.12.0/merman-cli-x86_64-apple-darwin.tar.xz"
-url_api = "https://api.github.com/repos/Latias94/merman/releases/assets/832552248"
-provenance = "github-attestations"
-
-[tools."github:Latias94/merman"."platforms.windows-x64"]
-checksum = "sha256:159578fa3771271f0be5bea7f73050b259b247f9516cddc3f2992c6db1ff45e3"
-url = "https://github.com/Latias94/merman/releases/download/v0.12.0/merman-cli-x86_64-pc-windows-msvc.zip"
-url_api = "https://api.github.com/repos/Latias94/merman/releases/assets/832552427"
-provenance = "github-attestations"
-
 [[tools."github:plantuml/plantuml"]]
 version = "1.2026.10"
 backend = "github:plantuml/plantuml"

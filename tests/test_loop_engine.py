@@ -31,6 +31,7 @@ from pydantic_ai.models.test import TestModel
 
 from sodbreak.config import Settings, load_settings
 from sodbreak.forges.workspace import Workspace
+from sodbreak.jira.queue import work_record
 from sodbreak.llm.registry import ModelRegistry
 from sodbreak.loop.budget import CycleBudget
 from sodbreak.loop.engine import (
@@ -44,6 +45,7 @@ from sodbreak.loop.engine import (
 )
 from sodbreak.loop.stages import CycleState, StageContext, StageOutcome
 from sodbreak.models.cycle import (
+    CONTINUE_LABEL,
     STAGE_ORDER,
     Cycle,
     CycleStatus,
@@ -64,7 +66,14 @@ from sodbreak.models.score import (
 from sodbreak.models.usage import Usage
 from sodbreak.models.work import WorkItem
 from sodbreak.storage.base import Record, RecordKind
-from sodbreak.storage.keys import cycle_key, plan_key, project_key, stage_prefix, verdict_key
+from sodbreak.storage.keys import (
+    cycle_key,
+    plan_key,
+    project_key,
+    stage_prefix,
+    verdict_key,
+    work_key,
+)
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
 from sodbreak.targets.registry import TargetRegistry
 from test_loop_stages import FAST, PLANNER, SHAPES, make_target, make_verdict
@@ -118,6 +127,9 @@ class ScriptedRunner:
         """
         self.script.seen.append(self.stage)
         self.script.cache_flags[self.stage] = ctx.use_cache
+        self.script.instructions[self.stage] = ctx.instruction
+        self.script.turns[self.stage] = ctx.turn
+        self.script.budgets[self.stage] = ctx.budget
         if self.stage is Stage.OBSERVE and self.script.observed is not None:
             ctx.state.observed = self.script.observed
         if self.stage is Stage.ACT and self.script.pull_request_url:
@@ -138,6 +150,9 @@ class Script:
     :ivar pull_request_url: The url the Act stage writes into the state.
     :ivar seen: Every stage that ran, in run order.
     :ivar cache_flags: The cache flag each stage read.
+    :ivar instructions: What a person told each stage to do.
+    :ivar turns: Which conversational turn each stage read.
+    :ivar budgets: The budget each stage ran under. A turn gets a different one.
     """
 
     outcomes: dict[Stage, StageOutcome] = field(default_factory=dict)
@@ -146,6 +161,9 @@ class Script:
     pull_request_url: str = ""
     seen: list[Stage] = field(default_factory=list)
     cache_flags: dict[Stage, bool] = field(default_factory=dict)
+    instructions: dict[Stage, str] = field(default_factory=dict)
+    turns: dict[Stage, int] = field(default_factory=dict)
+    budgets: dict[Stage, CycleBudget] = field(default_factory=dict)
 
     def __call__(self, stage: Stage) -> ScriptedRunner:
         """Build the runner for one stage.
@@ -167,6 +185,8 @@ class FakeGit:
         self.root = root
         self.added: list[tuple[str, str]] = []
         self.removed: list[Workspace] = []
+        self.refreshed: list[Workspace] = []
+        self.discarded: list[Workspace] = []
 
     def add(self, name: str, branch: str) -> Workspace:
         """Record the call and return a workspace.
@@ -177,6 +197,24 @@ class FakeGit:
         """
         self.added.append((name, branch))
         return Workspace(path=self.root, branch=branch, name=name)
+
+    def refresh_branch(self, workspace: Workspace) -> str | None:
+        """Record the refresh and report a new commit.
+
+        :param workspace: The workspace to refresh.
+        :returns: A short sha, because the fake always finds the branch on origin.
+        """
+        self.refreshed.append(workspace)
+        return "abc1234"
+
+    def discard_branch(self, workspace: Workspace) -> str:
+        """Record the discard and report the default branch tip.
+
+        :param workspace: The workspace to reset.
+        :returns: A short sha.
+        """
+        self.discarded.append(workspace)
+        return "def5678"
 
     def remove(self, workspace: Workspace) -> None:
         """Record the removal.
@@ -828,6 +866,204 @@ class TestTheStageWalk:
         assert stored.status == CycleStatus.FAILED.value
 
 
+class TestTheConversationalTurn:
+    """A person re-opens a finished Act run and tells it what to fix.
+
+    Four properties make a turn different from a retry, and each one has a test. It runs Act
+    alone. It does not spend one of ``max_act_runs``. It writes its own record. It leaves the
+    worktree where a further turn can still read it.
+    """
+
+    async def finished(
+        self,
+        settings: Settings,
+        registry: ModelRegistry,
+        targets: TargetRegistry,
+        root: Path,
+        **overrides: Any,
+    ) -> tuple[CycleEngine, Cycle, Script]:
+        """Run one whole cycle, so there is something to continue.
+
+        :param settings: The resolved settings.
+        :param registry: The role to model mapping.
+        :param targets: The target library.
+        :param root: The tree the stages read.
+        :param overrides: Anything a test replaces on the engine.
+        :returns: The engine, the finished cycle, and the script the next turn reads.
+        """
+        script = Script()
+        engine = make_engine(settings, registry, targets, root, runner=script, **overrides)
+        cycle = (await engine.run()).cycle
+        script.seen.clear()
+        return engine, cycle, script
+
+    async def test_the_turn_runs_act_alone(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """Scoring and planning again would spend a council on a question nobody asked."""
+        engine, cycle, script = await self.finished(settings, registry, targets, tmp_path)
+        await engine.continue_act(cycle, instruction="fix the lint error")
+        assert script.seen == [Stage.ACT]
+
+    async def test_the_instruction_reaches_the_stage(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        engine, cycle, script = await self.finished(settings, registry, targets, tmp_path)
+        await engine.continue_act(cycle, instruction="fix the lint error")
+        assert script.instructions[Stage.ACT] == "fix the lint error"
+
+    async def test_the_first_turn_is_turn_one(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        engine, cycle, script = await self.finished(settings, registry, targets, tmp_path)
+        await engine.continue_act(cycle, instruction="fix the lint error")
+        assert script.turns[Stage.ACT] == 1
+
+    async def test_a_second_turn_counts_on(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The number comes from the records, so a worker restart cannot lose count."""
+        engine, cycle, script = await self.finished(settings, registry, targets, tmp_path)
+        turn = StageOutcome(
+            status=StageStatus.DONE,
+            blob_keys={f"{CONTINUE_LABEL}1": "transcripts/cy-1/act-c1.jsonl"},
+        )
+        script.outcomes[Stage.ACT] = turn
+        await engine.continue_act(cycle, instruction="fix the lint error")
+        await engine.continue_act(cycle, instruction="now run the tests")
+        assert script.turns[Stage.ACT] == 2
+
+    async def test_the_record_appends(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A replaced record would lose the Act run the person is talking about."""
+        engine, cycle, _ = await self.finished(settings, registry, targets, tmp_path)
+        result = await engine.continue_act(cycle, instruction="fix the lint error")
+        assert [record.index for record in result.cycle.stages] == [0, 1, 2, 3, 4]
+        assert result.cycle.stages[-1].stage is Stage.ACT
+
+    async def test_the_turn_keeps_the_worktree(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A person who talks once usually talks twice."""
+        git = FakeGit(tmp_path)
+        engine, cycle, _ = await self.finished(settings, registry, targets, tmp_path, git=git)
+        git.removed.clear()
+        await engine.continue_act(cycle, instruction="fix the lint error")
+        assert git.removed == []
+
+    async def test_the_turn_adopts_the_same_worktree(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The edits the last run made are in there, and the turn builds on them."""
+        git = FakeGit(tmp_path)
+        item = WorkItem(key="SOD-412", summary="Add the sink")
+        engine, cycle, _ = await self.finished(settings, registry, targets, tmp_path, git=git)
+        git.added.clear()
+        await engine.continue_act(cycle, instruction="fix the lint error", work_item=item)
+        assert git.added == [("SOD-412", cycle.branch)]
+
+    async def test_the_spend_charges_the_cycle(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A turn costs money, so the dollar ceiling has to see it."""
+        engine, cycle, script = await self.finished(settings, registry, targets, tmp_path)
+        script.outcomes[Stage.ACT] = StageOutcome(
+            status=StageStatus.DONE, usage=Usage(requests=1, input_tokens=10, usd=0.25)
+        )
+        result = await engine.continue_act(cycle, instruction="fix the lint error")
+        assert result.cycle.usage().usd == pytest.approx(0.25)
+
+    async def test_a_token_exhausted_cycle_still_answers(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """This is the failure the turn exists for.
+
+        A run that stopped at the cycle token ceiling is the one a person most wants to
+        continue. Reading ``max_cycle_tokens`` refused exactly that turn, because a cycle
+        that reached the ceiling has nothing left by definition.
+        """
+        engine, cycle, script = await self.finished(settings, registry, targets, tmp_path)
+        cycle.stages[0].usage = Usage(input_tokens=settings.budget.max_cycle_tokens)
+        result = await engine.continue_act(cycle, instruction="keep going")
+        assert script.seen == [Stage.ACT]
+        assert result.cycle.stages[-1].status is StageStatus.DONE
+
+    async def test_the_turn_runs_under_the_turn_ceiling(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A fresh allowance is not an absent one. ``turn_tokens`` bounds the run."""
+        engine, cycle, script = await self.finished(settings, registry, targets, tmp_path)
+        cycle.stages[0].usage = Usage(input_tokens=settings.budget.max_cycle_tokens)
+        await engine.continue_act(cycle, instruction="keep going")
+        budget = script.budgets[Stage.ACT]
+        assert budget.remaining_tokens() == settings.budget.turn_tokens
+        assert budget.act_limits(settings).total_tokens_limit == settings.budget.turn_tokens
+
+    async def test_a_turn_never_rewrites_a_finished_cycle(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """Asking a question must not rewrite the answer to an earlier one.
+
+        A turn that fails used to mark the finished cycle ``failed`` and move its
+        ``finished_at``, because :meth:`_finish` read one turn as the whole cycle. The
+        record of a cycle that succeeded then said it had not.
+        """
+        engine, cycle, script = await self.finished(settings, registry, targets, tmp_path)
+        assert cycle.status is CycleStatus.DONE
+        finished = cycle.finished_at
+        script.outcomes[Stage.ACT] = StageOutcome.failed("the agent gave up")
+        result = await engine.continue_act(cycle, instruction="keep going")
+        assert result.cycle.stages[-1].status is StageStatus.FAILED
+        assert result.cycle.status is CycleStatus.DONE
+        assert result.cycle.finished_at == finished
+
+    async def test_a_blocked_turn_blocks_the_cycle(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """One outcome still moves it. A cycle waiting on an approval is blocked."""
+        engine, cycle, script = await self.finished(settings, registry, targets, tmp_path)
+        script.outcomes[Stage.ACT] = StageOutcome(status=StageStatus.RUNNING, blocked=True)
+        result = await engine.continue_act(cycle, instruction="keep going")
+        assert result.cycle.status is CycleStatus.BLOCKED
+
+    async def test_the_turn_writes_the_cycle_record(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A web page reads the store, so the turn has to land there."""
+        records = MemoryRecordStore()
+        engine, cycle, _ = await self.finished(
+            settings, registry, targets, tmp_path, records=records
+        )
+        await engine.continue_act(cycle, instruction="fix the lint error")
+        stored = records.query(cycle_key(cycle.id)[0], sk_prefix=stage_prefix())
+        assert len(stored) == 5
+
+    async def test_the_turn_reads_the_stored_plan_back(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A turn runs in a new process, so the plan comes from the records."""
+        records = MemoryRecordStore()
+        engine, cycle, _ = await self.finished(
+            settings, registry, targets, tmp_path, records=records
+        )
+        records.put(
+            Record(
+                pk=plan_key(cycle.id)[0],
+                sk=plan_key(cycle.id)[1],
+                kind=RecordKind.PLAN,
+                data=Plan(
+                    cycle_id=cycle.id,
+                    rationale="Add the sink.",
+                    steps=[PlanStep(id="s-1", intent="Write it.")],
+                ).model_dump(mode="json"),
+            )
+        )
+        result = await engine.continue_act(cycle, instruction="fix the lint error")
+        assert result.state.plan is not None
+        assert result.state.plan.steps[0].id == "s-1"
+
+
 class TestAFailedStage:
     """A plan written from a scorecard that never arrived is worse than no plan."""
 
@@ -1041,6 +1277,117 @@ class TestTheBudgetStop:
         assert "max_cycle_tokens" in record.error
 
 
+class TestTheRecordedTokenAllowance:
+    """Nothing else records that a ceiling stopped a stage, so the record has to.
+
+    ``WrapUpAtLimits`` makes a limited Act run return normally. No ``stopped`` event lands,
+    the stop reason reads ``finished``, and the stage reads ``failed`` because plan steps
+    failed. The allowance plus the usage is the only evidence a reader gets.
+    """
+
+    async def test_the_first_stage_gets_the_whole_ceiling(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        engine = make_engine(settings, registry, targets, tmp_path)
+        result = await engine.run()
+        record = result.cycle.stage_record(Stage.IMPROVE)
+        assert record is not None
+        assert record.token_limit == settings.budget.max_cycle_tokens
+
+    async def test_a_later_stage_gets_what_the_earlier_ones_left(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """Act runs under the cycle remainder, which is why Plan's spend shrinks it."""
+        script = Script(
+            outcomes={
+                Stage.IMPROVE: StageOutcome(
+                    status=StageStatus.DONE, usage=Usage(input_tokens=600, output_tokens=400)
+                )
+            }
+        )
+        engine = make_engine(settings, registry, targets, tmp_path, runner=script)
+        result = await engine.run()
+        record = result.cycle.stage_record(Stage.PLAN)
+        assert record is not None
+        assert record.token_limit == settings.budget.max_cycle_tokens - 1_000
+
+    async def test_the_allowance_is_what_the_stage_had_before_it_ran(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """Charging first would record the allowance the stage already spent out of."""
+        script = Script(
+            outcomes={
+                Stage.IMPROVE: StageOutcome(status=StageStatus.DONE, usage=Usage(input_tokens=500))
+            }
+        )
+        engine = make_engine(settings, registry, targets, tmp_path, runner=script)
+        result = await engine.run()
+        record = result.cycle.stage_record(Stage.IMPROVE)
+        assert record is not None
+        assert record.token_limit == settings.budget.max_cycle_tokens
+
+
+class TestTheTokenMultiplier:
+    """A requeue may ask for a bigger ceiling, and the work item carries the request."""
+
+    async def test_no_work_item_runs_under_the_configured_ceiling(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        engine = make_engine(settings, registry, targets, tmp_path)
+        assert engine.budget_for(None) is settings.budget
+
+    async def test_an_item_with_no_multiplier_changes_nothing(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        engine = make_engine(settings, registry, targets, tmp_path)
+        assert engine.budget_for(WorkItem(key="SOD-412")) is settings.budget
+
+    async def test_a_multiplier_of_one_changes_nothing(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The API may send 1.0, and a copy with the same value would waste a model build."""
+        engine = make_engine(settings, registry, targets, tmp_path)
+        item = WorkItem(key="SOD-412", token_multiplier=1.0)
+        assert engine.budget_for(item) is settings.budget
+
+    async def test_a_multiplier_scales_the_token_ceiling(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        engine = make_engine(settings, registry, targets, tmp_path)
+        item = WorkItem(key="SOD-412", token_multiplier=2.0)
+        scaled = engine.budget_for(item)
+        assert scaled.max_cycle_tokens == settings.budget.max_cycle_tokens * 2
+
+    async def test_a_fractional_multiplier_rounds_down_to_a_whole_token(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        engine = make_engine(settings, registry, targets, tmp_path)
+        item = WorkItem(key="SOD-412", token_multiplier=1.5)
+        scaled = engine.budget_for(item)
+        assert scaled.max_cycle_tokens == int(settings.budget.max_cycle_tokens * 1.5)
+
+    async def test_it_leaves_every_other_ceiling_alone(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A token ceiling stopped the last attempt. The dollar ceiling did not."""
+        engine = make_engine(settings, registry, targets, tmp_path)
+        scaled = engine.budget_for(WorkItem(key="SOD-412", token_multiplier=3.0))
+        assert scaled.max_cycle_usd == settings.budget.max_cycle_usd
+        assert scaled.act_run_usd == settings.budget.act_run_usd
+        assert scaled.act_tool_calls_limit == settings.budget.act_tool_calls_limit
+
+    async def test_a_cycle_records_the_raised_allowance(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The whole point is that the next run gets further, so the record must show it."""
+        engine = make_engine(settings, registry, targets, tmp_path)
+        item = WorkItem(key="SOD-412", summary="Add the sink", token_multiplier=2.0)
+        result = await engine.run(work_item=item)
+        record = result.cycle.stage_record(Stage.IMPROVE)
+        assert record is not None
+        assert record.token_limit == settings.budget.max_cycle_tokens * 2
+
+
 class TestTheCacheFlag:
     """The engine decides the cache, because only it knows the promotion streak."""
 
@@ -1163,6 +1510,129 @@ class TestTheWorkspace:
         cycle = engine.new_cycle(work_item=item)
         engine.workspace_for(cycle, item)
         assert git.added == [("SOD-412", "sodbreak/sod-412")]
+
+    async def test_a_plain_cycle_refreshes_nothing(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The reset discards work, so nothing but an explicit request may trigger it."""
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412")
+        engine.workspace_for(engine.new_cycle(work_item=item), item)
+        assert git.refreshed == []
+
+    async def test_a_cycle_with_no_issue_refreshes_nothing(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """No issue means no flag to read, and the flag lives on the issue."""
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        engine.workspace_for(engine.new_cycle(cycle_id="cy-1"), None)
+        assert git.refreshed == []
+
+    async def test_an_item_that_asked_gets_its_branch_reset(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412", refresh_from_origin=True)
+        workspace = engine.workspace_for(engine.new_cycle(work_item=item), item)
+        assert git.refreshed == [workspace]
+
+    async def test_the_worktree_comes_first(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """``git reset --hard`` runs inside a worktree, so one must exist before it."""
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412", refresh_from_origin=True)
+        engine.workspace_for(engine.new_cycle(work_item=item), item)
+        assert git.added == [("SOD-412", "sodbreak/sod-412")]
+        assert git.refreshed[0].branch == "sodbreak/sod-412"
+
+    async def test_a_plain_cycle_discards_nothing(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The discard throws every commit away, so it waits for an explicit request."""
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412")
+        cycle = engine.new_cycle(work_item=item)
+        engine.workspace_for(cycle, item)
+        assert git.discarded == []
+        assert cycle.discarded_commits is False
+
+    async def test_an_item_that_asked_gets_its_branch_discarded(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412", discard_commits=True)
+        cycle = engine.new_cycle(work_item=item)
+        workspace = engine.workspace_for(cycle, item)
+        assert git.discarded == [workspace]
+        assert git.refreshed == []
+
+    async def test_the_cycle_records_the_discard(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The push needs a lease, and the cycle is what carries that fact to the Act stage."""
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412", discard_commits=True)
+        cycle = engine.new_cycle(work_item=item)
+        engine.workspace_for(cycle, item)
+        assert cycle.discarded_commits is True
+
+    async def test_the_reset_clears_the_request(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A request that outlived its cycle would reset the branch again mid cycle."""
+        git = FakeGit(tmp_path)
+        records = MemoryRecordStore()
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412", discard_commits=True)
+        records.put(work_record(item, version=0))
+        engine = make_engine(
+            settings, registry, targets, tmp_path, git=git, records=records, runner=Script()
+        )
+        engine.workspace_for(engine.new_cycle(work_item=item), item)
+        found = records.get(*work_key("SOD-412"))
+        assert found is not None
+        assert found.data["discard_commits"] is False
+
+    async def test_a_cycle_with_no_record_store_still_resets(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """``sodbreak cycle run`` builds an engine with no store, and the reset still has to run."""
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412", discard_commits=True)
+        engine.workspace_for(engine.new_cycle(work_item=item), item)
+        assert len(git.discarded) == 1
+
+    async def test_a_resumed_turn_does_not_reset_again(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The regression test for the double reset. It covers the origin refresh too.
+
+        A blocked item keeps its lease, so the same cycle resumes and re-enters
+        :meth:`CycleEngine.workspace_for`. A second discard there would throw away the work
+        the cycle just did.
+        """
+        git = FakeGit(tmp_path)
+        records = MemoryRecordStore()
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412", discard_commits=True)
+        records.put(work_record(item, version=0))
+        engine = make_engine(
+            settings, registry, targets, tmp_path, git=git, records=records, runner=Script()
+        )
+        cycle = (await engine.run(work_item=item)).cycle
+        assert len(git.discarded) == 1
+        found = records.get(*work_key("SOD-412"))
+        assert found is not None
+        fresh = WorkItem.model_validate(found.data)
+        await engine.continue_act(cycle, instruction="fix the lint error", work_item=fresh)
+        assert len(git.discarded) == 1
 
     async def test_the_stages_read_the_worktree_rather_than_the_root(
         self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path

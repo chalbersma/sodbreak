@@ -85,6 +85,11 @@ SUBCOMMANDS: tuple[Subcommand, ...] = (
         help="List, show, or validate the markdown policy files councils score against.",
     ),
     Subcommand(
+        name="work",
+        module="work_cmd",
+        help="Read the Jira work queue, and start one held issue before its delay elapses.",
+    ),
+    Subcommand(
         name="worker",
         module="worker_cmd",
         help="Poll the Jira queue and run one cycle per claimed issue.",

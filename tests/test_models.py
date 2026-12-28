@@ -25,7 +25,9 @@ from sodbreak.models.council import (
     Verdict,
 )
 from sodbreak.models.cycle import (
+    CONTINUE_LABEL,
     STAGE_ORDER,
+    TOKEN_LIMIT_SHARE,
     Cycle,
     CycleStatus,
     Stage,
@@ -598,6 +600,133 @@ class TestStageRecord:
             StageRecord(cycle_id="cy-1", index=-1, stage=Stage.ACT)
 
 
+class TestAContinuationRecord:
+    """The transcript label is the only record of who asked for a run.
+
+    ``max_act_runs`` bounds an autonomous retry loop. A turn a person asked for is not a
+    loop, so the budget reads this flag and skips the record.
+    """
+
+    @staticmethod
+    def _record(**labels: str) -> StageRecord:
+        return StageRecord(cycle_id="cy-1", index=0, stage=Stage.ACT, blob_keys=dict(labels))
+
+    def test_a_record_with_no_blob_key_is_not_a_continuation(self) -> None:
+        assert self._record().is_continuation() is False
+
+    def test_an_ordinary_transcript_is_not_a_continuation(self) -> None:
+        assert self._record(transcript="transcripts/cy-1/act.jsonl").is_continuation() is False
+
+    def test_a_labeled_turn_is_a_continuation(self) -> None:
+        record = self._record(**{f"{CONTINUE_LABEL}1": "transcripts/cy-1/act-c1.jsonl"})
+        assert record.is_continuation() is True
+
+    def test_a_turn_beside_a_diff_is_still_a_continuation(self) -> None:
+        """A turn writes a diff too, so the flag cannot depend on the key count."""
+        record = self._record(
+            **{f"{CONTINUE_LABEL}2": "transcripts/cy-1/act-c2.jsonl"},
+            diff="diffs/cy-1/step-1.patch",
+        )
+        assert record.is_continuation() is True
+
+
+class TestTheCycleConversation:
+    """A turn re-opens the newest conversation an Act run saved."""
+
+    @staticmethod
+    def _cycle(*stages: StageRecord) -> Cycle:
+        return Cycle(id="cy-1", project_id="sodbreak", maturity=1, stages=list(stages))
+
+    @staticmethod
+    def _act(index: int, conversation_id: str | None) -> StageRecord:
+        return StageRecord(
+            cycle_id="cy-1",
+            index=index,
+            stage=Stage.ACT,
+            conversation_id=conversation_id,
+        )
+
+    def test_a_cycle_with_no_stage_holds_no_conversation(self) -> None:
+        assert self._cycle().conversation_id() is None
+
+    def test_an_act_run_that_saved_none_holds_no_conversation(self) -> None:
+        """A dry run calls no model, so it opens no conversation."""
+        assert self._cycle(self._act(0, None)).conversation_id() is None
+
+    def test_the_saved_conversation_comes_back(self) -> None:
+        assert self._cycle(self._act(0, "conv-1")).conversation_id() == "conv-1"
+
+    def test_the_newest_act_run_wins(self) -> None:
+        """A retry and an answered approval each write their own record."""
+        cycle = self._cycle(self._act(0, "conv-1"), self._act(1, "conv-2"))
+        assert cycle.conversation_id() == "conv-2"
+
+    def test_a_later_run_that_saved_none_does_not_hide_an_earlier_one(self) -> None:
+        """A refused run saves nothing, and the conversation before it still exists."""
+        cycle = self._cycle(self._act(0, "conv-1"), self._act(1, None))
+        assert cycle.conversation_id() == "conv-1"
+
+    def test_another_stage_is_ignored(self) -> None:
+        plan = StageRecord(cycle_id="cy-1", index=1, stage=Stage.PLAN, conversation_id="conv-plan")
+        cycle = self._cycle(self._act(0, "conv-1"), plan)
+        assert cycle.conversation_id() == "conv-1"
+
+
+class TestTheTokenLimitFlag:
+    """A limited run returns normally, so the flag has to be derived.
+
+    ``WrapUpAtLimits`` makes an Act run that reaches its token ceiling return a partial
+    report. Nothing raises, no ``stopped`` event is written, and the stage reads ``failed``
+    because the plan steps failed. So the share is the only evidence left.
+    """
+
+    @staticmethod
+    def _record(**changes: object) -> StageRecord:
+        fields: dict[str, object] = {"cycle_id": "cy-1", "index": 2, "stage": Stage.ACT}
+        fields.update(changes)
+        return StageRecord(**fields)  # type: ignore[arg-type]
+
+    def test_a_record_with_no_allowance_reports_no_share(self) -> None:
+        """An old record carries no allowance, so the page shows nothing rather than a zero."""
+        assert self._record().token_share() is None
+
+    def test_a_record_with_no_allowance_never_reads_limited(self) -> None:
+        assert self._record().hit_token_limit() is False
+
+    def test_a_zero_allowance_reports_no_share(self) -> None:
+        """A stage the budget refused ran nothing, so there is no share to report."""
+        assert self._record(token_limit=0).token_share() is None
+
+    def test_the_share_divides_what_it_used_by_what_it_had(self) -> None:
+        record = self._record(token_limit=1_000, usage=Usage(input_tokens=400, output_tokens=100))
+        assert record.token_share() == 0.5
+
+    def test_a_stage_that_used_its_whole_allowance_reads_limited(self) -> None:
+        """One observed Act run finished at 0.9928 of its allowance."""
+        record = self._record(token_limit=1_966_505, usage=Usage(input_tokens=1_952_359))
+        assert record.hit_token_limit() is True
+
+    def test_a_stage_that_used_little_does_not_read_limited(self) -> None:
+        record = self._record(token_limit=1_000_000, usage=Usage(input_tokens=33_495))
+        assert record.hit_token_limit() is False
+
+    def test_the_threshold_is_the_boundary_itself(self) -> None:
+        """At the share exactly, the stage counts as limited rather than as fine."""
+        record = self._record(
+            token_limit=10_000,
+            usage=Usage(input_tokens=int(10_000 * TOKEN_LIMIT_SHARE)),
+        )
+        assert record.hit_token_limit() is True
+
+    def test_the_threshold_leaves_room_for_a_busy_stage(self) -> None:
+        """A stage that merely did a lot of work must not trip the flag."""
+        assert 0.5 < TOKEN_LIMIT_SHARE < 1.0
+
+    def test_a_negative_allowance_fails_validation(self) -> None:
+        with pytest.raises(ValidationError):
+            StageRecord(cycle_id="cy-1", index=0, stage=Stage.ACT, token_limit=-1)
+
+
 class TestCycle:
     """The engine walks the stages in one fixed order."""
 
@@ -691,6 +820,32 @@ class TestCycle:
     def test_a_dry_run_cycle_says_so(self) -> None:
         assert self._cycle(dry_run=True).dry_run is True
 
+    def test_a_cycle_with_no_limited_stage_lists_none(self) -> None:
+        cycle = self._cycle(
+            self._stage(
+                Stage.PLAN,
+                StageStatus.DONE,
+                token_limit=1_000_000,
+                usage=Usage(input_tokens=33_495),
+            ),
+        )
+        assert cycle.limited_stages() == []
+
+    def test_a_cycle_lists_the_stage_that_ran_out_of_tokens(self) -> None:
+        """The page reads this rather than calling the method through ``selectattr``.
+
+        Jinja hands ``selectattr`` the bound method rather than its result, so every stage
+        would read as limited and the banner would always show.
+        """
+        act = self._stage(
+            Stage.ACT,
+            StageStatus.FAILED,
+            token_limit=1_000_000,
+            usage=Usage(input_tokens=999_000),
+        )
+        cycle = self._cycle(self._stage(Stage.PLAN, StageStatus.DONE), act)
+        assert cycle.limited_stages() == [act]
+
 
 class TestLease:
     """A lease carries a timeout, so a crashed worker releases its issue."""
@@ -763,6 +918,20 @@ class TestWorkItem:
     def test_a_prompt_with_no_description_is_the_summary_alone(self) -> None:
         assert self._item().prompt_text() == "Add an audit log."
 
+    def test_the_recent_cycles_read_newest_first(self) -> None:
+        """``cycle_ids`` grows by append, and the page wants the other end of it."""
+        item = self._item(cycle_ids=["cy-1", "cy-2", "cy-3"])
+        assert item.recent_cycle_ids() == ["cy-3", "cy-2", "cy-1"]
+
+    def test_the_recent_cycles_leave_the_stored_order_alone(self) -> None:
+        """A reversal in place would change what the next write stores."""
+        item = self._item(cycle_ids=["cy-1", "cy-2"])
+        item.recent_cycle_ids()
+        assert item.cycle_ids == ["cy-1", "cy-2"]
+
+    def test_an_item_with_no_cycle_has_no_recent_cycle(self) -> None:
+        assert self._item().recent_cycle_ids() == []
+
     def test_a_work_item_needs_a_key(self) -> None:
         with pytest.raises(ValidationError):
             WorkItem(key="")
@@ -771,6 +940,92 @@ class TestWorkItem:
         item = self._item(jira_status="Ready for Agent")
         assert item.jira_status == "Ready for Agent"
         assert item.status is WorkItemStatus.QUEUED
+
+
+class TestTheStartDelay:
+    """A new issue waits, because a person keeps editing one after writing it.
+
+    The clock runs from the Jira create time, which Jira sets once and never moves. So an
+    issue a person edits for two days still starts six hours after it was written.
+
+    The delay is a second question beside :meth:`WorkItem.is_claimable`, not part of it.
+    That method answers about the lease, and the work detail page prints its answer, so
+    folding the delay into it would change what the page says with no edit to the page.
+    """
+
+    DELAY = 21600
+
+    @staticmethod
+    def _item(**changes: object) -> WorkItem:
+        fields: dict[str, object] = {
+            "key": "SOD-412",
+            "summary": "Add an audit log.",
+            "jira_created_at": NOW,
+        }
+        fields.update(changes)
+        return WorkItem(**fields)  # type: ignore[arg-type]
+
+    def test_a_fresh_issue_waits(self) -> None:
+        item = self._item()
+        assert item.is_held(NOW + dt.timedelta(hours=5), self.DELAY) is True
+
+    def test_the_wait_ends_six_hours_after_jira_created_it(self) -> None:
+        item = self._item()
+        assert item.held_until(self.DELAY) == NOW + dt.timedelta(hours=6)
+
+    def test_an_issue_past_its_wait_is_free(self) -> None:
+        item = self._item()
+        assert item.is_held(NOW + dt.timedelta(hours=7), self.DELAY) is False
+
+    def test_the_wait_ends_on_the_second(self) -> None:
+        """One second either side of the boundary, so an off by one shows up here."""
+        item = self._item()
+        assert item.is_held(NOW + dt.timedelta(seconds=self.DELAY - 1), self.DELAY) is True
+        assert item.is_held(NOW + dt.timedelta(seconds=self.DELAY), self.DELAY) is False
+
+    def test_a_zero_delay_holds_nothing(self) -> None:
+        """This is how an operator turns the feature off."""
+        item = self._item()
+        assert item.is_held(NOW, 0) is False
+        assert item.held_until(0) is None
+
+    def test_a_waived_delay_holds_nothing(self) -> None:
+        """A person pressed the button, so the issue starts on the next poll."""
+        item = self._item(skip_start_delay=True)
+        assert item.is_held(NOW, self.DELAY) is False
+        assert item.held_until(self.DELAY) is None
+
+    def test_an_issue_with_no_create_time_holds_nothing(self) -> None:
+        """The fail open rule. Jira always sets created, so an absent value is a fault.
+
+        A frozen queue is the worse failure. Failing closed would stop every claim on one
+        parse bug, and an unattended worker would look healthy while doing nothing. This
+        also makes the rollout correct, because every item already stored carries no create
+        time and each one is older than the delay.
+        """
+        item = self._item(jira_created_at=None)
+        assert item.is_held(NOW, self.DELAY) is False
+        assert item.held_until(self.DELAY) is None
+
+    def test_a_naive_create_time_reads_as_utc(self) -> None:
+        """A comparison between a naive time and a zone aware clock raises in Python."""
+        item = self._item(jira_created_at=NOW.replace(tzinfo=None))
+        assert item.is_held(NOW + dt.timedelta(hours=1), self.DELAY) is True
+
+    def test_the_wait_still_reads_after_it_ends(self) -> None:
+        """A page prints when the issue became claimable, so this answers past the end."""
+        item = self._item()
+        assert item.held_until(self.DELAY) == NOW + dt.timedelta(hours=6)
+        assert item.is_held(NOW + dt.timedelta(days=1), self.DELAY) is False
+
+    def test_a_held_item_is_still_claimable(self) -> None:
+        """The two questions stay apart. The queue asks both, and the page prints one."""
+        item = self._item()
+        assert item.is_claimable(NOW) is True
+        assert item.is_held(NOW, self.DELAY) is True
+
+    def test_a_new_item_waives_nothing_by_default(self) -> None:
+        assert self._item().skip_start_delay is False
 
 
 class TestQuestion:

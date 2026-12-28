@@ -5,9 +5,10 @@ template that raises, a ``url_for`` call that names a blueprint nobody registere
 field that no longer exists on a model. None of those show in a return value, and all three
 reach a person as a 500.
 
-Three pages write. The question page answers a question. The dashboard decides a maturity
-proposal. The work page and the cycle page both return a failed issue to the queue. Each one
-arrives as a form post, and :class:`TestCsrf` proves the token is checked.
+Five forms write. The question page answers a question. The dashboard decides a maturity
+proposal. The work page and the cycle page both return a failed issue to the queue. The cycle
+page also asks for another Act turn. The target page asks sodbreak to file a Jira issue. Each
+one arrives as a form post, and :class:`TestCsrf` proves the token is checked.
 
 The application builder lives in ``tests/test_web_api.py``, so a page and an endpoint read
 one configuration and one seeded store.
@@ -15,17 +16,30 @@ one configuration and one seeded store.
 
 from __future__ import annotations
 
+import datetime as dt
 from typing import TYPE_CHECKING, Any
 
 import pytest
 import time_machine
 
-from sodbreak.models.cycle import CycleStatus
+from sodbreak.loop.continuations import MAX_MESSAGE, ContinuationQueue
+from sodbreak.models.cycle import CycleStatus, StageStatus
 from sodbreak.models.score import MaturityMove
-from sodbreak.models.work import QuestionStatus, WorkItemStatus
+from sodbreak.models.usage import Usage
+from sodbreak.models.work import (
+    FrameworkTicket,
+    QuestionStatus,
+    TicketState,
+    WorkItemStatus,
+)
+from sodbreak.models.worker import WorkerState
+from sodbreak.storage.base import StorageError
+from sodbreak.storage.keys import WORKER_PARTITION
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
+from sodbreak.web.context import EXTENSION_KEY
 from sodbreak.web.reader import StoreReader
 from sodbreak.web.views import VIEW_MODULES
+from sodbreak.web.writer import TOKEN_MULTIPLIERS
 from test_web_api import make_app
 from test_web_reader import (
     ANSWERED_QUESTION_ID,
@@ -38,12 +52,16 @@ from test_web_reader import (
     SEEDED_NOW,
     STANDALONE_COUNCIL_ID,
     TARGET_IDS,
+    make_beat,
     make_cycle,
     make_registry,
+    make_stages,
     make_state,
     make_work_item,
+    put_act_transcript,
     put_cycle,
     put_work,
+    put_worker,
     seed,
 )
 
@@ -60,8 +78,11 @@ PAGES = (
     "/",
     "/targets/",
     f"/targets/{TARGET_IDS[0]}",
+    f"/targets/{TARGET_IDS[1]}",
     "/cycles/",
     f"/cycles/{CYCLE_ID}",
+    f"/cycles/{CYCLE_ID}/stages/2/transcript",
+    f"/cycles/{CYCLE_ID}/turns",
     f"/councils/{COUNCIL_ID}",
     f"/councils/{COUNCIL_ID}/transcript",
     "/work/",
@@ -77,6 +98,10 @@ VLLM = {
     "base_url": "http://vllm.internal:8000/v1",
     "model": "vllm:qwen3-coder-30b",
 }
+
+#: The Jira coordinates a configured project carries. Every one is private, so a tracked
+#: file leaves it blank and the example value never names a real board.
+TICKET_JIRA = {"project_key": "ABC", "epic": "ABC-12", "framework_type": "Task"}
 
 #: A value no provider would accept. It stands in for a key, so a test can assert that the
 #: page never carries it.
@@ -248,6 +273,86 @@ class TestDashboard:
         assert 'class="badge"' not in page(bare, "/")
 
 
+class TestTheWorkerBadge:
+    """Whether a worker runs, on every page.
+
+    The web process shares nothing with the worker but the two stores. So an empty queue
+    and a dead worker look the same on every other page, and a work item sitting at
+    ``queued`` says nothing about whether anything will take it.
+    """
+
+    @pytest.mark.parametrize(
+        "path",
+        ["/", "/targets/", "/cycles/", "/work/", "/questions/", "/settings/"],
+    )
+    def test_every_page_carries_the_badge(self, client: FlaskClient, path: str) -> None:
+        """A person reading one page should not have to visit another to learn this.
+
+        The list is the navigation, rather than :data:`PAGES`. An htmx fragment renders no
+        header, because it replaces one element inside a page that already has one.
+        """
+        assert "worker: idle" in page(client, path)
+
+    def test_a_waiting_worker_reads_as_idle(self, client: FlaskClient) -> None:
+        body = page(client, "/")
+        assert 'class="tag ok"' in body
+        assert "worker: idle" in body
+
+    def test_a_working_worker_reads_as_running(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        put_worker(records, make_beat(state=WorkerState.RUNNING, issue_key=ISSUE_KEY))
+        body = page(client, "/")
+        assert "worker: running" in body
+        assert ISSUE_KEY in body
+
+    def test_a_worker_that_stopped_writing_reads_as_down(
+        self,
+        client: FlaskClient,
+        seeded_clock: time_machine.Coordinates,
+    ) -> None:
+        """This is the whole point. The queue looks the same either way."""
+        seeded_clock.shift(dt.timedelta(days=1))
+        body = page(client, "/")
+        assert "worker: down" in body
+        assert 'class="tag bad"' in body
+
+    def test_a_dead_worker_shows_what_killed_it(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        seeded_clock: time_machine.Coordinates,
+    ) -> None:
+        """The word down alone sends a person to the container logs for no reason."""
+        put_worker(records, make_beat(note="JiraError: the name does not resolve"))
+        seeded_clock.shift(dt.timedelta(days=1))
+        assert "the name does not resolve" in page(client, "/")
+
+    def test_an_empty_store_reads_as_none(self, bare: FlaskClient) -> None:
+        """Nothing has ever run here, which is not the same as a death."""
+        assert "worker: none" in page(bare, "/")
+
+    def test_a_store_that_does_not_answer_reads_as_unknown(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """An error page renders through the same processor, so a raise would hide the first."""
+        answers = records.query
+
+        def refuse(pk: str, sk_prefix: str | None = None, limit: int | None = None) -> Any:
+            if pk == WORKER_PARTITION:
+                raise StorageError("the table is gone")
+            return answers(pk, sk_prefix=sk_prefix, limit=limit)
+
+        records.query = refuse  # type: ignore[method-assign]
+        body = page(client, "/")
+        assert "worker: unknown" in body
+        assert 'class="tag warn"' in body
+
+
 class TestProposalDecision:
     def test_a_confirm_raises_the_maturity(
         self,
@@ -346,6 +451,207 @@ class TestTargets:
         assert "Dashboard" in response.text
 
 
+class TestTheTargetTicket:
+    """Cover the drafted Jira issue, and the button that requests it.
+
+    The seeded store holds one failing target and one passing one, so both branches of the
+    section read from the same example. The channel carries no queue, so no test here
+    reaches a Jira board.
+    """
+
+    #: The target the seeded store scores below the pass level.
+    FAILING = TARGET_IDS[1]
+
+    #: A rejection body of the shape a project with mandatory fields returns.
+    REJECTION = (
+        "The project refused the create. customfield_10100 Component is required. "
+        "customfield_10200 Team is required. customfield_10300 Sprint is required."
+    )
+
+    def configured(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        **jira: Any,
+    ) -> Flask:
+        """Return an application whose Jira coordinates are set.
+
+        :param records: The record store.
+        :param blobs: The blob store.
+        :param registry: The target library.
+        :param jira: Values that replace the defaults in the ``[jira]`` section.
+        :returns: The application.
+        """
+        seed(records, blobs)
+        values = dict(TICKET_JIRA)
+        values.update(jira)
+        return make_app(records, blobs, registry, jira=values)
+
+    def save_ticket(self, app: Flask, **changes: Any) -> None:
+        """Write one ticket record for the failing target.
+
+        :param app: The application.
+        :param changes: Values that replace the defaults on the ticket.
+        """
+        app.extensions[EXTENSION_KEY].groom.save(
+            FrameworkTicket(project_id=PROJECT_ID, target_id=self.FAILING, **changes)
+        )
+
+    def test_a_failing_target_shows_the_draft(self, client: FlaskClient) -> None:
+        """The preview and the filed issue are the same bytes, so the page shows both parts."""
+        body = page(client, f"/targets/{self.FAILING}")
+        assert "File this issue" in body
+        assert f"sbstandard:{self.FAILING}" in body
+        assert "level 2" in body
+
+    def test_a_passing_target_shows_no_button(self, client: FlaskClient) -> None:
+        """A target that meets the pass level needs no work, and that is an answer."""
+        body = page(client, f"/targets/{TARGET_IDS[0]}")
+        assert "File this issue" not in body
+        assert "needs no issue" in body
+
+    def test_an_unscored_target_says_so(self, client: FlaskClient) -> None:
+        """No verdict counts as passing, so the page must not offer a draft of nothing."""
+        body = page(client, f"/targets/{TARGET_IDS[2]}")
+        assert "File this issue" not in body
+        assert "nothing to write about" in body
+
+    def test_an_unconfigured_project_names_what_is_absent(self, client: FlaskClient) -> None:
+        """Every Jira coordinate is private, so a tracked file leaves all three blank."""
+        body = page(client, f"/targets/{self.FAILING}")
+        assert "jira.project_key" in body
+        assert "config/sodbreak.local.toml" in body
+
+    def test_a_configured_project_names_no_absent_setting(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """The same page must stop warning once the three values are set."""
+        app = self.configured(records, blobs, registry)
+        body = page(app.test_client(), f"/targets/{self.FAILING}")
+        assert "is empty" not in body
+        assert "ABC-12" in body
+
+    def test_a_filed_record_shows_the_key_and_no_button(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """A second issue for one target is a duplicate, so the button has to go."""
+        app = self.configured(records, blobs, registry)
+        self.save_ticket(
+            app,
+            state=TicketState.FILED,
+            issue_key="ABC-401",
+            issue_url="https://jira.example.invalid/browse/ABC-401",
+        )
+        body = page(app.test_client(), f"/targets/{self.FAILING}")
+        assert "ABC-401" in body
+        assert "File this issue" not in body
+
+    def test_a_closed_record_states_the_window(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """A person is informed of the refile window and never blocked by it."""
+        app = self.configured(records, blobs, registry, refile_after_days=180)
+        self.save_ticket(
+            app,
+            state=TicketState.CLOSED,
+            issue_key="ABC-401",
+            closed_at=SEEDED_NOW - dt.timedelta(days=30),
+        )
+        body = page(app.test_client(), f"/targets/{self.FAILING}")
+        assert "150 more days" in body
+        assert "File this issue" in body
+
+    def test_a_failed_record_renders_the_whole_rejection(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """The mandatory field list is the only way a person learns what the board wants."""
+        app = self.configured(records, blobs, registry)
+        self.save_ticket(app, state=TicketState.FAILED, error=self.REJECTION)
+        body = page(app.test_client(), f"/targets/{self.FAILING}")
+        assert self.REJECTION in body
+        assert "File this issue" in body
+
+    def test_the_rejection_is_the_last_thing_on_the_page(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """A person reading a failure should not have to scroll past the rubric to find it."""
+        app = self.configured(records, blobs, registry)
+        self.save_ticket(app, state=TicketState.FAILED, error=self.REJECTION)
+        body = page(app.test_client(), f"/targets/{self.FAILING}")
+        assert body.index(self.REJECTION) > body.index("## Intent")
+
+    def test_the_auto_flag_says_the_worker_files_it(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """The flag is the whole difference between a draft and a filing."""
+        app = self.configured(records, blobs, registry, auto_file_framework=True)
+        assert "jira.auto_file_framework" in page(app.test_client(), f"/targets/{self.FAILING}")
+
+    def test_the_listing_shows_the_ticket_state(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """One column lets a person read the whole board at once."""
+        app = self.configured(records, blobs, registry)
+        self.save_ticket(app, state=TicketState.FILED, issue_key="ABC-401")
+        assert "ABC-401" in page(app.test_client(), "/targets/")
+
+    def test_the_button_records_a_request(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """The page writes a record. The worker reaches the Jira board, and nothing else does."""
+        app = self.configured(records, blobs, registry)
+        client = app.test_client()
+        response = client.post(f"/targets/{self.FAILING}/ticket")
+        assert response.status_code == 302
+        held = app.extensions[EXTENSION_KEY].groom.get(self.FAILING)
+        assert held is not None
+        assert held.state is TicketState.REQUESTED
+        assert "will file the issue" in client.get(f"/targets/{self.FAILING}").text
+
+    def test_a_passing_target_refuses_the_post(self, client: FlaskClient) -> None:
+        """A stale page shows the button after a cycle raised the target."""
+        response = client.post(f"/targets/{TARGET_IDS[0]}/ticket", follow_redirects=True)
+        assert response.status_code == 200
+        assert "does not fail right now" in response.text
+
+    def test_an_unknown_target_refuses_the_post(self, client: FlaskClient) -> None:
+        """An id nobody loaded names no policy, so there is nothing to write about."""
+        assert client.post("/targets/nope/ticket", follow_redirects=True).status_code == 404
+
+
 class TestCycles:
     def test_the_listing_shows_both_cycles(self, client: FlaskClient) -> None:
         """The page reads the status index, one status at a time."""
@@ -392,6 +698,214 @@ class TestCycles:
     def test_an_unknown_cycle_renders_the_error_page(self, client: FlaskClient) -> None:
         """A typed cycle id is easy to get wrong."""
         assert client.get("/cycles/nope").status_code == 404
+
+
+class TestTheStageTokenColumn:
+    """The stages pane is where a person learns a ceiling stopped the run.
+
+    ``WrapUpAtLimits`` makes a limited Act run return normally. No ``stopped`` event lands,
+    the stage reads ``failed`` because plan steps failed, and the error text names the
+    steps rather than the ceiling. So the page has to derive it and say so.
+    """
+
+    @staticmethod
+    def limited(records: MemoryRecordStore) -> None:
+        """Make the Act stage of the seeded cycle read as out of tokens.
+
+        :param records: The record store.
+        """
+        stages = make_stages()
+        stages[2] = stages[2].model_copy(
+            update={
+                "status": StageStatus.FAILED,
+                "token_limit": 1_966_505,
+                "usage": Usage(input_tokens=1_952_359),
+                "error": "steps 3 to 5 failed",
+            }
+        )
+        put_cycle(records, make_cycle(status=CycleStatus.FAILED, stages=stages))
+
+    def test_a_stage_shows_what_it_used(self, client: FlaskClient) -> None:
+        """The seeded stages each used 1200 tokens."""
+        assert "1200" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_stage_with_no_allowance_shows_no_share(self, client: FlaskClient) -> None:
+        """An old record carries no allowance, and a zero share would read as a real one."""
+        assert "% of" not in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_limited_stage_carries_the_badge(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.limited(records)
+        assert "token limit" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_limited_stage_shows_its_share(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """99% of 1966505 says more than the raw count does."""
+        body = page(client, f"/cycles/{CYCLE_ID}")
+        self.limited(records)
+        assert "% of 1966505" in page(client, f"/cycles/{CYCLE_ID}")
+        assert "% of 1966505" not in body
+
+    def test_a_limited_cycle_explains_itself(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The badge alone does not tell a reader that a retry needs a bigger ceiling."""
+        self.limited(records)
+        assert "used its whole token allowance" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_cycle_inside_its_ceiling_explains_nothing(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A banner on every page would stop meaning anything."""
+        stages = [record.model_copy(update={"token_limit": 1_000_000}) for record in make_stages()]
+        put_cycle(records, make_cycle(stages=stages))
+        body = page(client, f"/cycles/{CYCLE_ID}")
+        assert "token limit" not in body
+        assert "used its whole token allowance" not in body
+
+
+class TestTheStageTranscriptPage:
+    """What a stage did, call by call.
+
+    A stage summary says one Act run made 33 tool calls and failed two steps. It cannot say
+    which command ran, what came back, or which call the sandbox refused. One observed run
+    needed a hand replay to answer that, so the account belongs on a page.
+    """
+
+    @staticmethod
+    def act(blobs: MemoryBlobStore) -> str:
+        """Write an Act transcript over the Act stage of the seeded cycle.
+
+        :param blobs: The blob store.
+        :returns: The path of the stage transcript page.
+        """
+        put_act_transcript(blobs, make_stages()[2].blob_keys["transcript"])
+        return f"/cycles/{CYCLE_ID}/stages/2/transcript"
+
+    def test_the_stages_table_links_the_transcript(self, client: FlaskClient) -> None:
+        """The link is the whole feature. A label that is only text helps nobody."""
+        assert f"/cycles/{CYCLE_ID}/stages/2/transcript" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_the_page_renders_every_event(
+        self,
+        client: FlaskClient,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        body = page(client, self.act(blobs))
+        for kind in ("brief", "attempts", "tools", "stopped"):
+            assert kind in body
+
+    def test_the_page_names_every_tool_call(
+        self,
+        client: FlaskClient,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        body = page(client, self.act(blobs))
+        assert "read_file" in body
+        assert "write_file" in body
+
+    def test_a_refused_call_says_so(
+        self,
+        client: FlaskClient,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """A refusal reads as an ordinary result otherwise, and it is not one."""
+        body = page(client, self.act(blobs))
+        assert "refused" in body
+        assert "the operator &amp;&amp; is not allowed" in body
+
+    def test_a_call_with_no_answer_says_so(
+        self,
+        client: FlaskClient,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """The run ended before that call returned, and a blank result hides it."""
+        assert "no answer" in page(client, self.act(blobs))
+
+    def test_a_missing_result_prints_no_none(
+        self,
+        client: FlaskClient,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """A details element reading None is noise, so an absent value renders nothing."""
+        assert ">None<" not in page(client, self.act(blobs))
+
+    def test_the_page_carries_the_object_key(
+        self,
+        client: FlaskClient,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """A person reading a failure may want the file itself."""
+        assert "transcripts/" in page(client, self.act(blobs))
+
+    def test_a_council_transcript_renders_on_the_same_page(self, client: FlaskClient) -> None:
+        """Improve stores one transcript per target, and the seeded stages point at one."""
+        assert "ballot" in page(client, f"/cycles/{CYCLE_ID}/stages/0/transcript")
+
+    def test_a_label_names_which_transcript(self, client: FlaskClient) -> None:
+        """Improve holds a transcript per target, so the label is not optional there."""
+        assert page(client, f"/cycles/{CYCLE_ID}/stages/0/transcript", label="transcript") != ""
+
+    def test_an_unknown_cycle_is_a_404(self, client: FlaskClient) -> None:
+        assert client.get("/cycles/nope/stages/0/transcript").status_code == 404
+
+    def test_a_stage_the_cycle_does_not_hold_is_a_404(self, client: FlaskClient) -> None:
+        """The seeded cycle ran four stages."""
+        assert client.get(f"/cycles/{CYCLE_ID}/stages/9/transcript").status_code == 404
+
+    def test_a_label_the_stage_does_not_hold_is_a_404(self, client: FlaskClient) -> None:
+        assert (
+            client.get(
+                f"/cycles/{CYCLE_ID}/stages/0/transcript",
+                query_string={"label": "transcript:nope"},
+            ).status_code
+            == 404
+        )
+
+    def test_a_label_that_is_not_a_transcript_is_a_404(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The route refuses it.
+
+        A plan and a diff are not JSON Lines. Reading one here would report no events rather
+        than say the page cannot read it.
+        """
+        stages = make_stages()
+        stages[1] = stages[1].model_copy(
+            update={"blob_keys": {**stages[1].blob_keys, "plan": "plans/cy-2.json"}}
+        )
+        put_cycle(records, make_cycle(stages=stages))
+        body = page(client, f"/cycles/{CYCLE_ID}")
+        assert "plans/cy-2.json" not in body
+        assert (
+            client.get(
+                f"/cycles/{CYCLE_ID}/stages/1/transcript",
+                query_string={"label": "plan"},
+            ).status_code
+            == 404
+        )
+
+    def test_a_stage_that_wrote_nothing_renders_an_explanation(
+        self,
+        client: FlaskClient,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """A dry run and a stage that raised early both read this way."""
+        blobs.put_text(make_stages()[2].blob_keys["transcript"], "")
+        body = page(client, f"/cycles/{CYCLE_ID}/stages/2/transcript")
+        assert "holds nothing at this key" in body
 
 
 class TestCouncils:
@@ -475,6 +989,43 @@ class TestWork:
     def test_an_unknown_issue_is_a_404(self, client: FlaskClient) -> None:
         """Jira holds the issue. This store holds only what the loop claimed."""
         assert client.get("/work/SOD-999").status_code == 404
+
+    def test_the_newest_cycle_sits_at_the_top(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """An issue that failed several times buries its last run otherwise.
+
+        ``cycle_ids`` grows by append, so the stored order reads oldest first. The last run
+        is the one a person opens this page to read, so the page reverses it.
+        """
+        seed(records, blobs)
+        put_work(
+            records,
+            make_work_item().model_copy(
+                update={"cycle_ids": ["cy-oldest", "cy-middle", "cy-newest"]}
+            ),
+        )
+        body = make_app(records, blobs, registry).test_client().get(f"/work/{ISSUE_KEY}").text
+        positions = [body.index(f"cy-{name}") for name in ("newest", "middle", "oldest")]
+        assert positions == sorted(positions)
+
+    def test_the_newest_cycle_carries_a_marker(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """A cycle id names its own start time, and nobody reads a timestamp at a glance."""
+        seed(records, blobs)
+        put_work(records, make_work_item().model_copy(update={"cycle_ids": ["cy-old", "cy-new"]}))
+        body = make_app(records, blobs, registry).test_client().get(f"/work/{ISSUE_KEY}").text
+        assert body.count(">latest<") == 1
+        assert body.index("cy-new") < body.index(">latest<") < body.index("cy-old")
 
 
 class TestRequeue:
@@ -589,6 +1140,625 @@ class TestRequeue:
         item = reader.work_item(ISSUE_KEY)
         assert item is not None
         assert item.status is WorkItemStatus.QUEUED
+
+
+class TestTheStartNowButton:
+    """A person says the writing is finished, and the issue stops waiting.
+
+    A new issue waits six hours after Jira created it, because a person writes an issue and
+    then keeps editing it. The button drops the wait on one issue. It starts no cycle, and
+    the worker claims the issue on its next poll.
+
+    The create time comes from the real clock rather than from ``SEEDED_NOW``. The view
+    reads :func:`datetime.datetime.now`, so an item seeded in the past is never held.
+    """
+
+    @staticmethod
+    def hold(records: MemoryRecordStore) -> None:
+        """Make the seeded issue read queued, with a create time of now.
+
+        :param records: The record store.
+        """
+        put_work(
+            records,
+            make_work_item(status=WorkItemStatus.QUEUED, leased=False).model_copy(
+                update={"jira_created_at": dt.datetime.now(tz=dt.UTC)}
+            ),
+        )
+
+    def test_a_held_item_shows_the_button(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person reading a quiet queue needs the override on the same page."""
+        self.hold(records)
+        assert "Start this issue now" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_held_item_says_when_the_wait_ends(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Nothing visible happens for six hours, so the page has to say why."""
+        self.hold(records)
+        assert "held" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_running_item_hides_the_button(self, client: FlaskClient) -> None:
+        """The seeded item is running, and a running item started long ago."""
+        assert "Start this issue now" not in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_the_post_drops_the_wait(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """The worker claims the item on its next poll, which is the whole point."""
+        self.hold(records)
+        response = client.post(f"/work/{ISSUE_KEY}/start", data={"start": "Start now"})
+        assert response.status_code == 302
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.skip_start_delay is True
+        assert item.is_held(dt.datetime.now(tz=dt.UTC), 21600) is False
+
+    def test_the_post_redirects_back_to_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person stays where they were, and the page then shows no button."""
+        self.hold(records)
+        response = client.post(f"/work/{ISSUE_KEY}/start", data={"start": "Start now"})
+        assert response.headers["Location"].endswith(f"/work/{ISSUE_KEY}")
+
+    def test_it_flashes_what_happens_next(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Nothing visible happens for a minute, so the page has to say why."""
+        self.hold(records)
+        client.post(f"/work/{ISSUE_KEY}/start", data={"start": "Start now"})
+        assert "no longer waits" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_running_item_flashes_the_reason(self, client: FlaskClient) -> None:
+        """A stale page still carries the button, so the refusal reaches a person here."""
+        client.post(f"/work/{ISSUE_KEY}/start", data={"start": "Start now"})
+        assert "A start needs queued" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_an_unknown_issue_flashes_the_reason(self, client: FlaskClient) -> None:
+        """A typed URL reaches this route, and a person reads a sentence rather than a 500."""
+        response = client.post("/work/SOD-999/start", data={"start": "Start now"})
+        assert response.status_code == 302
+        assert "no work item exists" in page(client, "/work/")
+
+    def test_the_list_page_names_the_held_state(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """An operator reading a quiet queue needs the difference between held and empty."""
+        self.hold(records)
+        assert "held" in page(client, "/work/")
+
+
+class TestTheTokenCeilingField:
+    """The retry form can raise the cycle token ceiling for one attempt.
+
+    A run that reached the ceiling stops mid plan. A retry under the same ceiling reaches
+    the same place, so the retry needs this field to be worth pressing.
+    """
+
+    @staticmethod
+    def fail(records: MemoryRecordStore) -> None:
+        """Make the seeded issue read failed, with no lease.
+
+        :param records: The record store.
+        """
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+
+    def test_the_failed_item_page_offers_the_field(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        assert "token_multiplier" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_the_failed_cycle_page_offers_it_too(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Both pages carry the retry form, so a field on one alone would surprise a reader."""
+        self.fail(records)
+        put_cycle(records, make_cycle(status=CycleStatus.FAILED))
+        assert "token_multiplier" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_every_offered_choice_renders(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        body = page(client, f"/work/{ISSUE_KEY}")
+        for _value, label in TOKEN_MULTIPLIERS:
+            assert label in body
+
+    def test_a_post_with_no_choice_still_queues_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """An API style post carries no select value, and the default has to cover it."""
+        self.fail(records)
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.token_multiplier is None
+
+    def test_a_chosen_multiplier_reaches_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "token_multiplier": "2.0"},
+        )
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.token_multiplier == 2.0
+
+    def test_the_flash_names_the_raise(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person who picked a raise needs to read that it took."""
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "token_multiplier": "3.0"},
+        )
+        assert "3x tokens" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_plain_retry_flashes_no_raise(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert "tokens" not in page(client, f"/work/{ISSUE_KEY}").split("back in the queue")[1][:80]
+
+    def test_a_choice_outside_the_list_is_refused(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """The form validates the choice, so the writer's range check covers the API alone."""
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "token_multiplier": "50"},
+        )
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.status is WorkItemStatus.FAILED
+
+    def test_a_pending_raise_reads_on_the_item_page(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A second person must see that the next cycle already carries a raised ceiling."""
+        put_work(records, make_work_item().model_copy(update={"token_multiplier": 2.0}))
+        assert "2x" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_an_item_with_no_raise_says_so(self, client: FlaskClient) -> None:
+        assert "as configured" in page(client, f"/work/{ISSUE_KEY}")
+
+
+class TestTheOriginRefreshField:
+    """The retry form can start the next cycle from the commit origin holds.
+
+    A person who fixed the branch by hand and pushed gets nothing from a plain retry,
+    because nothing moves the work branch onto the pushed commit.
+    """
+
+    @staticmethod
+    def fail(records: MemoryRecordStore) -> None:
+        """Make the seeded issue read failed, with no lease.
+
+        :param records: The record store.
+        """
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+
+    def test_the_failed_item_page_offers_the_box(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        assert "refresh_from_origin" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_the_failed_cycle_page_offers_it_too(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Both pages carry the retry form, so a field on one alone would surprise a reader."""
+        self.fail(records)
+        put_cycle(records, make_cycle(status=CycleStatus.FAILED))
+        assert "refresh_from_origin" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_the_page_says_what_the_box_discards(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person must read the cost before the post, not find it after."""
+        self.fail(records)
+        assert "discards" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_an_unchecked_box_asks_for_nothing(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """An unchecked box sends no value at all, so the default carries this case."""
+        self.fail(records)
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.refresh_from_origin is False
+
+    def test_a_checked_box_reaches_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "refresh_from_origin": "y"},
+        )
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.refresh_from_origin is True
+
+    def test_the_flash_names_the_refresh(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Discarding work is a decision, so the message confirms it took."""
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "refresh_from_origin": "y"},
+        )
+        assert "starts from the commit origin holds" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_plain_retry_flashes_no_refresh(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert "starts from the commit origin holds" not in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_pending_refresh_reads_on_the_item_page(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A second person must see that the next cycle already discards the worktree."""
+        put_work(records, make_work_item().model_copy(update={"refresh_from_origin": True}))
+        assert "asked for" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_an_item_with_no_refresh_says_so(self, client: FlaskClient) -> None:
+        assert "none asked for" in page(client, f"/work/{ISSUE_KEY}")
+
+
+class TestTheCommitDiscardBox:
+    """The second retry box. It throws the branch away rather than moving it forward.
+
+    A reader has to be able to tell the two apart before the post. So the page says what
+    each one does, and sodbreak refuses the pair rather than guessing.
+    """
+
+    def fail(self, records: MemoryRecordStore) -> None:
+        """Put one failed item in the store, so the retry form renders.
+
+        :param records: The record store.
+        """
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+
+    def test_the_failed_item_page_offers_the_box(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        assert "discard_commits" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_the_failed_cycle_page_offers_it_too(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        put_cycle(records, make_cycle(status=CycleStatus.FAILED))
+        assert "discard_commits" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_the_page_warns_that_the_push_forces(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A force is a boundary rather than a detail, so a person reads it first."""
+        self.fail(records)
+        assert "push then forces" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_an_unchecked_box_asks_for_nothing(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        self.fail(records)
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.discard_commits is False
+
+    def test_a_checked_box_reaches_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "discard_commits": "y"},
+        )
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.discard_commits is True
+
+    def test_the_flash_names_the_discard(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "discard_commits": "y"},
+        )
+        assert "discards every commit on the branch" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_both_boxes_together_are_refused(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "refresh_from_origin": "y", "discard_commits": "y"},
+        )
+        assert "Pick one" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_refused_pair_writes_nothing(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """A refusal that half applied would be worse than either box on its own."""
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "refresh_from_origin": "y", "discard_commits": "y"},
+        )
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.status is WorkItemStatus.FAILED
+        assert item.discard_commits is False
+        assert item.refresh_from_origin is False
+
+    def test_a_pending_discard_reads_on_the_item_page(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A second person must see that the next cycle already throws the branch away."""
+        put_work(records, make_work_item().model_copy(update={"discard_commits": True}))
+        assert "resets this branch onto the default branch" in page(client, f"/work/{ISSUE_KEY}")
+
+
+class TestAnotherTurn:
+    """Cover the form that asks one cycle for another Act turn.
+
+    The form writes a record and returns. The worker runs the turn, so these tests assert
+    what a person sees and what lands in the store, never that an agent ran.
+    """
+
+    @staticmethod
+    def with_conversation(records: MemoryRecordStore) -> None:
+        """Make the seeded cycle carry a saved Act conversation.
+
+        The form appears only when one exists, because a turn with nothing to continue would
+        start Act from zero.
+
+        :param records: The record store.
+        """
+        stages = make_stages()
+        stages[2] = stages[2].model_copy(update={"conversation_id": "conv-1"})
+        put_cycle(records, make_cycle(stages=stages))
+
+    def test_a_saved_conversation_shows_the_form(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.with_conversation(records)
+        assert "Run another turn" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_cycle_with_no_conversation_says_so(self, client: FlaskClient) -> None:
+        """The seeded Act stage saved none, so the page explains rather than offering a form."""
+        body = page(client, f"/cycles/{CYCLE_ID}")
+        assert "there is nothing to continue" in body
+        assert "Run another turn" not in body
+
+    def test_the_post_queues_the_turn(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The worker claims it on its next poll, which is the whole point of the record."""
+        self.with_conversation(records)
+        response = client.post(
+            f"/cycles/{CYCLE_ID}/say",
+            data={"message": "fix the lint error", "say": "Run another turn"},
+        )
+        assert response.status_code == 302
+        assert ContinuationQueue(records=records).waiting_for(CYCLE_ID) is not None
+
+    def test_the_post_redirects_back_to_the_cycle(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.with_conversation(records)
+        response = client.post(
+            f"/cycles/{CYCLE_ID}/say",
+            data={"message": "fix the lint error", "say": "Run another turn"},
+        )
+        assert response.headers["Location"].endswith(f"/cycles/{CYCLE_ID}")
+
+    def test_it_flashes_what_happens_next(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Nothing visible happens for minutes, so the page has to say why."""
+        self.with_conversation(records)
+        client.post(
+            f"/cycles/{CYCLE_ID}/say",
+            data={"message": "fix the lint error", "say": "Run another turn"},
+        )
+        assert "the turn is queued" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_the_message_reads_on_the_page(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person needs to read back what they asked for."""
+        self.with_conversation(records)
+        client.post(
+            f"/cycles/{CYCLE_ID}/say",
+            data={"message": "fix the lint error", "say": "Run another turn"},
+        )
+        assert "fix the lint error" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_an_empty_message_is_refused(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The form validator catches this one, so the writer never sees it."""
+        self.with_conversation(records)
+        client.post(f"/cycles/{CYCLE_ID}/say", data={"message": "", "say": "Run another turn"})
+        assert "that message is empty or too long" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_a_long_message_is_refused(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The form and the writer refuse the same length, so this never reaches the store."""
+        self.with_conversation(records)
+        client.post(
+            f"/cycles/{CYCLE_ID}/say",
+            data={"message": "x" * (MAX_MESSAGE + 1), "say": "Run another turn"},
+        )
+        assert ContinuationQueue(records=records).waiting_for(CYCLE_ID) is None
+
+    def test_a_second_ask_flashes_the_reason(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """One cycle holds one waiting turn, and a stale page still carries the form."""
+        self.with_conversation(records)
+        data = {"message": "fix the lint error", "say": "Run another turn"}
+        client.post(f"/cycles/{CYCLE_ID}/say", data=data)
+        client.post(f"/cycles/{CYCLE_ID}/say", data={**data, "message": "and the test too"})
+        assert "a turn already waits" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_an_unknown_cycle_reads_404(self, client: FlaskClient) -> None:
+        """A redirect would land on a 404 page, so a flashed sentence would never be read."""
+        response = client.post(
+            "/cycles/cy-404/say",
+            data={"message": "fix the lint error", "say": "Run another turn"},
+        )
+        assert response.status_code == 404
+
+    def test_the_empty_panel_says_so(self, client: FlaskClient) -> None:
+        """An empty table with no sentence reads like a broken page."""
+        assert "Nobody has asked this cycle" in page(client, f"/cycles/{CYCLE_ID}/turns")
+
+    def test_the_panel_polls_while_a_turn_waits(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A queued turn changes without a page load, so the fragment has to refresh itself."""
+        self.with_conversation(records)
+        ContinuationQueue(records=records).ask(CYCLE_ID, "fix the lint error")
+        assert "hx-trigger" in page(client, f"/cycles/{CYCLE_ID}/turns")
+
+    def test_the_panel_stops_polling_once_the_turn_ran(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A page left open on an old cycle must cost the web process nothing."""
+        self.with_conversation(records)
+        queue = ContinuationQueue(records=records)
+        queue.ask(CYCLE_ID, "fix the lint error")
+        claimed = queue.claim()
+        assert claimed is not None
+        queue.finish(claimed, turn=1)
+        assert "hx-trigger" not in page(client, f"/cycles/{CYCLE_ID}/turns")
+
+    def test_the_panel_refuses_an_unknown_cycle(self, client: FlaskClient) -> None:
+        """A poll against a deleted cycle reads 404 rather than an empty table."""
+        assert client.get("/cycles/cy-404/turns").status_code == 404
 
 
 class TestQuestions:
@@ -906,6 +2076,9 @@ class TestCsrf:
             ("/project/proposal", {"confirm": "Confirm the change"}),
             (f"/questions/{ISSUE_KEY}/{OPEN_QUESTION_ID}/answer", {"answer": "yes"}),
             (f"/work/{ISSUE_KEY}/requeue", {"requeue": "Try again"}),
+            (f"/work/{ISSUE_KEY}/start", {"start": "Start now"}),
+            (f"/cycles/{CYCLE_ID}/say", {"message": "fix the lint error"}),
+            (f"/targets/{TARGET_IDS[1]}/ticket", {"request": "File this issue"}),
         ],
     )
     def test_a_post_with_no_token_is_refused(
@@ -917,7 +2090,8 @@ class TestCsrf:
         """This is why the human writes arrive through a form rather than through the API.
 
         The requeue page is in this list on purpose. The API route of the same name carries
-        a CSRF exemption, and the HTML route must not inherit it.
+        a CSRF exemption, and the HTML route must not inherit it. The ticket route matters
+        more than either, because it makes the worker write to a real Jira board.
         """
         assert guarded.post(path, data=data).status_code == 400
 
@@ -990,6 +2164,84 @@ class TestCsrf:
         item = reader.work_item(ISSUE_KEY)
         assert item is not None
         assert item.status is WorkItemStatus.FAILED
+
+    def test_the_start_form_checks_the_token_too(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """The API route of this name is exempt, so the inner check carries the HTML route.
+
+        The test exempts the view function rather than the blueprint, which leaves the
+        handler's own token check as the only guard. It must still refuse, and the issue must
+        keep waiting.
+        """
+        seed(records, blobs)
+        put_work(
+            records,
+            make_work_item(status=WorkItemStatus.QUEUED, leased=False).model_copy(
+                update={"jira_created_at": dt.datetime.now(tz=dt.UTC)}
+            ),
+        )
+        app = make_app(records, blobs, registry)
+        app.config.update(WTF_CSRF_ENABLED=True)
+        app.extensions["csrf"].exempt("sodbreak.web.views.work.start")
+        response = app.test_client().post(
+            f"/work/{ISSUE_KEY}/start",
+            data={"start": "Start this issue now"},
+            follow_redirects=True,
+        )
+        assert "that form is stale" in response.text
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.skip_start_delay is False
+
+    def test_the_say_form_checks_the_token_too(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """A stale token and a bad message fail one call, so each gets its own sentence.
+
+        A person told to reload a page whose message was merely too long reloads for nothing.
+        So this test asserts the stale sentence rather than the message one.
+        """
+        seed(records, blobs)
+        app = make_app(records, blobs, registry)
+        app.config.update(WTF_CSRF_ENABLED=True)
+        app.extensions["csrf"].exempt("sodbreak.web.views.cycles.say")
+        response = app.test_client().post(
+            f"/cycles/{CYCLE_ID}/say",
+            data={"message": "fix the lint error", "say": "Run another turn"},
+            follow_redirects=True,
+        )
+        assert "that form is stale" in response.text
+        assert ContinuationQueue(records=records).waiting_for(CYCLE_ID) is None
+
+    def test_the_ticket_form_checks_the_token_too(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """This route makes the worker write to a real Jira board, so both layers must hold."""
+        seed(records, blobs)
+        app = make_app(records, blobs, registry, jira=TICKET_JIRA)
+        app.config.update(WTF_CSRF_ENABLED=True)
+        app.extensions["csrf"].exempt("sodbreak.web.views.targets.ticket")
+        response = app.test_client().post(
+            f"/targets/{TARGET_IDS[1]}/ticket",
+            data={"request": "File this issue"},
+            follow_redirects=True,
+        )
+        assert "that form is stale" in response.text
+        assert app.extensions[EXTENSION_KEY].groom.get(TARGET_IDS[1]) is None
 
     def test_a_form_renders_its_token(self, guarded: FlaskClient) -> None:
         """A form with no token field could never be submitted."""

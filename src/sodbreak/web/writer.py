@@ -1,11 +1,13 @@
 """The writes the web process owns.
 
-The web process reads almost everything and writes three things. A person answers a
+The web process reads almost everything and writes six things. A person answers a
 question. A person confirms or rejects a maturity change. A person returns a failed issue
-to the queue. Those are the decisions the loop cannot make for itself.
+to the queue. A person starts a held issue early. A person tells a cycle to run one more Act
+turn. A person asks for the Jira issue a failing target deserves. Those are the decisions
+the loop cannot make for itself.
 
 :class:`~sodbreak.jira.feedback.FeedbackChannel` already owns the answer path, and it
-writes the record without reaching Jira. So this module holds the other two.
+writes the record without reaching Jira. So this module holds the other five.
 
 Promotion is the one decision with no undo that matters. Raising maturity activates new
 targets, and a new target starts low, so the dashboard drops right after the change. A
@@ -19,7 +21,22 @@ on purpose. It moves one status and drops one lease. It starts no cycle, because
 request must answer in milliseconds and a cycle runs for minutes. The worker picks the item
 up on its next poll.
 
+An early start is smaller still. It sets one flag and starts nothing, so the worker reads it
+on the next poll. The flag never clears, because a delay that already elapsed makes it
+meaningless.
+
+A requested Jira issue is the one write that reaches outside this project. The web process
+holds no Jira credential, so :meth:`StoreWriter.request_ticket` records the request and the
+worker files the issue on its next idle poll. The record is small and the consequence is
+not, so the route that calls it says so in its own docstring.
+
+A requested Act turn follows the requeue pattern for the same reason, and
+:mod:`sodbreak.loop.continuations` owns the queue it writes to. :meth:`StoreWriter.say`
+delegates to it, so the worker and the web process share one record shape.
+
 :var REJECTED: What a rejected proposal records as its reason prefix.
+:var TOKEN_MULTIPLIERS: The token multipliers a requeue may ask for.
+:var MAX_TOKEN_MULTIPLIER: The largest multiplier the writer accepts.
 """
 
 from __future__ import annotations
@@ -30,20 +47,71 @@ from typing import TYPE_CHECKING
 
 from sodbreak.jira.queue import work_record
 from sodbreak.logging import get_logger
+from sodbreak.loop.continuations import ContinuationQueue
 from sodbreak.loop.engine import apply_proposal, project_record
 from sodbreak.models.score import MaturityMove, ProjectState
-from sodbreak.models.work import WorkItem, WorkItemStatus
+from sodbreak.models.work import TicketState, WorkItem, WorkItemStatus
 from sodbreak.storage.keys import project_key, work_key
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
+    from sodbreak.jira.groom import GroomChannel
+    from sodbreak.models.cycle import Continuation
+    from sodbreak.models.work import FrameworkTicket
     from sodbreak.storage.base import RecordStore
 
-__all__ = ["REJECTED", "ProposalError", "RequeueError", "StoreWriter"]
+__all__ = [
+    "MAX_TOKEN_MULTIPLIER",
+    "REJECTED",
+    "TOKEN_MULTIPLIERS",
+    "ProposalError",
+    "RequeueError",
+    "StartNowError",
+    "StoreWriter",
+    "TicketError",
+]
 
 LOGGER = get_logger(__name__)
 
 #: What a rejected proposal records as its reason prefix.
 REJECTED = "rejected by"
+
+#: The token multipliers a requeue may ask for, with the label a form shows.
+#:
+#: The form offers these four and nothing else. A person who retries a run that hit the
+#: ceiling wants a bigger ceiling, not an arithmetic exercise, so the choices are coarse.
+TOKEN_MULTIPLIERS: tuple[tuple[float, str], ...] = (
+    (1.0, "the configured ceiling"),
+    (1.5, "1.5 times the ceiling"),
+    (2.0, "2 times the ceiling"),
+    (3.0, "3 times the ceiling"),
+)
+
+#: The largest multiplier the writer accepts.
+#:
+#: The form cannot send anything else, but the API takes a number and an API caller is not a
+#: form. A cycle that may spend three times its configured tokens is already a decision worth
+#: making on purpose. So the writer refuses more than that rather than trusting the caller.
+MAX_TOKEN_MULTIPLIER = 3.0
+
+
+def _checked_multiplier(value: float | None) -> float | None:
+    """Return the multiplier to store, or refuse it.
+
+    ``1.0`` stores as ``None``. The two mean the same thing, and one representation keeps
+    :meth:`sodbreak.loop.engine.CycleEngine.budget_for` from carrying two cases.
+
+    :param value: What the caller asked for.
+    :raises RequeueError: The value is at or below zero, or above
+        :data:`MAX_TOKEN_MULTIPLIER`.
+    :returns: The multiplier, or None for the configured ceiling.
+    """
+    if value is None or value == 1.0:
+        return None
+    if value <= 0.0:
+        raise RequeueError("a token multiplier must be above zero")
+    if value > MAX_TOKEN_MULTIPLIER:
+        raise RequeueError(f"a token multiplier above {MAX_TOKEN_MULTIPLIER:g} is refused")
+    return value
 
 
 class ProposalError(Exception):
@@ -61,16 +129,35 @@ class RequeueError(Exception):
     """
 
 
+class StartNowError(Exception):
+    """A work item cannot start before its delay elapses.
+
+    The message says why in one sentence, for the same two readers as
+    :class:`RequeueError`.
+    """
+
+
+class TicketError(Exception):
+    """No Jira issue can be requested for this target.
+
+    The message says why in one sentence, for the same two readers as
+    :class:`RequeueError`.
+    """
+
+
 @dataclass(slots=True)
 class StoreWriter:
     """Write the project decision a person makes.
 
     :ivar records: The record store.
     :ivar project_id: Which project the decision applies to.
+    :ivar groom: The framework issue channel, or ``None`` to request no issue. The channel
+        this process holds carries no queue, so it writes a record and reaches no board.
     """
 
     records: RecordStore
     project_id: str = "sodbreak"
+    groom: GroomChannel | None = None
 
     def confirm_proposal(self, *, by: str = "web") -> ProjectState:
         """Carry out the open maturity proposal.
@@ -139,7 +226,15 @@ class StoreWriter:
         )
         return moved
 
-    def requeue(self, issue_key: str, *, by: str = "web") -> WorkItem:
+    def requeue(
+        self,
+        issue_key: str,
+        *,
+        by: str = "web",
+        token_multiplier: float | None = None,
+        refresh_from_origin: bool = False,
+        discard_commits: bool = False,
+    ) -> WorkItem:
         """Return one failed issue to the queue.
 
         A cycle that raises leaves the item in ``failed`` with no lease, and
@@ -155,12 +250,47 @@ class StoreWriter:
         belongs to a worker, and clearing its status would let a second worker claim it
         while the first one still writes.
 
+        A retry may also ask for more tokens. An Act run that reached the cycle token
+        ceiling stops mid plan and reports the steps it did not reach, so running it again
+        under the same ceiling reaches the same place. :attr:`token_multiplier` scales the
+        ceiling for the next cycle alone.
+
+        A retry may also ask for the commit origin holds. A person who fixed the branch by
+        hand and pushed gets nothing from a retry today, because the mirror fetches that
+        commit into ``refs/remotes/origin/`` and nothing moves the work branch onto it.
+        :attr:`refresh_from_origin` resets the branch and the worktree onto the pushed
+        commit before the next cycle starts. It discards whatever the failed run left
+        uncommitted, which is the point rather than a side effect.
+
+        A retry may instead ask for the branch to go away. A cycle can leave a branch worse
+        than it found it, and every later cycle then builds on what it left.
+        :attr:`discard_commits` resets the branch onto the default branch, so the next
+        cycle starts from a clean base and its push forces with a lease.
+
+        The two flags are refused together. They ask for opposite moves, so a person who
+        set both has not decided which they want. The project holds a ``zen-refuse-ambiguity``
+        target, and this is that rule.
+
         :param issue_key: The Jira issue key.
         :param by: Who asked. It goes into the log line.
+        :param token_multiplier: Scale ``budget.max_cycle_tokens`` for the next cycle.
+            ``None`` and ``1.0`` both leave the configured ceiling alone.
+        :param refresh_from_origin: Reset the work branch onto the commit origin holds
+            before the next cycle starts. This discards uncommitted work in the worktree.
+        :param discard_commits: Reset the work branch onto the default branch before the
+            next cycle starts. This discards every commit the branch holds.
         :raises RequeueError: The store holds no such item, the status is not ``failed``,
-            or another writer changed the item first.
+            both reset flags are set, the multiplier is out of range, or another writer
+            changed the item first.
         :returns: The queued item.
         """
+        if refresh_from_origin and discard_commits:
+            raise RequeueError(
+                "refresh_from_origin and discard_commits ask for opposite moves. "
+                "Pick one. The refresh takes what origin holds for this branch, and the "
+                "discard throws the branch away and starts from the default branch."
+            )
+        multiplier = _checked_multiplier(token_multiplier)
         pk, sk = work_key(issue_key)
         found = self.records.get(pk, sk)
         if found is None:
@@ -172,6 +302,9 @@ class StoreWriter:
             update={
                 "status": WorkItemStatus.QUEUED,
                 "lease": None,
+                "token_multiplier": multiplier,
+                "refresh_from_origin": refresh_from_origin,
+                "discard_commits": discard_commits,
                 "updated_at": dt.datetime.now(tz=dt.UTC),
             }
         )
@@ -182,9 +315,135 @@ class StoreWriter:
             raise RequeueError(f"another writer changed {issue_key}. Reload and try again")
         LOGGER.info(
             "a person returned a failed item to the queue",
-            extra={"project": self.project_id, "issue": issue_key, "by": by},
+            extra={
+                "project": self.project_id,
+                "issue": issue_key,
+                "by": by,
+                "token_multiplier": multiplier,
+                "refresh_from_origin": refresh_from_origin,
+                "discard_commits": discard_commits,
+            },
         )
         return queued
+
+    def start_now(self, issue_key: str, *, by: str = "web") -> WorkItem:
+        """Let one issue skip the rest of its start delay.
+
+        A new issue waits ``jira.start_delay_seconds`` after Jira created it, because a
+        person often keeps editing an issue after writing it. A person who finished writing
+        sooner than that asks for the work here, and the worker claims the issue on its next
+        poll.
+
+        The flag never clears. Once the delay elapses it changes nothing, and a done or
+        failed item is unclaimable whatever it says. So this differs from
+        ``token_multiplier``, which a released lease clears because an attempt is over.
+
+        Only a queued item qualifies. A leased or running item already started. A done or
+        failed item is finished, and a failed one needs :meth:`requeue` instead.
+
+        :param issue_key: The Jira issue key.
+        :param by: Who asked. It goes into the log line.
+        :raises StartNowError: The store holds no such item, the status is not ``queued``,
+            or another writer changed the item first.
+        :returns: The item, with the delay waived.
+        """
+        pk, sk = work_key(issue_key)
+        found = self.records.get(pk, sk)
+        if found is None:
+            raise StartNowError(f"no work item exists for {issue_key}")
+        item = WorkItem.model_validate(found.data)
+        if item.status is not WorkItemStatus.QUEUED:
+            raise StartNowError(f"{issue_key} reads {item.status.value}. A start needs queued")
+        started = item.model_copy(
+            update={
+                "skip_start_delay": True,
+                "updated_at": dt.datetime.now(tz=dt.UTC),
+            }
+        )
+        written = self.records.put_if_unchanged(
+            work_record(started, version=found.version + 1), found.version
+        )
+        if not written:
+            raise StartNowError(f"another writer changed {issue_key}. Reload and try again")
+        LOGGER.info(
+            "a person waived the start delay",
+            extra={"project": self.project_id, "issue": issue_key, "by": by},
+        )
+        return started
+
+    def request_ticket(self, target_id: str, *, by: str = "web") -> FrameworkTicket:
+        """Ask the worker to file the Jira issue one failing target deserves.
+
+        **This write makes another process reach a real Jira board.** The web process holds
+        no Jira credential, so it cannot file the issue itself. It records the request, and
+        the worker files it on its next idle poll. That is the same route a human answer to
+        a question already takes.
+
+        A person is never blocked by the refile window. The page states how many days are
+        left, and this records the request whatever the window says, because the choice is
+        then informed. An already filed issue is the one refusal of that shape, because a
+        second issue for one target is a duplicate rather than a decision.
+
+        :param target_id: The target the issue advances.
+        :param by: Who asked. It goes into the record and into the log line.
+        :raises TicketError: No groom channel is wired, the target library holds no such
+            target, the target passes, or an issue is already open for it.
+        :returns: The requested ticket.
+        """
+        if self.groom is None:
+            raise TicketError("this process cannot request a Jira issue")
+        if self.groom.targets is None or target_id not in self.groom.targets:
+            raise TicketError(f"no target {target_id!r} is loaded")
+        if not any(verdict.target_id == target_id for verdict in self.groom.failing()):
+            raise TicketError(
+                f"{target_id} does not fail right now, so it needs no issue. A target with "
+                "no recorded verdict counts as passing until a cycle scores it."
+            )
+        held = self.groom.get(target_id)
+        if held is not None and held.state is TicketState.FILED:
+            raise TicketError(f"{held.issue_key} is already open for {target_id}")
+        ticket = self.groom.request(target_id, by=by)
+        LOGGER.info(
+            "a person requested a framework issue",
+            extra={"project": self.project_id, "target": target_id, "by": by},
+        )
+        return ticket
+
+    def say(self, cycle_id: str, message: str, *, by: str = "web") -> Continuation:
+        """Tell one cycle to run one more Act turn.
+
+        The turn re-opens the saved Act conversation, so the agent keeps what it already
+        knows and the message tells it what to do next. ``sodbreak cycle say`` runs the same
+        turn in process. This path queues it, because a web request cannot wait minutes.
+
+        :param cycle_id: The cycle to continue.
+        :param message: What to tell the Act run.
+        :param by: Who asked. It goes into the record and the log line.
+        :raises ContinuationError: The message is blank or too long, the store holds no such
+            cycle, or a turn already waits on it.
+        :returns: The queued turn.
+        """
+        return self.turns.ask(cycle_id, message, by=by)
+
+    def said(self, cycle_id: str, *, limit: int | None = None) -> list[Continuation]:
+        """Return every turn asked of one cycle, newest first.
+
+        The cycle page reads this beside the stages, so a person sees what they asked for
+        and what came of it.
+
+        :param cycle_id: The cycle id.
+        :param limit: Stop after this many turns.
+        :returns: The turns, newest first.
+        """
+        return self.turns.for_cycle(cycle_id, limit=limit)
+
+    @property
+    def turns(self) -> ContinuationQueue:
+        """Return the queue of requested Act turns.
+
+        :returns: One queue over the same record store.
+        """
+        return ContinuationQueue(records=self.records)
 
     def _state(self) -> ProjectState:
         """Read the project record.

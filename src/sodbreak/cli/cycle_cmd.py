@@ -30,7 +30,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sodbreak.act import ACTOR_ROLE, executor_for
+from sodbreak.act import ACTOR_ROLE, ConversationStores, executor_for
 from sodbreak.cli.common import (
     EXIT_OK,
     EXIT_POLICY,
@@ -63,6 +63,7 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.loop.engine import CycleResult
     from sodbreak.models.score import Scorecard
     from sodbreak.storage.base import BlobStore, RecordStore
+    from sodbreak.targets.registry import TargetRegistry
 
 __all__ = [
     "ACTIONS",
@@ -75,7 +76,7 @@ __all__ = [
 ]
 
 #: The actions the command accepts.
-ACTIONS = ("run", "show", "report")
+ACTIONS = ("run", "show", "report", "say")
 
 #: The output formats the command accepts. ``table`` is a spelling of ``text``.
 FORMATS = ("text", "table", "json", "sarif")
@@ -132,7 +133,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         choices=list(ACTIONS),
         help=(
             "run runs one cycle. show prints one stored cycle and its stage records. "
-            "report renders the verdicts of one cycle as a table, as JSON, or as SARIF."
+            "report renders the verdicts of one cycle as a table, as JSON, or as SARIF. "
+            "say runs one more Act turn on a stored cycle, from what you tell it."
         ),
     )
     parser.add_argument(
@@ -233,6 +235,19 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "table, which does call a provider and does cost money."
         ),
     )
+    say_group = parser.add_argument_group("say options", "Flags the say action reads.")
+    say_group.add_argument(
+        "--message",
+        default="",
+        metavar="TEXT",
+        help=(
+            "What to tell the Act run. The turn continues the conversation the last Act "
+            "run saved, so the agent reads what it already wrote and what already failed. "
+            "This replaces the built prompt, because the history carries the plan already. "
+            "The turn runs under budget.turn_tokens, so a cycle that spent its whole token "
+            "ceiling still answers, and the cycle keeps the status it already had."
+        ),
+    )
     report_group = parser.add_argument_group("report options", "Flags the report action reads.")
     report_group.add_argument(
         "--out",
@@ -276,8 +291,11 @@ def run(args: argparse.Namespace) -> int:
     :returns: A process exit code. 2 means a bad argument or a missing cycle. 3 means a
         policy refusal, such as a failing target under ``--strict``.
     """
-    if args.action in ("show", "report") and not args.cycle:
+    if args.action in ("show", "report", "say") and not args.cycle:
         print(f"{args.action} needs --cycle with a cycle id.", file=sys.stderr)
+        return EXIT_USAGE
+    if args.action == "say" and not args.message.strip():
+        print("say needs --message with what to tell the run.", file=sys.stderr)
         return EXIT_USAGE
     if args.output_format == "sarif" and args.action != "report":
         print("--format sarif belongs to the report action.", file=sys.stderr)
@@ -288,6 +306,8 @@ def run(args: argparse.Namespace) -> int:
         return _show(args, settings)
     if args.action == "report":
         return _report(args, settings)
+    if args.action == "say":
+        return _say(args, settings)
     return _run_one(args, settings)
 
 
@@ -310,21 +330,7 @@ def _run_one(args: argparse.Namespace, settings: Settings) -> int:
     test_models = args.models == TEST_MODELS
     records, blobs = _stores(args, settings)
     try:
-        registry = _registry(args, settings)
-        engine = CycleEngine(
-            settings=settings,
-            registry=registry,
-            targets=targets,
-            root=args.root if args.root is not None else Path.cwd(),
-            records=records,
-            blobs=blobs,
-            executor=_executor(args, settings, registry, test_models=test_models),
-            git=None if args.no_git else WorkspaceManager.from_settings(settings),
-            forge=None if args.dry_run else forge_for(settings),
-            feedback=_feedback(args, settings, records),
-            use_cache=not args.no_cache,
-            test_models=test_models,
-        )
+        engine = _engine(args, settings, targets, records, blobs, test_models=test_models)
     except (ForgeError, GitError, JiraError, UnreachableRolesError) as exc:
         print(f"cycle setup error: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -352,6 +358,49 @@ def _run_one(args: argparse.Namespace, settings: Settings) -> int:
     else:
         _print_cycle(result)
     return EXIT_OK
+
+
+def _engine(
+    args: argparse.Namespace,
+    settings: Settings,
+    targets: TargetRegistry,
+    records: RecordStore,
+    blobs: BlobStore,
+    *,
+    test_models: bool,
+) -> CycleEngine:
+    """Build the engine one command drives.
+
+    ``run`` and ``say`` both need the whole engine, because a turn runs the Act stage and
+    the Act stage commits, pushes, and opens a pull request.
+
+    :param args: The parsed arguments.
+    :param settings: The resolved settings.
+    :param targets: The loaded target library.
+    :param records: The record store.
+    :param blobs: The blob store.
+    :param test_models: Every role answers with a test model.
+    :raises ForgeError: The forge is configured wrongly.
+    :raises GitError: The mirror or the worktree root is unusable.
+    :raises JiraError: Jira is configured and the credential is absent.
+    :raises UnreachableRolesError: A configured role has no credential.
+    :returns: The engine.
+    """
+    registry = _registry(args, settings)
+    return CycleEngine(
+        settings=settings,
+        registry=registry,
+        targets=targets,
+        root=args.root if args.root is not None else Path.cwd(),
+        records=records,
+        blobs=blobs,
+        executor=_executor(args, settings, registry, records, blobs, test_models=test_models),
+        git=None if args.no_git else WorkspaceManager.from_settings(settings),
+        forge=None if args.dry_run else forge_for(settings),
+        feedback=_feedback(args, settings, records),
+        use_cache=not args.no_cache,
+        test_models=test_models,
+    )
 
 
 def _stores(args: argparse.Namespace, settings: Settings) -> tuple[RecordStore, BlobStore]:
@@ -394,6 +443,8 @@ def _executor(
     args: argparse.Namespace,
     settings: Settings,
     registry: ModelRegistry,
+    records: RecordStore,
+    blobs: BlobStore,
     *,
     test_models: bool,
 ) -> ActExecutor | None:
@@ -402,9 +453,15 @@ def _executor(
     The caller passes the registry the engine already holds. One run then builds one role
     table, so :func:`~sodbreak.cli.common.refuse_unreachable_roles` runs once.
 
+    The two stores become the conversation store, so the run saves its message history and
+    ``sodbreak cycle say`` can re-open it. A run with no ``--store`` saves to the memory
+    stores, which one process can still read inside one command.
+
     :param args: The parsed arguments.
     :param settings: The resolved settings.
     :param registry: The role to model mapping.
+    :param records: Where the conversation records go.
+    :param blobs: Where the conversation entries go.
     :param test_models: Every role answers with a test model.
     :returns: The executor, or None to skip the Act stage.
     """
@@ -418,6 +475,7 @@ def _executor(
         registry,
         dry_run=choice == "dry-run",
         deny_unanswered=False,
+        conversations=ConversationStores(records, blobs),
     )
 
 
@@ -533,6 +591,56 @@ def _print_scores(card: Scorecard) -> None:
         )
     print()
     print(f"mean score {card.mean_score():.1f} across {len(card.scores)} targets")
+
+
+# --- say ---------------------------------------------------------------------------------
+
+
+def _say(args: argparse.Namespace, settings: Settings) -> int:
+    """Run one more Act turn on a stored cycle, from what a person said.
+
+    The turn reads the configured stores rather than the memory ones. A conversation needs
+    the conversation the last run saved, and only the configured store holds it.
+
+    :param args: The parsed arguments.
+    :param settings: The resolved settings.
+    :returns: A process exit code.
+    """
+    try:
+        targets = load_registry(args.library if args.library is not None else settings.targets_root)
+    except TargetFileError as exc:
+        print(f"target library error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    test_models = args.models == TEST_MODELS
+    records, blobs = record_store(settings), blob_store(settings)
+    try:
+        engine = _engine(args, settings, targets, records, blobs, test_models=test_models)
+    except (ForgeError, GitError, JiraError, UnreachableRolesError) as exc:
+        print(f"cycle setup error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    if engine.executor is None:
+        print("say needs an executor, so --executor none cannot run a turn.", file=sys.stderr)
+        return EXIT_USAGE
+
+    cycle = engine.load_cycle(args.cycle)
+    if cycle is None:
+        print(f"no cycle {args.cycle!r} in the store.", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        work_item = _work_item(args, settings, cycle)
+        result = asyncio.run(
+            engine.continue_act(cycle, instruction=args.message, work_item=work_item)
+        )
+    except (ForgeError, GitError, JiraError) as exc:
+        print(f"cycle error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    if args.output_format == "json":
+        print(result.cycle.model_dump_json(indent=2))
+    else:
+        _print_cycle(result)
+    return EXIT_OK
 
 
 # --- show --------------------------------------------------------------------------------

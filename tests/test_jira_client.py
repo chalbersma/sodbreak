@@ -15,6 +15,7 @@ part an upgrade of the library would break.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -36,9 +37,12 @@ from sodbreak.jira.client import (
     plain_text,
     raise_for_status,
 )
+from sodbreak.jira.groom import TicketDraft
+from sodbreak.jira.queries import epic_queue
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import BinaryIO
 
 CLOUD_URL = "https://acme.atlassian.net"
 DC_URL = "https://jira.example.invalid"
@@ -79,9 +83,16 @@ class FakeApi:
         self.pages = list(pages or [])
         self.issues: dict[str, Any] = {}
         self.comments: dict[str, list[dict[str, Any]]] = {}
+        self.created: list[dict[str, Any]] = []
+        self.create_raises: Exception | None = None
+        self.next_issue_number = 400
         self.added: list[tuple[str, str]] = []
+        self.edited: list[tuple[str, str, str, bool]] = []
+        self.attached: list[tuple[str, str, bytes]] = []
+        self.removed: list[str] = []
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.next_comment_id = 100
+        self.next_attachment_id = 900
 
     def _page(self) -> Any:
         """Return the next scripted search answer.
@@ -134,6 +145,35 @@ class FakeApi:
         self.calls.append(("issue", {"key": key, "fields": fields}))
         return self.issues.get(key, {})
 
+    def issue_create(self, fields: dict) -> Any:
+        """Record a created issue, and answer with its new key.
+
+        The fake also stores the issue under that key, so the read back inside
+        :meth:`~sodbreak.jira.client.JiraClient.create_issue` finds it.
+
+        :param fields: The field mapping the client sent.
+        :raises Exception: :attr:`create_raises` holds one, so a test can refuse a create.
+        :returns: The created issue object.
+        """
+        self.created.append(dict(fields))
+        if self.create_raises is not None:
+            raise self.create_raises
+        self.next_issue_number += 1
+        project = fields.get("project", {}).get("key", "SOD")
+        key = f"{project}-{self.next_issue_number}"
+        self.issues[key] = {
+            "key": key,
+            "fields": {
+                "summary": fields.get("summary", ""),
+                "description": fields.get("description", ""),
+                "issuetype": fields.get("issuetype", {}),
+                "labels": list(fields.get("labels", [])),
+                "parent": fields.get("parent", {}),
+                "status": {"name": "To Do", "statusCategory": {"key": "new"}},
+            },
+        }
+        return {"key": key, "id": str(self.next_issue_number)}
+
     def issue_add_comment(self, issue_key: str, comment: str) -> Any:
         """Record a posted comment.
 
@@ -147,6 +187,29 @@ class FakeApi:
         self.comments.setdefault(issue_key, []).append(made)
         return made
 
+    def issue_edit_comment(
+        self,
+        issue_key: str,
+        comment_id: str,
+        comment: str,
+        visibility: dict[str, Any] | None = None,
+        notify_users: bool = True,  # a positional boolean, because the library declares one
+    ) -> Any:
+        """Record a replaced comment.
+
+        :param issue_key: The issue key.
+        :param comment_id: The comment to replace.
+        :param comment: The new comment text.
+        :param visibility: The visibility block, which this project never sends.
+        :param notify_users: Whether to email the watchers.
+        :returns: The comment object.
+        """
+        self.edited.append((issue_key, comment_id, comment, notify_users))
+        for held in self.comments.get(issue_key, []):
+            if held.get("id") == comment_id:
+                held["body"] = comment
+        return {"id": comment_id, "body": comment}
+
     def issue_get_comments(self, issue_id: str) -> Any:
         """Answer a comment read.
 
@@ -155,6 +218,29 @@ class FakeApi:
         """
         self.calls.append(("issue_get_comments", {"key": issue_id}))
         return {"comments": self.comments.get(issue_id, [])}
+
+    def add_attachment_object(
+        self, issue_key: str, attachment: BinaryIO, filename: str | None = None
+    ) -> Any:
+        """Record an uploaded file, and read the handle the way Jira would.
+
+        :param issue_key: The issue key.
+        :param attachment: The open handle.
+        :param filename: The name Jira shows.
+        :returns: A one item list, which is the shape Jira answers with.
+        """
+        self.attached.append((issue_key, filename or "", attachment.read()))
+        self.next_attachment_id += 1
+        return [{"id": str(self.next_attachment_id), "filename": filename}]
+
+    def remove_attachment(self, attachment_id: str) -> Any:
+        """Record a deleted file.
+
+        :param attachment_id: The attachment to delete.
+        :returns: Nothing, which is what Jira answers with.
+        """
+        self.removed.append(attachment_id)
+        return None
 
 
 class RecordingAdapter(BaseAdapter):
@@ -208,15 +294,15 @@ class RecordingAdapter(BaseAdapter):
 def a_client(api: FakeApi, *, cloud: bool = False, **changes: Any) -> JiraClient:
     """Build a client wired to a fake API.
 
-    The query carries a value, because :meth:`JiraClient.search` refuses an empty one. An
-    empty query matches every issue in the instance, so the refusal is the point.
+    The epic carries a value, because :meth:`JiraClient.search` refuses an empty one. With no
+    epic sodbreak can compose no query at all, so the refusal is the point.
 
     :param api: The fake API.
     :param cloud: Which product to act like.
     :param changes: Other constructor values.
     :returns: The client.
     """
-    changes.setdefault("_jql", "project = SOD")
+    changes.setdefault("_epic", "SOD-1")
     return JiraClient(
         url=CLOUD_URL if cloud else DC_URL,
         token=SecretStr("not-a-real-token"),
@@ -224,6 +310,39 @@ def a_client(api: FakeApi, *, cloud: bool = False, **changes: Any) -> JiraClient
         api=api,
         **changes,
     )
+
+
+def a_draft(**changes: Any) -> TicketDraft:
+    """Build one complete framework issue draft.
+
+    :param changes: Field values that replace the defaults.
+    :returns: The draft.
+    """
+    values: dict[str, Any] = {
+        "target_id": "demo-logging",
+        "project_key": "SOD",
+        "parent": "SOD-1",
+        "issue_type": "Task",
+        "summary": "Raise the logging target",
+        "description": "The council scored it at level 2.",
+        "labels": ("sbstandard:demo-logging",),
+    }
+    values.update(changes)
+    return TicketDraft(**values)
+
+
+def a_rejection(body: str, *, status: int = 400) -> requests.Response:
+    """Build the response Jira sends when it refuses a create.
+
+    :param body: The response body.
+    :param status: The status code.
+    :returns: The response.
+    """
+    response = requests.Response()
+    response.status_code = status
+    # requests offers no public setter for the body, and the client reads response.text.
+    response._content = body.encode()
+    return response
 
 
 class TestWhichProduct:
@@ -358,6 +477,104 @@ class TestMappingAnIssue:
         assert client.browse_url("SOD-1") == ""
 
 
+class TestTheCreateTime:
+    """The start delay runs from this one field, so every shape Jira sends must parse.
+
+    Jira writes an offset with no colon on Data Center, and some Cloud routes write a bare
+    ``Z``. :func:`datetime.datetime.fromisoformat` reads both on this Python, so the client
+    needs no hand written parser. These tests hold that claim rather than assuming it.
+
+    An unreadable value gives ``None``, which the fail open rule then covers. Jira always
+    sets ``created``, so an absent value means a client problem rather than a new issue, and
+    a parse bug that froze the whole queue would be the worse failure.
+    """
+
+    def test_the_search_asks_jira_for_it(self) -> None:
+        """A field the search never asks for never arrives, however well the mapping reads."""
+        assert "created" in FIELDS
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (
+                "2026-12-27T14:46:48.000-0800",
+                dt.datetime(2026, 12, 27, 14, 46, 48, tzinfo=dt.timezone(-dt.timedelta(hours=8))),
+            ),
+            ("2026-12-27T14:46:48.000+0000", dt.datetime(2026, 12, 27, 14, 46, 48, tzinfo=dt.UTC)),
+            ("2026-12-27T22:46:48.000Z", dt.datetime(2026, 12, 27, 22, 46, 48, tzinfo=dt.UTC)),
+        ],
+    )
+    def test_a_real_jira_timestamp_parses(self, raw: str, expected: dt.datetime) -> None:
+        item = a_client(FakeApi()).work_item(an_issue(created=raw))
+        assert item.jira_created_at == expected
+
+    def test_the_offset_survives_the_parse(self) -> None:
+        """A naive value would compare wrongly against a zone aware clock."""
+        item = a_client(FakeApi()).work_item(an_issue(created="2026-12-27T14:46:48.000-0800"))
+        assert item.jira_created_at is not None
+        assert item.jira_created_at.tzinfo is not None
+
+    @pytest.mark.parametrize("raw", ["", "   ", "yesterday", None, 42])
+    def test_an_unreadable_value_gives_none_rather_than_a_raise(self, raw: object) -> None:
+        item = a_client(FakeApi()).work_item(an_issue(created=raw))
+        assert item.jira_created_at is None
+
+    def test_an_absent_key_gives_none(self) -> None:
+        """Every item already in a store carries no create time, and each claims at once."""
+        assert a_client(FakeApi()).work_item(an_issue()).jira_created_at is None
+
+
+class TestTheParent:
+    """A reader confirms an issue came from the right epic, so the parent key arrives."""
+
+    def test_the_search_asks_jira_for_it(self) -> None:
+        assert "parent" in FIELDS
+
+    def test_the_key_arrives_rather_than_the_name(self) -> None:
+        """A parent carries both, and the key is the one that identifies the epic."""
+        parent = {"key": "SOD-1", "fields": {"summary": "Agent work"}}
+        assert a_client(FakeApi()).work_item(an_issue(parent=parent)).parent_key == "SOD-1"
+
+    @pytest.mark.parametrize("raw", [None, "SOD-1", 42, {}])
+    def test_an_unreadable_parent_is_empty_rather_than_an_error(self, raw: object) -> None:
+        """An issue outside any epic is still an issue, and ``--jql`` returns one."""
+        assert a_client(FakeApi()).work_item(an_issue(parent=raw)).parent_key == ""
+
+    def test_an_absent_key_is_empty(self) -> None:
+        assert a_client(FakeApi()).work_item(an_issue()).parent_key == ""
+
+
+class TestTheResolutionTime:
+    """The refile window measures from this, so it must mean what its name says.
+
+    An open issue carries no resolution date, and the field stays ``None``. The groom reads
+    the Jira update time instead on an issue that closed with no resolution recorded. That
+    fallback belongs to the groom, which knows the issue is closed. A mapping that filled
+    the field from ``updated`` would report every open issue as resolved.
+    """
+
+    def test_the_search_asks_jira_for_both(self) -> None:
+        assert "resolutiondate" in FIELDS
+        assert "updated" in FIELDS
+
+    def test_the_resolution_date_arrives(self) -> None:
+        item = a_client(FakeApi()).work_item(an_issue(resolutiondate="2026-12-27T22:46:48.000Z"))
+        assert item.resolved_at == dt.datetime(2026, 12, 27, 22, 46, 48, tzinfo=dt.UTC)
+
+    def test_the_update_time_arrives_too(self) -> None:
+        """The groom falls back to it, so the mapping has to carry it."""
+        item = a_client(FakeApi()).work_item(an_issue(updated="2026-12-20T10:00:00.000Z"))
+        assert item.jira_updated_at == dt.datetime(2026, 12, 20, 10, 0, 0, tzinfo=dt.UTC)
+
+    def test_an_open_issue_reports_no_resolution(self) -> None:
+        """This is the claim the class exists for."""
+        item = a_client(FakeApi()).work_item(
+            an_issue(resolutiondate=None, updated="2026-12-20T10:00:00.000Z")
+        )
+        assert item.resolved_at is None
+        assert item.jira_updated_at is not None
+
+
 class TestPagingADataCenterSearch:
     """Data Center pages with an offset and a total."""
 
@@ -407,36 +624,46 @@ class TestPagingADataCenterSearch:
         with pytest.raises(JiraError, match="no object"):
             a_client(api).work_items()
 
-    def test_an_empty_query_is_refused(self) -> None:
-        """An empty JQL matches every issue in the instance, so it never reaches Jira.
+    def test_no_epic_is_refused(self) -> None:
+        """With no epic sodbreak can compose no query, so nothing reaches Jira.
 
-        The tracked configuration file leaves the query blank on purpose, because the query
-        names a board and a workflow. So this refusal is the normal state of a fresh
-        checkout rather than a rare mistake.
+        The tracked configuration file leaves the epic blank on purpose, because the epic
+        names a board. So this refusal is the normal state of a fresh checkout rather than a
+        rare mistake.
         """
         api = FakeApi([{"issues": [], "total": 0}])
         with pytest.raises(JiraError, match=r"config/sodbreak\.local\.toml"):
-            a_client(api, _jql="").work_items()
+            a_client(api, _epic="").work_items()
         assert api.calls == []
 
-    def test_the_empty_query_error_names_the_variable(self) -> None:
+    def test_the_missing_epic_error_names_the_variable(self) -> None:
         api = FakeApi([{"issues": [], "total": 0}])
-        with pytest.raises(JiraError, match="SODBREAK_JIRA_JQL"):
-            a_client(api, _jql="").work_items()
+        with pytest.raises(JiraError, match="SODBREAK_JIRA_EPIC"):
+            a_client(api, _epic="").work_items()
 
-    def test_an_explicit_query_beats_an_empty_default(self) -> None:
-        """``sodbreak worker --jql`` must still run with no configured query."""
+    def test_an_explicit_query_beats_a_missing_epic(self) -> None:
+        """``sodbreak worker --jql`` must still run with no configured epic."""
         api = FakeApi([{"issues": [an_issue("SOD-1")], "total": 1}])
-        client = a_client(api, _jql="")
+        client = a_client(api, _epic="")
         assert [item.key for item in client.work_items("project = SOD")] == ["SOD-1"]
 
-    def test_the_configured_query_is_the_default(self, no_config_file: Path) -> None:
+    def test_the_composed_query_is_the_default(self, no_config_file: Path) -> None:
         api = FakeApi([{"issues": [], "total": 0}])
         settings = load_settings(
-            None, jira={"url": DC_URL, "jql": "project = SOD"}, jira_token="not-a-real-token"
+            None,
+            jira={"url": DC_URL, "project_key": "SOD", "epic": "SOD-1"},
+            jira_token="not-a-real-token",
         )
         JiraClient.from_settings(settings, api=api).work_items()
-        assert api.calls[0][1]["jql"] == "project = SOD"
+        assert api.calls[0][1]["jql"] == epic_queue("SOD-1")
+
+    def test_the_epic_reaches_the_client(self, no_config_file: Path) -> None:
+        settings = load_settings(
+            None,
+            jira={"url": DC_URL, "project_key": "SOD", "epic": "SOD-1"},
+            jira_token="not-a-real-token",
+        )
+        assert JiraClient.from_settings(settings, api=FakeApi()).epic == "SOD-1"
 
 
 class TestPagingACloudSearch:
@@ -476,6 +703,105 @@ class TestReadingOneIssue:
             a_client(FakeApi()).get_issue("SOD-9")
 
 
+class TestCreatingAnIssue:
+    """The one irreversible call. :mod:`sodbreak.jira.groom` composes what it sends."""
+
+    def test_the_draft_becomes_the_field_mapping(self) -> None:
+        api = FakeApi()
+        a_client(api).create_issue(a_draft())
+        assert api.created == [
+            {
+                "project": {"key": "SOD"},
+                "summary": "Raise the logging target",
+                "description": "The council scored it at level 2.",
+                "issuetype": {"name": "Task"},
+                "labels": ["sbstandard:demo-logging"],
+                "parent": {"key": "SOD-1"},
+            }
+        ]
+
+    def test_the_issue_is_read_back(self) -> None:
+        """Read the status, the create time, and the category back.
+
+        Jira fills all three and the queue reads all three, so the answer to the create is
+        not enough on its own.
+        """
+        api = FakeApi()
+        item = a_client(api).create_issue(a_draft())
+        assert item.key == "SOD-401"
+        assert item.labels == ["sbstandard:demo-logging"]
+        assert item.parent_key == "SOD-1"
+        assert item.status_category == "new"
+        assert item.is_finished() is False
+
+    @pytest.mark.parametrize("absent", ["project_key", "parent", "issue_type"])
+    def test_an_incomplete_draft_files_nothing(self, absent: str) -> None:
+        """An issue of the wrong type is worse than no issue, so an empty value refuses."""
+        api = FakeApi()
+        with pytest.raises(JiraError, match="file no framework issue"):
+            a_client(api).create_issue(a_draft(**{absent: ""}))
+        assert api.created == []
+
+    def test_a_rejection_reads_in_full(self) -> None:
+        """Keep the whole rejection body.
+
+        A project with mandatory fields names every one of them, and that list is exactly
+        what a person has to read. :data:`MAX_DETAIL` must not reach this body.
+        """
+        named = ", ".join(f"field {number} is mandatory" for number in range(40))
+        body = f"Jira refused the create. {named}"
+        assert len(body) > MAX_DETAIL
+        api = FakeApi()
+        api.create_raises = requests.HTTPError(response=a_rejection(body))
+        with pytest.raises(JiraError) as caught:
+            a_client(api).create_issue(a_draft())
+        assert body in str(caught.value)
+        assert "400" in str(caught.value)
+
+    def test_an_unreachable_site_says_so(self) -> None:
+        api = FakeApi()
+        api.create_raises = requests.ConnectionError("no route to host")
+        with pytest.raises(JiraError, match=DC_URL):
+            a_client(api).create_issue(a_draft())
+
+    def test_an_answer_with_no_key_raises(self) -> None:
+        """Say where to look.
+
+        Something was filed and sodbreak cannot say what, so the message names the label
+        rather than letting the next pass file a second one.
+        """
+
+        class Keyless(FakeApi):
+            def issue_create(self, fields: dict) -> Any:
+                self.created.append(dict(fields))
+                return {"id": "10001"}
+
+        with pytest.raises(JiraError, match="sbstandard:demo-logging"):
+            a_client(Keyless()).create_issue(a_draft())
+
+    def test_the_issue_types_are_unknown_without_the_call(self) -> None:
+        """``get_issue_types`` is absent from the Protocol, so a fake may not offer it."""
+        assert "no get_issue_types" in a_client(FakeApi()).issue_type_names()
+
+    def test_the_issue_types_name_what_the_board_allows(self) -> None:
+        """A refused create names what sodbreak sent, so the log names the alternatives."""
+
+        class Typed(FakeApi):
+            def get_issue_types(self) -> Any:
+                return [{"name": "Task"}, {"name": "Bug"}, {"name": "Task"}]
+
+        assert a_client(Typed()).issue_type_names() == "Bug, Task"
+
+    def test_a_failing_issue_type_read_never_raises(self) -> None:
+        """A second failure here would hide the one it was called to explain."""
+
+        class Broken(FakeApi):
+            def get_issue_types(self) -> Any:
+                raise RuntimeError("the types call failed too")
+
+        assert "also failed" in a_client(Broken()).issue_type_names()
+
+
 class TestComments:
     """The question queue writes a comment and reads the answers back."""
 
@@ -497,6 +823,33 @@ class TestComments:
                 return "created"
 
         assert a_client(Odd()).add_comment("SOD-1", "a question") == ""
+
+    def test_an_edit_replaces_the_body(self) -> None:
+        api = FakeApi()
+        posted = a_client(api).add_comment("SOD-1", "first draft")
+        assert a_client(api).edit_comment("SOD-1", posted, "second draft") is True
+        assert api.comments["SOD-1"][0]["body"] == "second draft"
+
+    def test_an_edit_stays_quiet_by_default(self) -> None:
+        """The weekly summary comment gets edited once per cycle.
+
+        A notifying edit would email every watcher each time, which turns a useful comment
+        into a reason to mute the issue.
+        """
+        api = FakeApi()
+        a_client(api).edit_comment("SOD-1", "101", "a summary")
+        assert api.edited[0][3] is False
+
+    def test_an_edit_can_notify_when_asked(self) -> None:
+        api = FakeApi()
+        a_client(api).edit_comment("SOD-1", "101", "a summary", notify=True)
+        assert api.edited[0][3] is True
+
+    def test_an_empty_edit_is_refused(self) -> None:
+        api = FakeApi()
+        with pytest.raises(JiraError, match="needs a body"):
+            a_client(api).edit_comment("SOD-1", "101", "   ")
+        assert api.edited == []
 
     def test_the_comments_come_back(self) -> None:
         api = FakeApi()
@@ -539,6 +892,54 @@ class TestComments:
 
     def test_an_absent_author_is_empty(self) -> None:
         assert JiraClient.comment_author({"body": "x"}) == ""
+
+
+class TestAttachments:
+    """The summary comment embeds a chart by name, so the upload has to control the name."""
+
+    def test_a_file_uploads_and_returns_its_id(self) -> None:
+        api = FakeApi()
+        assert a_client(api).attach("SOD-1", "chart.png", b"png-bytes") == "901"
+        assert api.attached == [("SOD-1", "chart.png", b"png-bytes")]
+
+    def test_the_name_reaches_jira(self) -> None:
+        """A path based upload would name the file after the scratch file instead.
+
+        The comment embeds the image by name, so a scratch name breaks the image.
+        """
+        api = FakeApi()
+        a_client(api).attach("SOD-1", "sodbreak-SOD-1-2026-W52-3.png", b"x")
+        assert api.attached[0][1] == "sodbreak-SOD-1-2026-W52-3.png"
+
+    def test_an_empty_file_is_refused(self) -> None:
+        """A zero byte attachment renders as a broken image in the comment."""
+        api = FakeApi()
+        with pytest.raises(JiraError, match="needs content"):
+            a_client(api).attach("SOD-1", "chart.png", b"")
+        assert api.attached == []
+
+    def test_an_unreadable_answer_still_counts_as_uploaded(self) -> None:
+        class Odd(FakeApi):
+            def add_attachment_object(
+                self, issue_key: str, attachment: BinaryIO, filename: str | None = None
+            ) -> Any:
+                return "created"
+
+        assert a_client(Odd()).attach("SOD-1", "chart.png", b"x") == ""
+
+    def test_an_empty_list_answer_reads_as_no_id(self) -> None:
+        class Odd(FakeApi):
+            def add_attachment_object(
+                self, issue_key: str, attachment: BinaryIO, filename: str | None = None
+            ) -> Any:
+                return []
+
+        assert a_client(Odd()).attach("SOD-1", "chart.png", b"x") == ""
+
+    def test_a_removal_reaches_jira(self) -> None:
+        api = FakeApi()
+        a_client(api).remove_attachment("901")
+        assert api.removed == ["901"]
 
 
 class TestBuildingTheApiObject:
@@ -774,6 +1175,34 @@ class TestAFailingTransport:
         with pytest.raises(JiraAuthError):
             client.comments("SOD-1")
 
+    def test_a_deleted_comment_reads_as_false(self) -> None:
+        """A person may delete the weekly summary comment at any time.
+
+        The caller then posts a new one, so this one failure returns rather than raises.
+        """
+        client = self._client(404, {"errorMessages": ["Comment does not exist"]})
+        assert client.edit_comment("SOD-1", "101", "a summary") is False
+
+    def test_a_refused_edit_still_raises(self) -> None:
+        client = self._client(401, {"message": "Unauthorized"})
+        with pytest.raises(JiraAuthError):
+            client.edit_comment("SOD-1", "101", "a summary")
+
+    def test_a_refused_upload_raises(self) -> None:
+        client = self._client(403, {"message": "Attachments are disabled"})
+        with pytest.raises(JiraAuthError):
+            client.attach("SOD-1", "chart.png", b"png-bytes")
+
+    def test_a_missing_attachment_removes_quietly(self) -> None:
+        """A file already gone is the wanted state, so the removal reports success."""
+        client = self._client(404, {"errorMessages": ["Attachment does not exist"]})
+        assert client.remove_attachment("901") is None
+
+    def test_a_refused_removal_raises(self) -> None:
+        client = self._client(401, {"message": "Unauthorized"})
+        with pytest.raises(JiraAuthError):
+            client.remove_attachment("901")
+
     def test_a_server_failure_stays_the_base_error(self) -> None:
         client = self._client(500, {"message": "boom"})
         with pytest.raises(JiraError) as caught:
@@ -791,5 +1220,15 @@ class TestTheProtocol:
         """An upgrade that renames a method must fail here rather than inside a cycle."""
         from atlassian import Jira
 
-        for name in ("jql", "enhanced_jql", "issue", "issue_add_comment", "issue_get_comments"):
+        for name in (
+            "jql",
+            "enhanced_jql",
+            "issue",
+            "issue_create",
+            "issue_add_comment",
+            "issue_edit_comment",
+            "issue_get_comments",
+            "add_attachment_object",
+            "remove_attachment",
+        ):
             assert callable(getattr(Jira, name, None)), name

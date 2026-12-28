@@ -36,6 +36,11 @@ The agent never pushes
     :func:`~sodbreak.forges.base.guard_branch` first. The default branch is refused by
     name. An approval prompt is a prompt. This is a boundary.
 
+    A push carries no force unless the caller asks for one, and only
+    :meth:`WorkspaceManager.discard_branch` gives a caller a reason to ask. A forced push
+    sends ``--force-with-lease`` rather than ``--force``, so a commit a person pushed after
+    the last fetch stops the push rather than disappearing.
+
 Platform code commits, so the trailers are guaranteed
     :func:`commit_message` builds the message, and :meth:`WorkspaceManager.commit` writes
     it. A model that wrote its own message would get the format right most of the time,
@@ -50,6 +55,7 @@ Platform code commits, so the trailers are guaranteed
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
@@ -90,6 +96,8 @@ __all__ = [
     "repo_url_for",
     "run_git",
 ]
+
+LOGGER = logging.getLogger(__name__)
 
 #: The harness writes its scratch files here, inside the working directory. The manager
 #: excludes it, so the agent cannot commit platform scratch by accident.
@@ -172,17 +180,38 @@ class Commit(BaseModel):
     def trailer(self, name: str) -> str | None:
         """Read one commit message trailer.
 
-        ``Advances``, ``Plan-Step``, and ``Jira`` are the three the loop writes. Reading
-        them back is how a cycle record joins up with a diff a person is looking at.
+        ``Advances``, ``Plan-Step``, and ``Jira`` each appear once, so one value answers
+        for them. Reading them back is how a cycle record joins up with a diff a person is
+        looking at.
+
+        ``Co-authored-by`` can appear twice, because a plan and a run can come from two
+        models. Use :meth:`trailers` for that one. This method returns the last value and
+        hides the rest.
 
         :param name: The trailer name, without the colon.
-        :returns: The value, or None when the message carries no such trailer.
+        :returns: The last value, or None when the message carries no such trailer.
         """
         prefix = f"{name}:"
         for line in reversed(self.body.splitlines()):
             if line.startswith(prefix):
                 return line[len(prefix) :].strip()
         return None
+
+    def trailers(self, name: str) -> list[str]:
+        """Read every value one trailer name carries.
+
+        ``Co-authored-by`` is the reason this exists. The Plan stage and the Act stage can
+        run two different models, and each one earns its own line.
+
+        :param name: The trailer name, without the colon.
+        :returns: Every value, in message order. An absent trailer returns an empty list.
+        """
+        prefix = f"{name}:"
+        return [
+            line[len(prefix) :].strip()
+            for line in self.body.splitlines()
+            if line.startswith(prefix)
+        ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,13 +279,14 @@ def commit_message(
     targets: Sequence[str] = (),
     step_ids: Sequence[str] = (),
     work_item_key: str = "",
+    co_authors: Sequence[str] = (),
 ) -> str:
     """Build one conventional commit message, with the trace in the trailers.
 
     The format is required rather than suggested. A reviewer who reads a diff finds the
-    plan step that asked for it, the target it advances, and the issue that paid for it.
-    That is only true when every commit carries the same three trailers, so platform code
-    builds the message instead of the model.
+    plan step that asked for it, the target it advances, the issue that paid for it, and
+    the model that wrote it. That is only true when every commit carries the same
+    trailers, so platform code builds the message instead of the model.
 
     ::
 
@@ -265,12 +295,19 @@ def commit_message(
         Advances: api-authn-authz, owasp-a01-access-control
         Plan-Step: step-3, step-4
         Jira: SOD-412
+        Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+        Co-authored-by: deepseek-v3 <noreply@fireworks.ai>
+
+    This function writes the ``Co-authored-by`` values it receives and reads none of them.
+    :func:`sodbreak.llm.authors.authors_for` builds them, and it drops a repeat. So two
+    stages that ran one model get one line here.
 
     :param subject: The conventional commit subject line.
     :param body: The explanation, as one or more paragraphs.
     :param targets: The target ids this commit advances.
     :param step_ids: The plan steps this commit carries out.
     :param work_item_key: The Jira issue key.
+    :param co_authors: One ``name <address>`` value per model that wrote the change.
     :raises GitError: The subject is empty.
     :returns: The message, with no trailing newline.
     """
@@ -287,6 +324,7 @@ def commit_message(
         trailers.append(f"Plan-Step: {', '.join(step_ids)}")
     if work_item_key:
         trailers.append(f"Jira: {work_item_key}")
+    trailers.extend(f"Co-authored-by: {author}" for author in co_authors if author.strip())
     if trailers:
         blocks.append("\n".join(trailers))
     return "\n\n".join(blocks)
@@ -493,17 +531,25 @@ class WorkspaceManager:
         """
         return self.worktree_root / self.ref.mirror_name().removesuffix(".git") / name
 
+    def _ref_exists(self, ref: str) -> bool:
+        """Report whether the mirror holds one ref.
+
+        :param ref: The full ref name, such as ``refs/heads/sodbreak/SOD-412``.
+        :returns: True when the ref exists.
+        """
+        try:
+            self._git("show-ref", "--verify", "--quiet", ref)
+        except GitError:
+            return False
+        return True
+
     def _branch_exists(self, branch: str) -> bool:
         """Report whether the mirror already holds one local branch.
 
         :param branch: The branch name.
         :returns: True when the ref exists.
         """
-        try:
-            self._git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
-        except GitError:
-            return False
-        return True
+        return self._ref_exists(f"refs/heads/{branch}")
 
     def add(self, name: str, branch: str) -> Workspace:
         """Create the working tree for one issue, on its work branch.
@@ -576,6 +622,91 @@ class WorkspaceManager:
             lines.append(SCRATCH_DIR)
             exclude.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return exclude
+
+    def refresh_branch(self, workspace: Workspace) -> str | None:
+        """Move the work branch forward to the commit origin holds.
+
+        This exists for one case. A person clones the repository, checks the work branch
+        out, fixes what the agent could not, and pushes. The mirror fetches that commit
+        into ``refs/remotes/origin/``, and nothing moves ``refs/heads/`` onto it. So the
+        next cycle starts from the old commit and the pushed fix stays invisible. A later
+        push then fails as a non fast forward, because an ordinary push carries no force.
+
+        This moves the branch forward. :meth:`discard_branch` throws it away instead.
+
+        The reset is hard, so it discards every uncommitted edit in the working tree. That
+        is the promise rather than a side effect. The caller asked for the commit origin
+        holds, and a half merged tree is not that commit. So
+        :func:`~sodbreak.forges.base.guard_branch` runs first, exactly as it does in
+        :meth:`commit` and :meth:`push`.
+
+        The clean drops the ``-x`` on purpose. :meth:`exclude_scratch` wrote
+        :data:`SCRATCH_DIR` into ``info/exclude``, and a plain ``clean -fd`` leaves an
+        ignored path alone. So the harness scratch directory survives the refresh.
+
+        :param workspace: The workspace holding the branch.
+        :raises ProtectedBranchError: The branch is the default branch or misses the prefix.
+        :raises GitError: git refused the reset or the clean.
+        :returns: The new short sha, or ``None`` when origin holds no such branch.
+        """
+        branch = guard_branch(workspace.branch, self.ref)
+        self.ensure_mirror()
+        ref = f"refs/remotes/origin/{branch}"
+        if not self._ref_exists(ref):
+            LOGGER.info(
+                "origin holds no branch %s, so the worktree at %s keeps what it has",
+                branch,
+                workspace.path,
+            )
+            return None
+        run_git(["reset", "--hard", ref], cwd=workspace.path)
+        run_git(["clean", "-fd"], cwd=workspace.path)
+        sha = run_git(["rev-parse", "--short", "HEAD"], cwd=workspace.path)
+        LOGGER.info("the branch %s now reads %s, which is what origin holds", branch, sha)
+        return sha
+
+    def discard_branch(self, workspace: Workspace) -> str:
+        """Throw the work branch away and start it again from the default branch.
+
+        This is the opposite of :meth:`refresh_branch`, and it exists for the opposite
+        case. A cycle can leave a branch worse than it found it. A half applied plan step,
+        an abandoned refactor, or three commits that solve the wrong problem all land on
+        the work branch, and every later cycle builds on them. The refresh cannot help,
+        because it moves the branch forward onto what origin holds for that same branch.
+        A person needs the branch thrown away instead.
+
+        So this resets onto :meth:`base_ref`, which is the most recent commit of the origin
+        default branch. :meth:`commits` reads ``base_ref()..HEAD``, so the branch then
+        correctly reports no commits and the next cycle starts clean.
+
+        The reset is hard, so it discards every commit on the branch and every uncommitted
+        edit in the working tree. That is the promise rather than a side effect.
+        :func:`~sodbreak.forges.base.guard_branch` runs first, so the default branch is
+        still refused by name.
+
+        The clean drops the ``-x`` for the same reason :meth:`refresh_branch` does, so the
+        harness scratch directory survives.
+
+        The next push rewinds the branch behind the commit origin holds, so it is a non
+        fast forward. See :meth:`push` and its lease.
+
+        :param workspace: The workspace holding the branch.
+        :raises ProtectedBranchError: The branch is the default branch or misses the prefix.
+        :raises GitError: git refused the reset or the clean.
+        :returns: The new short sha, which is the default branch tip.
+        """
+        branch = guard_branch(workspace.branch, self.ref)
+        self.ensure_mirror()
+        run_git(["reset", "--hard", self.base_ref()], cwd=workspace.path)
+        run_git(["clean", "-fd"], cwd=workspace.path)
+        sha = run_git(["rev-parse", "--short", "HEAD"], cwd=workspace.path)
+        LOGGER.info(
+            "the branch %s now reads %s, which is the tip of %s",
+            branch,
+            sha,
+            self.ref.default_branch,
+        )
+        return sha
 
     def remove(self, workspace: Workspace) -> None:
         """Remove one working tree and leave the branch alone.
@@ -666,24 +797,57 @@ class WorkspaceManager:
             raise GitError(f"the branch {workspace.branch} holds no commit")
         return Commit(sha=sha, subject=subject, body=body.strip("\n"))
 
-    def push(self, workspace: Workspace) -> str:
+    def _origin_sha(self, branch: str) -> str | None:
+        """Read the commit origin held for one branch when the mirror last fetched.
+
+        :param branch: The branch name.
+        :returns: The full sha, or ``None`` when origin holds no such branch.
+        """
+        ref = f"refs/remotes/origin/{branch}"
+        if not self._ref_exists(ref):
+            return None
+        return self._git("rev-parse", ref)
+
+    def push(self, workspace: Workspace, *, force: bool = False) -> str:
         """Push the work branch.
 
         This runs in platform code, not in the agent's shell, and that is the point. The
         harness lists ``git push`` among the commands it asks about, and an ask is a
         prompt rather than a boundary.
 
+        A normal push carries no force, so git refuses a non fast forward. That is the
+        right default, and every cycle except one uses it.
+
+        :meth:`discard_branch` rewinds the branch behind the commit origin holds, so the
+        push after a discard is a non fast forward and git refuses it. ``force`` covers
+        that one case, and it sends a lease rather than a bare force::
+
+            --force-with-lease=refs/heads/<branch>:<the sha origin held at the last fetch>
+
+        So the push lands only while origin still holds the commit the operator chose to
+        discard. A person who pushed a fix to that branch meanwhile wins the race, the push
+        fails, and the cycle reports the refusal rather than destroying their work.
+
+        A branch origin does not hold yet needs no lease, because the push creates it. So
+        ``force`` falls back to a plain push in that case rather than inventing a sha.
+
         :param workspace: The workspace holding the branch.
+        :param force: Send the lease, because the branch was discarded.
         :raises ProtectedBranchError: The branch is the default branch.
+        :raises GitError: git refused the push, which includes a lost lease.
         :returns: The branch that was pushed.
         """
         branch = guard_branch(workspace.branch, self.ref)
-        self._git(
-            "push",
-            "origin",
-            f"refs/heads/{branch}:refs/heads/{branch}",
-            cwd=workspace.path,
-        )
+        arguments = ["push"]
+        if force:
+            held = self._origin_sha(branch)
+            if held is None:
+                LOGGER.info("origin holds no branch %s, so this push needs no lease", branch)
+            else:
+                arguments.append(f"--force-with-lease=refs/heads/{branch}:{held}")
+                LOGGER.info("the push of %s carries a lease on %s", branch, held)
+        arguments += ["origin", f"refs/heads/{branch}:refs/heads/{branch}"]
+        self._git(*arguments, cwd=workspace.path)
         return branch
 
     def commits(self, workspace: Workspace) -> list[Commit]:

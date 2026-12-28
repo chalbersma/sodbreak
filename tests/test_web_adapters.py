@@ -23,6 +23,7 @@ import marshmallow as ma
 import pytest
 from pydantic import BaseModel
 
+from sodbreak.jira.groom import TicketDraft
 from sodbreak.models.council import (
     Aggregator,
     Ballot,
@@ -34,7 +35,7 @@ from sodbreak.models.council import (
     TranscriptEventType,
     Verdict,
 )
-from sodbreak.models.cycle import Cycle, StageRecord
+from sodbreak.models.cycle import ActUnverified, Cycle, StageRecord
 from sodbreak.models.plan import Plan, PlanStep
 from sodbreak.models.score import (
     ComplianceStatus,
@@ -48,7 +49,13 @@ from sodbreak.models.score import (
 )
 from sodbreak.models.target import EvidenceSpec, Target
 from sodbreak.models.usage import Usage
-from sodbreak.models.work import Lease, Question, WorkItem
+from sodbreak.models.work import (
+    FrameworkTicket,
+    Lease,
+    Question,
+    TicketState,
+    WorkItem,
+)
 from sodbreak.web.api.adapters import SCHEMA_MODELS, dump, dump_many, load
 from sodbreak.web.api.schemas import (
     BandSchema,
@@ -147,12 +154,46 @@ INSTANCES: dict[type[BaseModel], BaseModel] = {
     ),
     PlanStep: make_plan().steps[1],
     Plan: make_plan(),
-    StageRecord: make_stages()[0].model_copy(update={"error": "nothing went wrong"}),
+    StageRecord: make_stages()[0].model_copy(
+        update={
+            "error": "nothing went wrong",
+            "token_limit": 2_000_000,
+            "unverified": ActUnverified(attempts=2, failed_commands=["make lint"]),
+            "conversation_id": "conv-1",
+        },
+    ),
     Cycle: make_cycle(stages=make_stages()),
     Lease: Lease(owner="worker-1", acquired_at=_NOW, expires_at=_NOW + dt.timedelta(hours=1)),
-    WorkItem: make_work_item(),
+    # A running item carries no resolution, so the fixture sets one here rather than in the
+    # shared builder. This class asks whether every field round trips, not whether the
+    # combination is one a real queue produces.
+    WorkItem: make_work_item().model_copy(
+        update={"token_multiplier": 2.0, "resolved_at": _NOW, "status_category": "indeterminate"},
+    ),
+    TicketDraft: TicketDraft(
+        target_id="demo-one",
+        project_key="ABC",
+        parent="ABC-12",
+        issue_type="Task",
+        summary="Raise demo-one from level 2 to level 4",
+        description="The council scored it at level 2.",
+        labels=("sbstandard:demo-one",),
+    ),
+    FrameworkTicket: FrameworkTicket(
+        project_id="sodbreak",
+        target_id="demo-one",
+        state=TicketState.FILED,
+        issue_key="ABC-401",
+        issue_url="https://jira.example.invalid/browse/ABC-401",
+        summary="Raise demo-one from level 2 to level 4",
+        requested_by="a person",
+        closed_at=_NOW,
+        error="the project refused the issue type",
+        created_at=_NOW,
+        updated_at=_NOW,
+    ),
     Question: make_question(options=["yes", "no"], answer="yes").model_copy(
-        update={"jira_comment_id": "10042"},
+        update={"jira_comment_id": "10042", "tool_call_id": "call-1"},
     ),
 }
 

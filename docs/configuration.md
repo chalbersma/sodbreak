@@ -112,7 +112,7 @@ one renders as `null`, so an operator can tell them apart without seeing either.
 ## Private values
 
 A private value is not a credential, and it still must stay out of a public repository. The
-Jira site names an employer. The JQL query names a board and a workflow. The forge
+Jira site names an employer. The project key and the epic name a board. The forge
 coordinates name a repository. None of these is a secret, and all of them leak.
 
 So seven keys stay empty in the tracked file.
@@ -121,7 +121,7 @@ So seven keys stay empty in the tracked file.
 | --- | --- |
 | `jira.url` | `SODBREAK_JIRA_URL` |
 | `jira.project_key` | `SODBREAK_JIRA_PROJECT_KEY` |
-| `jira.jql` | `SODBREAK_JIRA_JQL` |
+| `jira.epic` | `SODBREAK_JIRA_EPIC` |
 | `forge.base_url` | `SODBREAK_FORGE_BASE_URL` |
 | `forge.org` | `SODBREAK_FORGE_ORG` |
 | `forge.repo` | `SODBREAK_FORGE_REPO` |
@@ -134,8 +134,7 @@ $ cp config/sodbreak.local.toml.example config/sodbreak.local.toml
 $ $EDITOR config/sodbreak.local.toml
 ```
 
-A variable beats that file, so a deployment needs no file at all. Prefer the file for the JQL
-query, because a long query with quotes and spaces reads better there than in a shell export.
+A variable beats that file, so a deployment needs no file at all.
 
 :::{note}
 The settings denylist cannot cover these keys. `jira.url` is an ordinary string that the
@@ -145,32 +144,108 @@ only, and these fields have to read from a file too. So the guard is a test inst
 that git ignores every `local` path the loader reads.
 :::
 
-An empty `jira.url` stops the queue before any request. An empty `jira.jql` does the same, and
-that refusal matters: an empty query matches every issue in the instance. Both messages name
-the file and the variable that fix them.
+An empty `jira.url` stops the queue before any request. An empty `jira.epic` does the same,
+because sodbreak can compose no query without it. Both messages name the file and the
+variable that fix them.
 
-### What to put in `jira.jql`
+### What to put in `jira.epic`
 
-The query is the whole gate on what the agent touches. `WorkQueue.refresh` writes every issue
-the query matches into the store, and `next_item` claims the first one with no live lease.
-Nothing filters a second time. So a broad query hands the agent your whole board.
-
-Write it against a state a person sets on purpose.
+The epic is the whole gate on what the agent touches. `WorkQueue.refresh` writes every issue
+the composed query matches into the store, and `next_item` claims the first one with no live
+lease. Nothing filters a second time.
 
 ```toml
 [jira]
-jql = "project = ABC AND status = 'Ready for Agent' ORDER BY priority DESC, created ASC"
+project_key = "ABC"
+epic = "ABC-12"
 ```
 
-Three rules keep it safe.
+sodbreak composes one query from that pair.
 
-1. Name one project. `project = ABC` bounds the blast radius to one board.
-2. Name a deliberate state. A status, a label such as `agent-ready`, or an assignee all work.
-   Use one a human has to set. A query over `status = Open` claims everything.
-3. Order it. The queue takes the first free match, so `ORDER BY` is the priority rule.
+```text
+parent = "ABC-12" AND statusCategory != Done ORDER BY priority DESC, created ASC
+```
 
-Start the query narrower than you think you want. One label on one issue proves the loop
-before the board does.
+So queueing an issue means moving it under the epic, and taking it back means moving it out.
+A person needs no JQL at all.
+
+Three parts carry a decision.
+
+1. **`parent`** names the epic. One project owns one epic, so the epic bounds the blast
+   radius the way a project key used to.
+2. **`statusCategory != Done`** answers whether anyone still expects work on the issue. Every
+   Jira project maps every status into one of three built-in categories. A person can rename
+   a status and cannot rename a category. A `resolution IS EMPTY` test has a hole, because a
+   workflow can close an issue without setting a resolution, and that issue then stays in the
+   queue forever.
+3. **`ORDER BY`** is the priority rule. The queue takes the first free match.
+
+The epic must belong to `project_key`. A mismatched pair fails at startup, because it would
+otherwise return an empty queue that reads like a quiet board.
+
+Start with an epic that holds one issue. One issue proves the loop before the board does.
+
+:::{admonition} `parent` is not universal JQL
+:class: warning
+
+A company-managed Jira Cloud project from before the issue hierarchy change, and many Data
+Center versions, spell the epic as `"Epic Link"` or `cf[10014]`. On those boards the composed
+query fails with `Field 'parent' does not exist`. Run `sodbreak worker --jql` with a hand
+written query there.
+:::
+
+### The issues sodbreak files itself
+
+A failing maturity target gets its own Jira issue, labelled `sbstandard:<target-id>`. That
+issue then joins the same queue as any other, so the planner serves one source per cycle. See
+[Jira](jira.md).
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `jira.framework_type` | `""` | The issue type a framework issue takes, such as `Task`. |
+| `jira.auto_file_framework` | `false` | Let the worker file one with no person asking. |
+| `jira.max_framework_issues` | `3` | How many stay open in the epic at once, at most. |
+| `jira.refile_after_days` | `180` | How long a closed one blocks a replacement. |
+
+An empty `jira.framework_type` files nothing. An issue of the wrong type is worse than no
+issue, because the board rejects it and the reason reaches nobody. Read
+`sodbreak work groom --dry-run` before you set `auto_file_framework`.
+
+`refile_after_days` of `0` stops the worker from refiling on its own at all. The button on the
+target page always files, whatever the window says, so a person is informed rather than
+blocked.
+
+### What to put in `jira.start_delay_seconds`
+
+How long a new issue waits before a worker takes it. The default is `21600`, which is six
+hours.
+
+```toml
+[jira]
+start_delay_seconds = 21600
+```
+
+A person writes an issue, then keeps editing it. The acceptance criteria usually arrive last.
+This wait keeps a cycle from planning against half an issue.
+
+The clock runs from the time Jira created the issue, which Jira sets once and never moves. So
+an edit does not extend the wait.
+
+| Value | What happens |
+| --- | --- |
+| `21600` | A new issue waits six hours. This is the default. |
+| `0` | Every issue is claimable at once. The feature is off. |
+| `900` | A new issue waits fifteen minutes. |
+
+A person starts one issue early from the web UI, from `POST /api/v1/work/<issue_key>/start`,
+or from `sodbreak work start ABC-412`. That override sets a stored flag on one issue, and it
+changes nothing for the next issue.
+
+An issue with no recorded create time is claimable at once. See
+{doc}`the start delay <loop>` for why this fails open rather than closed.
+
+Note that `sodbreak cycle run --work-item ABC-412` never waits, whatever this setting reads.
+It takes the issue straight from Jira and skips the queue.
 
 ### What to put in `jira.project_key`
 
@@ -366,7 +441,20 @@ swaps the whole mix. This is what makes a sweep cheap to run.
 "councilor.contrarian" = "anthropic:claude-sonnet-5"
 "planner.deep" = "anthropic:claude-opus-5-5"
 "actor" = "anthropic:claude-opus-5-5"
+"repairer" = "anthropic:claude-sonnet-5"
+"summarizer" = "fireworks:llama-v3p3-70b-instruct"
 ```
+
+`repairer` and `summarizer` are the two optional roles. Remove either key and the work runs
+on `actor`, so a deployment that never configured them still gets both features.
+
+`repairer` runs the [repair pass](act.md#a-failed-check-gets-one-repair-pass), which fixes a
+check the Act run broke. Point it at a different model when a cheaper or a more careful one
+fixes a lint error better than the model that wrote the change.
+
+`summarizer` writes one paragraph per delivered cycle, for [the weekly Jira
+comment](jira.md#the-weekly-executive-summary). It reads what the cycle already wrote and it
+runs no tool, so a small model suits it.
 
 pydantic-ai resolves the prefix itself. `anthropic:` reaches Claude. `fireworks:` reaches
 Fireworks AI. `litellm:` reaches a self hosted LiteLLM gateway over HTTP, and it needs no
@@ -529,6 +617,95 @@ so the quorum cannot hide a real problem. An exempt target counts as passing, wh
 the exempt state is for.
 
 Demotion is a proposal too, never automatic.
+
+## Budget
+
+A cycle shares one token ceiling and one dollar ceiling. Each agent run gets its own
+ceilings on top of those.
+
+```toml
+[budget]
+max_cycle_tokens = 6000000   # the whole cycle, across every stage
+max_cycle_usd = 25.0         # the whole cycle, across every stage
+max_act_runs = 3             # how many times Act may retry
+turn_tokens = 2000000        # one Act turn a person asked for
+act_request_limit = 200      # one Act run, model requests
+act_tool_calls_limit = 400   # one Act run, tool calls
+act_run_usd = 5.0            # one Act run, dollars
+repair_run_usd = 1.0         # one repair pass, dollars. 0.0 turns the pass off
+repair_request_limit = 40    # one repair pass, model requests
+repair_tool_calls_limit = 60 # one repair pass, tool calls
+summary_run_usd = 0.10       # one summary paragraph, dollars. 0.0 turns the call off
+summary_request_limit = 4    # one summary paragraph, model requests
+```
+
+`max_cycle_tokens` is the value to watch. Act reads files and runs commands, and every
+result stays in the message history for every later request. So the token count grows with
+the square of the work rather than with the work. One observed run spent 1.95 million tokens
+across 33 requests, which is about 59,000 input tokens per request, and it stopped with two
+plan steps of five finished.
+
+The cycle ceiling and the run ceilings do not overlap. `CycleBudget.act_limits` passes the
+smaller of the per run ceiling and what the cycle has left. So Plan and Improve consumption
+shrinks the ceiling Act gets. See [the budget section](loop.md#the-budget-in-two-layers) for
+how a stage records what it was allowed, and how a retry raises it for one cycle.
+
+`turn_tokens` is the one ceiling a person's turn reads instead of `max_cycle_tokens`. A cycle
+that used its whole token ceiling would otherwise refuse every turn, so a run that stopped
+mid plan could never be told to continue. Nothing starts a turn except a person, so this
+ceiling bounds one deliberate ask rather than an unattended loop. See [a turn gets its own
+token allowance](act.md#a-turn-gets-its-own-token-allowance).
+
+### The repair pass
+
+The three `repair_*` values bound the [repair
+pass](act.md#a-failed-check-gets-one-repair-pass), which runs after an Act run fails the
+repository's checks. They sit apart from the `act_*` values because the task is different.
+The repair agent reads a short prompt and fixes one check. The Act agent reads a repository
+and runs a plan. So the defaults are much smaller.
+
+These read no cycle remainder, which is deliberate. Every token limited Act run ends
+unverified, because the final request answers with no tools and no check can run after it. So
+the cycle that most wants a repair pass is the one with nothing left, and a remainder would
+refuse it. The pass stays bounded three ways instead. `repair_run_usd` caps the dollars, the
+two limits cap the requests and the tool calls, and the pass runs once per Act run.
+
+`repair_run_usd = 0.0` turns the pass off. That is why this one field accepts zero where
+`act_run_usd` does not. A non-positive `act_run_usd` is a stopped cycle rather than a cheap
+run, so the loader refuses it.
+
+## The weekly summary
+
+A delivered cycle adds itself to one comment per ISO week on its Jira issue. Four settings
+bound it, and [the Jira page](jira.md#the-weekly-executive-summary) says what it writes.
+
+```toml
+[jira]
+comment_summary = true
+summary_timezone = "America/Los_Angeles"
+
+[budget]
+summary_run_usd = 0.10
+summary_request_limit = 4
+```
+
+`comment_summary = false` is the off switch for the whole feature. Nothing is stored and
+nothing is posted.
+
+`summary_timezone` names the zone that groups the days inside one comment, and that picks
+the ISO week a cycle lands in. **This is the only display zone in the project.** Every stored
+time is UTC and stays UTC. A cycle that finishes at 18:30 Pacific is already the next day in
+UTC, so a UTC heading would file half a week's work under the wrong date. Any IANA name
+works, such as `UTC`, `Europe/Berlin`, or `Asia/Kolkata`. A name this system cannot resolve
+fails at startup rather than on the first finished cycle.
+
+The two `[budget]` values bound one paragraph. They are the smallest ceilings in the project,
+because the summarizer reads a short prompt, runs no tool, and answers with under 80 words.
+No tool call limit appears here, because a model with no tools cannot run away through one.
+
+`summary_run_usd = 0.0` turns the model call off. The comment still goes out, with the commit
+subject in place of the paragraph. That matches `repair_run_usd`, and for the same reason.
+The feature degrades rather than stopping.
 
 ## AWS endpoints
 

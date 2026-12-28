@@ -1,7 +1,7 @@
 # Targets and the golden set
 
 A target is one markdown file. It says what good means for one concern. The shipped library
-holds 31 of them, and a project may supply its own directory instead.
+holds 41 of them, and a project may supply its own directory instead.
 
 This page covers two file formats. A target file, which a council reads. A golden case file,
 which measures the council.
@@ -76,14 +76,17 @@ nothing, and it would do so quietly.
 A target declares the maturity at which it starts to apply. A project declares the maturity
 it holds. A target is active when its own value is at or below the project value.
 
-The ladder is the cost control. At maturity 1 five targets are active, so an early cycle is
-cheap. At maturity 10 all 31 run.
+The ladder is the cost control. At maturity 1 eight targets are active, so an early cycle is
+cheap. At maturity 10 all 41 run.
 
 | Band | Maturity | What it covers |
 | --- | --- | --- |
 | Hygiene | 1 to 3 | PEP 20, secrets, pinned dependencies, a green build, a clean docs build. |
 | Correctness | 4 to 7 | Typing, access control, cryptography, injection, agent limits. |
 | Operations | 8 to 10 | Central logging, a runbook, a service level objective. |
+
+Ten of the 41 ask for a named `make` target. Those ten are the checks the Act stage runs
+before it commits. [Opinions](opinions.md) reads them as one ladder and says why.
 
 Raising maturity never removes a target. The promotion rule relies on that, and a test
 asserts it.
@@ -121,6 +124,22 @@ $ sodbreak targets validate
 `validate` earns its place in CI. It reports every bad file in one run, and it exits non zero
 when it finds one. That turns the library into a checked artifact rather than a folder of
 prose. `--format json` suits a script, and `--library` points at another directory.
+
+## A failing target gets its own Jira issue
+
+A cycle runs only when the queue hands the worker an issue, so the maturity framework needs a
+way to ask for one. sodbreak drafts an issue for every target that scores below
+`project.pass_level`, and a person files it.
+
+Open `/targets/<target-id>` to read the draft. The page shows the project, the epic, the
+issue type, the `sbstandard:` label, the summary, and the whole description. No model wrote
+any of it, so the text on the page is the text Jira gets. Press **File this issue** and the
+worker files it on its next idle poll.
+
+`sodbreak work groom --dry-run` prints the same drafts from a terminal and writes nothing.
+
+[The Jira page](jira.md#how-a-framework-issue-gets-filed) covers the cap, the refile window,
+and what a rejection looks like.
 
 ## A golden case file
 

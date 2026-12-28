@@ -37,7 +37,14 @@ from sodbreak.jira.client import JiraError
 from sodbreak.loop.engine import CycleResult
 from sodbreak.loop.stages import CycleState
 from sodbreak.models.council import Citation, Verdict
-from sodbreak.models.cycle import Cycle, CycleStatus, Stage, StageRecord, StageStatus
+from sodbreak.models.cycle import (
+    CONTINUE_LABEL,
+    Cycle,
+    CycleStatus,
+    Stage,
+    StageRecord,
+    StageStatus,
+)
 from sodbreak.models.plan import Plan, PlanStep
 from sodbreak.models.score import (
     ComplianceStatus,
@@ -51,7 +58,14 @@ from sodbreak.models.usage import Usage
 from sodbreak.models.work import WorkItem
 from sodbreak.sarif import SARIF_VERSION
 from sodbreak.storage.base import Record, RecordKind
-from sodbreak.storage.keys import META, cycle_key, stage_key, stage_prefix, verdict_key
+from sodbreak.storage.keys import (
+    META,
+    cycle_key,
+    plan_key,
+    stage_key,
+    stage_prefix,
+    verdict_key,
+)
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
 from test_targets_loader import write_target
 
@@ -177,6 +191,25 @@ def seed_verdicts(
                 data=verdict.model_dump(mode="json"),
             )
         )
+
+
+def seed_plan(records: MemoryRecordStore, cycle_id: str = CYCLE_ID) -> Plan:
+    """Write one plan holding one step, so a turn has something to carry out.
+
+    A ``TestModel`` meta council writes no step, and the Act stage skips an empty plan. So
+    a test that wants the Act stage to run has to supply the plan itself.
+
+    :param records: The store the command will read.
+    :param cycle_id: The cycle the plan belongs to.
+    :returns: The plan that was written.
+    """
+    plan = Plan(
+        cycle_id=cycle_id,
+        steps=[PlanStep(id="step-1", intent="Add a login decorator.", target_ids=[TARGET_ID])],
+    )
+    pk, sk = plan_key(cycle_id)
+    records.put(Record(pk=pk, sk=sk, kind=RecordKind.PLAN, data=plan.model_dump(mode="json")))
+    return plan
 
 
 @pytest.fixture
@@ -331,6 +364,29 @@ class TestTheUsageErrors:
         code, _, err = run(capsys, "show", "--cycle", CYCLE_ID, "--format", "sarif")
         assert code == EXIT_USAGE
         assert "belongs to the report action" in err
+
+    def test_say_without_a_cycle_id_is_refused(
+        self, no_config_file: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """A turn continues one stored run, so there is nothing to guess from."""
+        code, _, err = run(capsys, "say", "--message", "fix the lint error")
+        assert code == EXIT_USAGE
+        assert "needs --cycle" in err
+
+    def test_say_without_a_message_is_refused(
+        self, no_config_file: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, _, err = run(capsys, "say", "--cycle", CYCLE_ID)
+        assert code == EXIT_USAGE
+        assert "needs --message" in err
+
+    def test_a_blank_message_is_refused(
+        self, no_config_file: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """An empty instruction would run the plan again and charge for it."""
+        code, _, err = run(capsys, "say", "--cycle", CYCLE_ID, "--message", "   ")
+        assert code == EXIT_USAGE
+        assert "needs --message" in err
 
     def test_a_bad_library_names_the_file(
         self, no_config_file: Path, capsys: pytest.CaptureFixture[str]
@@ -690,32 +746,45 @@ class TestTheExecutorChoice:
         """
         args, settings = resolved("--dry-run")
         registry = cycle_cmd._registry(args, settings)
-        executor = cycle_cmd._executor(args, settings, registry, test_models=False)
+        executor = cycle_cmd._executor(
+            args, settings, registry, MemoryRecordStore(), MemoryBlobStore(), test_models=False
+        )
         assert isinstance(executor, DryRunExecutor)
 
     def test_auto_with_test_models_calls_no_model(self, no_config_file: Path) -> None:
         args, settings = resolved("--models", "test")
         registry = cycle_cmd._registry(args, settings)
-        executor = cycle_cmd._executor(args, settings, registry, test_models=True)
+        executor = cycle_cmd._executor(
+            args, settings, registry, MemoryRecordStore(), MemoryBlobStore(), test_models=True
+        )
         assert isinstance(executor, DryRunExecutor)
 
     def test_none_skips_the_stage(self, no_config_file: Path) -> None:
         args, settings = resolved("--executor", "none", "--models", "test")
         registry = cycle_cmd._registry(args, settings)
-        assert cycle_cmd._executor(args, settings, registry, test_models=True) is None
+        assert (
+            cycle_cmd._executor(
+                args, settings, registry, MemoryRecordStore(), MemoryBlobStore(), test_models=True
+            )
+            is None
+        )
 
     def test_harness_is_chosen_on_request(self, no_config_file: Path) -> None:
         """An explicit choice beats the two flags, which is what a real run needs."""
         args, settings = resolved("--executor", "harness", "--models", "test", "--dry-run")
         registry = cycle_cmd._registry(args, settings)
-        executor = cycle_cmd._executor(args, settings, registry, test_models=True)
+        executor = cycle_cmd._executor(
+            args, settings, registry, MemoryRecordStore(), MemoryBlobStore(), test_models=True
+        )
         assert isinstance(executor, HarnessExecutor)
 
     def test_the_interactive_path_defers_an_approval_request(self, no_config_file: Path) -> None:
         """A person drives this command, so a question can wait. The worker refuses one."""
         args, settings = resolved("--executor", "harness", "--models", "test")
         registry = cycle_cmd._registry(args, settings)
-        executor = cycle_cmd._executor(args, settings, registry, test_models=True)
+        executor = cycle_cmd._executor(
+            args, settings, registry, MemoryRecordStore(), MemoryBlobStore(), test_models=True
+        )
         assert isinstance(executor, HarnessExecutor)
         assert executor.deny_unanswered is False
 
@@ -879,6 +948,213 @@ class TestThePrintedPage:
         cycle_cmd._print_cycle(self.result(stages=[record]))
         out = capsys.readouterr().out
         assert "error: the evidence pack is empty" in out
+
+
+class TestSay:
+    """``say`` runs one more Act turn on a stored cycle, from what a person said.
+
+    The turn reads the configured stores rather than the memory ones, because only the
+    configured store holds the conversation the last run saved. So every test here passes
+    ``--store`` and relies on the patched factories.
+    """
+
+    def first_run(
+        self, library: Path, tree: Path, capsys: pytest.CaptureFixture[str]
+    ) -> tuple[int, str]:
+        """Run one whole cycle, so there is something to continue.
+
+        :param library: The one target library.
+        :param tree: The tree to score.
+        :param capsys: The pytest output capture.
+        :returns: The exit code and the cycle id.
+        """
+        code, out, _ = run(
+            capsys,
+            "run",
+            "--library",
+            str(library),
+            "--root",
+            str(tree),
+            "--models",
+            "test",
+            "--dry-run",
+            "--no-git",
+            "--store",
+        )
+        return code, printed_cycle_id(out)
+
+    def turn(
+        self,
+        cycle_id: str,
+        library: Path,
+        tree: Path,
+        capsys: pytest.CaptureFixture[str],
+        *extra: str,
+    ) -> tuple[int, str, str]:
+        """Run one conversational turn on a stored cycle.
+
+        :param cycle_id: The cycle to continue.
+        :param library: The one target library.
+        :param tree: The tree the turn reads.
+        :param capsys: The pytest output capture.
+        :param extra: Anything else to pass.
+        :returns: The exit code, the standard output, and the standard error text.
+        """
+        return run(
+            capsys,
+            "say",
+            "--cycle",
+            cycle_id,
+            "--message",
+            "fix the lint error",
+            "--library",
+            str(library),
+            "--root",
+            str(tree),
+            "--models",
+            "test",
+            "--dry-run",
+            "--no-git",
+            "--store",
+            *extra,
+        )
+
+    def test_an_unknown_cycle_is_refused(
+        self,
+        library: Path,
+        tree: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A typo must cost nothing, so the lookup comes before the turn."""
+        code, _, err = self.turn("cy-absent", library, tree, capsys)
+        assert code == EXIT_USAGE
+        assert "no cycle 'cy-absent'" in err
+
+    def test_no_executor_is_refused(
+        self,
+        library: Path,
+        tree: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """``--executor none`` skips Act, and a turn is an Act run and nothing else."""
+        _, cycle_id = self.first_run(library, tree, capsys)
+        code, _, err = self.turn(cycle_id, library, tree, capsys, "--executor", "none")
+        assert code == EXIT_USAGE
+        assert "say needs an executor" in err
+
+    def test_a_bad_library_names_the_file(
+        self,
+        no_config_file: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The turn scores nothing, and it still reads the library to build the prompt."""
+        broken = no_config_file / "broken"
+        broken.mkdir()
+        (broken / "bad.md").write_text("---\nid: bad\n---\nNo rubric.\n", encoding="utf-8")
+        code, _, err = run(
+            capsys,
+            "say",
+            "--cycle",
+            CYCLE_ID,
+            "--message",
+            "fix the lint error",
+            "--library",
+            str(broken),
+            "--models",
+            "test",
+            "--store",
+        )
+        assert code == EXIT_USAGE
+        assert "target library error" in err
+
+    def test_the_turn_succeeds(
+        self,
+        library: Path,
+        tree: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _, cycle_id = self.first_run(library, tree, capsys)
+        code, out, _ = self.turn(cycle_id, library, tree, capsys)
+        assert code == EXIT_OK
+        assert cycle_id in out
+
+    def test_the_turn_appends_one_act_record(
+        self,
+        library: Path,
+        tree: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A turn that wrote over the Act record would lose half of the audit trail."""
+        records, _ = stores
+        _, cycle_id = self.first_run(library, tree, capsys)
+        pk, _ = cycle_key(cycle_id)
+        before = len(records.query(pk, sk_prefix=stage_prefix()))
+        self.turn(cycle_id, library, tree, capsys)
+        after = records.query(pk, sk_prefix=stage_prefix())
+        assert len(after) == before + 1
+        assert after[-1].data["stage"] == str(Stage.ACT)
+
+    def test_the_turn_runs_act_alone(
+        self,
+        library: Path,
+        tree: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Scoring again would cost a council and tell the person nothing new."""
+        records, _ = stores
+        _, cycle_id = self.first_run(library, tree, capsys)
+        self.turn(cycle_id, library, tree, capsys)
+        pk, _ = cycle_key(cycle_id)
+        stages = [row.data["stage"] for row in records.query(pk, sk_prefix=stage_prefix())]
+        assert stages == ["improve", "plan", "act", "observe", "act"]
+
+    def test_the_turn_reads_the_stored_plan_back(
+        self,
+        library: Path,
+        tree: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Without the plan the Act stage skips, so the turn would answer nothing."""
+        records, _ = stores
+        _, cycle_id = self.first_run(library, tree, capsys)
+        seed_plan(records, cycle_id)
+        _, out, _ = self.turn(cycle_id, library, tree, capsys)
+        assert "plan       1 steps" in out
+        assert "1/1 steps" in out
+
+    def test_the_turn_labels_its_own_transcript(
+        self,
+        library: Path,
+        tree: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """A shared label would replace the Act transcript with the turn's one."""
+        records, blobs = stores
+        _, cycle_id = self.first_run(library, tree, capsys)
+        seed_plan(records, cycle_id)
+        _, out, _ = self.turn(cycle_id, library, tree, capsys)
+        assert f"{CONTINUE_LABEL}1: " in out
+        assert blobs.list_keys(f"transcripts/{cycle_id}/{cycle_id}-act-c1")
+
+    def test_the_json_format_prints_the_cycle_model(
+        self,
+        library: Path,
+        tree: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _, cycle_id = self.first_run(library, tree, capsys)
+        _, out, _ = self.turn(cycle_id, library, tree, capsys, "--format", "json")
+        payload = json.loads(out[out.index("{") :])
+        assert payload["id"] == cycle_id
 
 
 class TestShow:

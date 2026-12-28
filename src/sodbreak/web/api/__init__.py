@@ -9,10 +9,12 @@ and the two human decisions, answering a question and confirming a maturity chan
 through the HTML forms in :mod:`sodbreak.web.views`. flask-wtf protects those with a CSRF
 token, which an API client cannot carry.
 
-One write is the exception. ``POST /work/<issue_key>/requeue`` returns a failed issue to
-the queue, and :func:`register_api` exempts the work blueprint from CSRF so an API client
-can reach it. :mod:`sodbreak.web.api.work` states what that exemption costs and what bounds
-it today. The route needs authentication, and ``possible_todo.md`` records the work.
+Two writes are the exception, and both sit on one blueprint.
+``POST /work/<issue_key>/requeue`` returns a failed issue to the queue.
+``POST /work/<issue_key>/start`` drops the start delay on a held issue.
+:func:`register_api` exempts the work blueprint from CSRF so an API client can reach them.
+:mod:`sodbreak.web.api.work` states what that exemption costs and what bounds it today. Both
+routes need authentication, and ``possible_todo.md`` records the work.
 
 :func:`register_api` registers each blueprint under the configured prefix. The blueprints
 carry no prefix of their own, so ``web.api_prefix`` stays one setting rather than a string
@@ -53,8 +55,8 @@ BLUEPRINT_MODULES: tuple[str, ...] = (
 )
 
 #: The modules that hold a write, and that therefore need a CSRF exemption. Keep this
-#: tuple as short as the API allows. Every name here is a route a person reaches with no
-#: token, so a reader of this file can count the open writes in one line.
+#: tuple as short as the API allows. Every name here holds routes a person reaches with no
+#: token, so a reader of this file can count the open modules in one line.
 CSRF_EXEMPT: tuple[str, ...] = ("work",)
 
 
