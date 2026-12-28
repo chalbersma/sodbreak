@@ -43,6 +43,9 @@ EXPECTED = (
     "plan.nomination",
     "plan.revision",
     "plan.revision.no-others",
+    "plan.scope.framework",
+    "plan.scope.ticket",
+    "plan.scope.ticket.no-targets",
     "verdict",
     "verdict.previous",
 )

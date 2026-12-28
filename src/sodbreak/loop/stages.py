@@ -56,7 +56,7 @@ from pydantic_ai import DeferredToolResults, ToolApproved, ToolDenied
 
 from sodbreak.act.protocol import ACTOR_ROLE, ActError, ActRequest
 from sodbreak.councils.assessment import Assessor
-from sodbreak.councils.meta import MetaCouncil, PlanningInput
+from sodbreak.councils.meta import MetaCouncil, PlanningInput, WorkSource
 from sodbreak.forges.base import ForgeError, PullRequestRequest
 from sodbreak.forges.workspace import GitError, commit_message
 from sodbreak.llm.authors import authors_for
@@ -655,16 +655,24 @@ class PlanStage:
     async def run(self, ctx: StageContext) -> StageOutcome:
         """Plan the next piece of work.
 
-        A cycle with every target passing and no Jira issue has nothing to plan, so the
-        stage skips rather than asking a council to invent work.
+        A framework cycle with every target passing has nothing to plan, so the stage skips
+        rather than asking a council to invent work. A ticket cycle never skips, because an
+        issue is work by definition.
 
         :param ctx: Everything the stage needs.
         :returns: What the engine records.
         """
         inputs = self.inputs(ctx)
-        if not inputs.failing() and ctx.work_item is None:
+        if inputs.source() is WorkSource.FRAMEWORK and not inputs.failing():
             return StageOutcome.skipped(
                 "every active target passes and no issue supplied work, so there is nothing to plan"
+            )
+        unknown = inputs.unknown_slugs()
+        if unknown:
+            LOGGER.warning(
+                "work item carries an sbstandard label for a target this project does not "
+                "hold, so the label is ignored",
+                extra={"work_item": ctx.work_item.key if ctx.work_item else "", "targets": unknown},
             )
         council = MetaCouncil(
             council_id=f"{ctx.cycle.id}-meta",

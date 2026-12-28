@@ -271,6 +271,20 @@ later reader does not read it as an oversight.
 - Note that `WorkspaceManager.head` carries a `# pragma: no cover` on its empty output guard.
   `git rev-parse HEAD` exits non-zero on a repository with no commit, so the error path runs
   first and the empty string branch is unreachable in practice.
+- Retry a failed plan step rather than failing the whole cycle. `max_act_runs` governs the
+  `result.unverified` path alone, so one malformed step still costs a cycle that delivered
+  every other step. That is the second half of the failure that produced the two source
+  split. The split stops a framework step reaching a documentation cycle. It does nothing
+  for a step that is in scope and still impossible. The shape this probably wants: record
+  the failed step id, drop it from the plan, and run the remaining steps, rather than
+  rerunning the whole Act stage.
+- Give the Act prompt its quality guidance on a ticket cycle. `ActStage.request` renders
+  target guidance from the targets the plan steps name, so an untagged ticket cycle names
+  none and the agent reads no statement of what good means. Two things cover it for now. The
+  framework files its own issues, so quality work is scheduled rather than smuggled, and
+  `make lint`, `make test`, and `make docs` still gate every change. The shape this probably
+  wants: render the guidance for every passing target a step touches, as a "do not regress"
+  section rather than a work list.
 
 ## The web UI and the API
 
@@ -391,6 +405,15 @@ Work worth doing, then notes from the phase 6 build.
   today, and `forge_for` raises much later. An enum would refuse it at load time, which is
   where a configuration error belongs. `sodbreak.forges.workspace.GIT_USERNAMES` and the
   `forge_for` dispatch table would then key on one type rather than on two string literals.
+- Read the epic through a custom field on a board that spells it that way. `epic_queue`
+  composes `parent = "<epic>"`. A company managed Jira Cloud project from before the issue
+  hierarchy change, and many Data Center versions, spell the epic as `"Epic Link"` or as
+  `cf[10014]` instead. On those boards the query fails with "Field 'parent' does not exist",
+  and the message names no fix. Two things would cover it. A one row preflight on the first
+  poll, which runs the query with `maxResults=1` and turns that error into a sentence naming
+  `jira.epic` and the alternative spellings. Then a setting such as `jira.epic_field`, which
+  composes the clause from the configured field name. `sodbreak worker --jql` covers such a
+  board today.
 - Move the Jira search to `/rest/api/3/search/jql`. Jira Cloud has deprecated the offset based
   `/search` endpoint, and `atlassian-python-api` still calls it. The Data Center paging path
   sodbreak uses has the longer life of the two, so this is not urgent.

@@ -77,6 +77,9 @@ A dotted name belongs to the type before the dot. `brief.previous` is one block 
 | `nomination` | the election | one vote for president |
 | `verdict` | the elected president | the reasoning and the recommendations |
 | `verdict.previous` | `verdict`, when a verdict exists | the direction ask |
+| `plan.scope.framework` | `plan.draft` and `plan.merge`, with no issue | what the cycle is for |
+| `plan.scope.ticket` | `plan.draft` and `plan.merge`, with an issue | what the cycle is for |
+| `plan.scope.ticket.no-targets` | `plan.scope.ticket`, with no `sbstandard:` label | the empty targets rule |
 | `plan.draft` | round one of the meta council | one plan draft |
 | `plan.revision` | a later meta round | a revised draft |
 | `plan.revision.no-others` | `plan.revision`, when no other draft arrived | the empty case |

@@ -36,7 +36,8 @@ The framework says a target fails
 Both reasons reach the worker as a Jira issue, because the framework files one. The worker
 runs a cycle only when the queue hands it an issue, so framework work used to reach a cycle
 only by riding inside a ticket cycle. The ticket then lost. Filing an issue makes the two
-sources symmetric, and [the cycle loop](loop.md) says what each one allows the planner to do.
+sources symmetric, and [the Plan stage](loop.md#the-plan-stage-serves-one-source) says what
+each one allows the planner to do.
 
 ### The `sbstandard:` label binds an issue to a target
 

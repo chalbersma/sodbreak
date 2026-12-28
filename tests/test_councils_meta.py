@@ -1,9 +1,14 @@
 """Cover the meta council.
 
-Three properties carry more weight than the rest. A revision prompt never names the author
+Four properties carry more weight than the rest. A revision prompt never names the author
 of another draft. Every step id gets rewritten, because a duplicate id would make a commit
-trailer ambiguous. And a target id the library does not hold never reaches a plan step,
-because a commit trailer naming an invented target cannot be traced to a verdict.
+trailer ambiguous. A target id outside the allowed set never reaches a plan step, because a
+commit trailer naming an untraceable target cannot be matched to a verdict.
+
+The fourth is the newest. A cycle serves one source, so a ticket cycle cannot plan framework
+work. :class:`TestTheWorkSource` and ``test_an_untagged_ticket_cannot_plan_framework_work``
+are the regression tests for a cycle that planned a framework step a documentation story
+never asked for.
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ from sodbreak.councils.meta import (
     PlanDraft,
     PlanningInput,
     PlanStepDraft,
+    WorkSource,
     ambition_level,
     draft_labels,
     draft_prompt,
@@ -131,6 +137,16 @@ def step(
         depends_on=depends_on or [],
         risk=risk,
     )
+
+
+def issue(*, labels: list[str] | None = None, key: str = "SOD-412") -> WorkItem:
+    """Build the Jira issue a ticket cycle serves.
+
+    :param labels: The issue labels. An ``sbstandard:`` one binds a target.
+    :param key: The issue key.
+    :returns: The work item.
+    """
+    return WorkItem(key=key, summary="Add the central log sink", labels=labels or [])
 
 
 def inputs(
@@ -367,6 +383,112 @@ class TestThePlanningInput:
         assert inputs().title("target-a") == "Target A"
 
 
+class TestTheWorkSource:
+    """A cycle serves one source, and the source decides what a step may name.
+
+    This is the gate the whole separation rests on. A ticket cycle that could name a
+    framework target is the defect these tests exist to catch.
+    """
+
+    def test_no_work_item_is_a_framework_cycle(self) -> None:
+        assert inputs().source() is WorkSource.FRAMEWORK
+
+    def test_a_work_item_is_a_ticket_cycle(self) -> None:
+        assert inputs(work_item=issue()).source() is WorkSource.TICKET
+
+    def test_a_framework_cycle_may_name_a_failing_target(self) -> None:
+        """The scorecard is the work, so the failing targets are the permitted set."""
+        assert inputs().allowed() == {"target-a"}
+
+    def test_a_framework_cycle_may_not_name_a_passing_target(self) -> None:
+        """A step advances a target. A passing target needs no advancing this cycle."""
+        assert "target-b" not in inputs().allowed()
+
+    def test_an_untagged_ticket_may_name_nothing(self) -> None:
+        """This is the fix. The ticket is the work, and the scorecard is a guardrail."""
+        assert inputs(work_item=issue()).allowed() == set()
+
+    def test_a_labelled_ticket_may_name_the_labelled_target(self) -> None:
+        """A person opts a ticket into framework work with one label."""
+        item = issue(labels=["documentation", "sbstandard:target-a"])
+        assert inputs(work_item=item).allowed() == {"target-a"}
+
+    def test_a_label_may_name_a_passing_target(self) -> None:
+        """The label is an explicit request, so the scorecard does not bound it."""
+        item = issue(labels=["sbstandard:target-b"])
+        assert inputs(work_item=item).allowed() == {"target-b"}
+
+    def test_a_label_for_a_target_this_project_lacks_drops(self) -> None:
+        """A person who misspells a label gets a ticket cycle rather than a crash."""
+        item = issue(labels=["sbstandard:target-z"])
+        assert inputs(work_item=item).allowed() == set()
+        assert inputs(work_item=item).unknown_slugs() == ["target-z"]
+
+    def test_a_framework_cycle_reports_no_unknown_slug(self) -> None:
+        """No issue means no label, so the caller logs nothing."""
+        assert inputs().unknown_slugs() == []
+        assert inputs().labelled() == []
+
+    def test_the_label_prefix_is_the_only_binding(self) -> None:
+        """Every issue carries labels for other reasons."""
+        assert inputs(work_item=issue(labels=["urgent", "target-a"])).labelled() == []
+
+
+class TestTheScope:
+    """The prompt states which source the cycle serves, before anything else."""
+
+    def test_a_framework_cycle_says_to_take_the_lowest_target_first(self) -> None:
+        text = draft_prompt(inputs())
+        assert "This cycle serves the maturity framework." in flat(text)
+        assert "take the lowest target first" in flat(text)
+
+    def test_a_ticket_cycle_carries_the_guardrail_paragraph(self) -> None:
+        """Without it a member reasonably serves the scorecard and the issue at once."""
+        text = flat(draft_prompt(inputs(work_item=issue())))
+        assert "This cycle serves one Jira issue." in text
+        assert "The scorecard below is a guardrail, not a list of work." in text
+
+    def test_the_work_sits_above_the_scorecard(self) -> None:
+        """Order carries weight in a prompt, and the old order put the scorecard first."""
+        text = draft_prompt(inputs(work_item=issue()))
+        assert text.index("## The work") < text.index("## The scorecard")
+
+    def test_the_scope_leads_the_prompt(self) -> None:
+        assert draft_prompt(inputs()).startswith("## What this cycle is for")
+
+    def test_a_ticket_cycle_reads_the_scorecard_for_context_only(self) -> None:
+        """The heading is the one a member skims, so the heading has to say it."""
+        assert "## The scorecard, for context only" in draft_prompt(inputs(work_item=issue()))
+
+    def test_a_framework_cycle_reads_the_scorecard_as_the_work(self) -> None:
+        assert "## The scorecard, for context only" not in draft_prompt(inputs())
+
+    def test_an_untagged_ticket_gets_no_empty_target_list(self) -> None:
+        """An empty list reads as a formatting bug, and invites a model to invent a target."""
+        text = flat(draft_prompt(inputs(work_item=issue())))
+        assert "Name targets from this list only" not in text
+        assert "Leave the targets field of every step empty." in text
+
+    def test_a_labelled_ticket_gets_the_list_and_not_the_empty_rule(self) -> None:
+        item = issue(labels=["sbstandard:target-a"])
+        text = flat(draft_prompt(inputs(work_item=item)))
+        assert "Name targets from this list only: `target-a`." in text
+        assert "Leave the targets field of every step empty." not in text
+
+    def test_a_labelled_ticket_says_the_label_opened_the_target(self) -> None:
+        """A member needs to know why a framework target is suddenly in scope."""
+        item = issue(labels=["sbstandard:target-a"])
+        text = flat(draft_prompt(inputs(work_item=item)))
+        assert "This issue carries an sbstandard label for `target-a`" in text
+
+    def test_the_merge_prompt_carries_the_same_scope(self) -> None:
+        """One rule has to reach every round, and the merge is the round that decides."""
+        drafts = [MemberDraft(member_id="m1", role=PLANNER, round=1, draft=PlanDraft(), ambition=1)]
+        text = flat(merge_prompt(inputs(work_item=issue()), drafts))
+        assert "This cycle serves one Jira issue." in text
+        assert "Name targets from this list only" not in text
+
+
 class TestTheDraftPrompt:
     """Build the round one prompt every member reads."""
 
@@ -380,7 +502,7 @@ class TestTheDraftPrompt:
     def test_the_prompt_names_the_targets_a_step_may_use(self) -> None:
         """A hallucinated target id in a commit trailer breaks the audit trail."""
         text = draft_prompt(inputs())
-        assert "Name targets from this list only: `target-a`, `target-b`" in flat(text)
+        assert "Name targets from this list only: `target-a`." in flat(text)
 
     def test_the_reason_and_the_recommendations_reach_the_prompt(self) -> None:
         """The council already named the fix, so the planner should not guess it again."""
@@ -548,6 +670,48 @@ class TestConvertingADraft:
         assert plan.step("step-1").targets == ["target-a"]
         assert any("target the library does not hold" in note for note in notes)
 
+    def test_an_untagged_ticket_cannot_plan_framework_work(self) -> None:
+        """This is the regression test for the cycle that failed on a framework step.
+
+        A documentation story produced a step advancing a framework target the story never
+        asked for. The step survives with no target, because the work it states may still
+        be right. The target does not.
+        """
+        planning = inputs(work_item=issue())
+        draft = PlanDraft(steps=[step("add a logging section", targets=["target-a"])])
+        plan, notes = to_plan(
+            draft,
+            cycle_id="cycle-1",
+            known_targets=planning.allowed(),
+            source=planning.source(),
+        )
+        assert plan.step("step-1").targets == []
+        assert plan.step("step-1").intent == "add a logging section"
+        assert any("target this issue does not cover" in note for note in notes)
+
+    def test_a_labelled_ticket_keeps_the_labelled_target(self) -> None:
+        """The same draft survives whole once the issue opts into the target."""
+        planning = inputs(work_item=issue(labels=["sbstandard:target-a"]))
+        draft = PlanDraft(steps=[step("add a logging section", targets=["target-a"])])
+        plan, notes = to_plan(
+            draft,
+            cycle_id="cycle-1",
+            known_targets=planning.allowed(),
+            source=planning.source(),
+        )
+        assert plan.step("step-1").targets == ["target-a"]
+        assert notes == []
+
+    def test_the_two_drop_notes_name_two_different_causes(self) -> None:
+        """One message for both would read as a malfunction on every correct ticket cycle."""
+        draft = PlanDraft(steps=[step("one", targets=["target-a"])])
+        _, framework = to_plan(draft, cycle_id="cycle-1", known_targets=set())
+        _, ticket = to_plan(
+            draft, cycle_id="cycle-1", known_targets=set(), source=WorkSource.TICKET
+        )
+        assert "the library does not hold" in framework[0]
+        assert "this issue does not cover" in ticket[0]
+
     def test_the_plan_carries_its_provenance(self) -> None:
         """The audit trail joins the plan, the president, and the Jira issue."""
         draft = PlanDraft(rationale="because", steps=[step("one", risk=Risk.HIGH)])
@@ -629,7 +793,7 @@ class TestAFullRun:
 
     async def test_the_plan_reaches_the_work_item(self) -> None:
         """The commit trailer carries the Jira key, so the plan has to hold it."""
-        item = WorkItem(key="SOD-412", summary="Add the central log sink")
+        item = issue(labels=["sbstandard:target-a"])
         registry = ModelRegistry(test_models={PLANNER: scripted()})
         outcome = await council(meta_shape(), registry, planning=inputs(work_item=item)).run()
         assert outcome.plan.work_item_key == "SOD-412"
@@ -651,7 +815,8 @@ class TestTheMergedPlan:
         registry = ModelRegistry(
             test_models={PLANNER: scripted(targets=["target-a"], merge_targets=["target-b"])}
         )
-        outcome = await council(meta_shape(), registry).run()
+        both = inputs(verdicts=[verdict("target-a", 2), verdict("target-b", 2)])
+        outcome = await council(meta_shape(), registry, planning=both).run()
         assert outcome.plan.targets() == ["target-b"]
         assert outcome.plan.rationale == "the merge plan"
 

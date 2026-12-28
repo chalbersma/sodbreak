@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -905,6 +906,42 @@ class TestThePlanStage:
         assert list(inputs.targets) == ["demo-one"]
         assert inputs.pass_level == settings.project.pass_level
         assert [verdict.target_id for verdict in inputs.failing()] == ["demo-one"]
+
+    async def test_a_ticket_cycle_runs_on_a_fully_passing_scorecard(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A ticket is work by definition, so only a framework cycle may skip."""
+        state = CycleState(verdicts=[make_verdict("demo-one", level=5)])
+        item = WorkItem(key="SOD-412", summary="Add the central log sink")
+        ctx = make_context(settings, registry, targets, tmp_path, state=state, work_item=item)
+        outcome = await PlanStage().run(ctx)
+        assert outcome.status is StageStatus.DONE
+
+    async def test_an_untagged_ticket_cycle_allows_no_target(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The stage builds the gate, so the gate has to arrive with the inputs."""
+        state = CycleState(verdicts=[make_verdict("demo-one", level=1)])
+        item = WorkItem(key="SOD-412", summary="Add the central log sink")
+        ctx = make_context(settings, registry, targets, tmp_path, state=state, work_item=item)
+        assert PlanStage().inputs(ctx).allowed() == set()
+
+    async def test_a_label_for_an_unknown_target_logs_one_line(
+        self,
+        settings: Settings,
+        registry: ModelRegistry,
+        targets: TargetRegistry,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A person who misspells a label gets a ticket cycle, and a line saying why."""
+        state = CycleState(verdicts=[make_verdict("demo-one", level=1)])
+        item = WorkItem(key="SOD-412", summary="Fix it", labels=["sbstandard:demo-absent"])
+        ctx = make_context(settings, registry, targets, tmp_path, state=state, work_item=item)
+        with caplog.at_level(logging.WARNING):
+            outcome = await PlanStage().run(ctx)
+        assert outcome.status is StageStatus.DONE
+        assert "sbstandard label" in caplog.text
 
 
 class TestTheActRequest:

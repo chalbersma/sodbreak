@@ -94,6 +94,47 @@ The verdict cache turns off for one case. A cached verdict rests on no fresh jud
 cannot support a promotion. `needs_fresh_scoring` reads the project state, and the engine
 drops the cache for the Observe stage of a cycle that could complete a promotion streak.
 
+## The Plan stage serves one source
+
+A cycle has one reason to exist. A person filed a Jira issue, or the maturity framework says
+a target fails. `WorkSource` names which, and the work item decides it. A cycle that carries
+a work item is a ticket cycle. A cycle that carries none is a framework cycle.
+
+The two stay apart on purpose. A ticket cycle that also planned framework work delivered a
+step the repository could not take, and the whole cycle was recorded as failed.
+
+`PlanningInput.allowed` is the gate. It returns every target id a plan step may name.
+
+| The cycle | What a step may name |
+| --- | --- |
+| No work item | Every failing active target |
+| A work item with `sbstandard:` labels | The labelled targets this project holds |
+| A work item with no such label | Nothing |
+
+Three rules follow from the table.
+
+1. **A ticket cycle reads the scorecard as a guardrail, not as a backlog.** The prompt says
+   so, and the heading reads "The scorecard, for context only".
+2. **An untagged ticket cycle writes steps with an empty targets field.** That is correct.
+   The step still states its intent and how a reviewer confirms it.
+3. **A label opts one ticket into one target.** Write `sbstandard:<target id>` on the issue,
+   and a step may then advance that target. See [Jira](jira.md).
+
+`to_plan` enforces the gate. It drops a target outside the allowed set and records a note.
+The note names the cause, because the two causes read differently to a reviewer. On a
+framework cycle the model invented a target. On a ticket cycle the target exists and the
+issue does not cover it.
+
+A label naming a target this project holds no entry for drops, and the stage logs one line.
+A person who misspells a label gets a ticket cycle rather than a crash.
+
+**Only a framework cycle may skip.** A framework cycle with every target passing has nothing
+to plan, so the stage skips rather than asking a council to invent work. A ticket cycle never
+skips, because an issue is work by definition.
+
+Improve and Observe run the same way on both paths. The promotion rule compares a scorecard
+before to a scorecard after, so a ticket cycle still needs both.
+
 ## Platform code commits, so the trailers are guaranteed
 
 The agent leaves its change uncommitted. `commit_subject` builds the subject from the plan,
