@@ -26,6 +26,7 @@ from __future__ import annotations
 import enum
 import itertools
 import os
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -49,6 +50,7 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
 __all__ = [
     "DEFAULT_CONFIG_PATHS",
     "DEFAULT_TIMEZONE",
+    "ISSUE_KEY_PATTERN",
     "SECRET_FIELD_NAMES",
     "ActSettings",
     "Aggregator",
@@ -89,6 +91,10 @@ DEFAULT_CONFIG_PATHS: tuple[Path, ...] = (
 #: The zone that names a day in a Jira summary comment. This is the one display zone in the
 #: project. Every stored time is UTC and stays UTC, so nothing else reads it.
 DEFAULT_TIMEZONE = "America/Los_Angeles"
+
+#: The shape of a Jira issue key, such as ``ABC-12``. A project key starts with a letter and
+#: carries letters, digits, and underscores after it.
+ISSUE_KEY_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*-[0-9]+$")
 
 #: Field names that a TOML file must never supply. See :class:`SecretDeniedTomlSource`.
 SECRET_FIELD_NAMES: frozenset[str] = frozenset(
@@ -286,11 +292,13 @@ class CouncilShape(BaseModel):
 
 
 class JiraSettings(BaseModel):
-    """The Jira work queue.
+    """The Jira work queue, and the issues sodbreak files into it.
 
-    The JQL query is configuration because the queue is a filter over an existing board.
-    A project that marks work ready with a label needs a different query than one that
-    uses a status.
+    **One project, one epic.** :attr:`project_key` and :attr:`epic` together compose the
+    queue, through :func:`~sodbreak.jira.queries.epic_queue`. Every issue under the epic
+    that nobody has finished is work for sodbreak. So the query is derived rather than
+    configured, and the epic is the whole gate on what the agent touches. A board that
+    spells the epic link a different way still runs through ``sodbreak worker --jql``.
 
     Jira Cloud and Jira Data Center differ in two ways that reach the code. Cloud
     authenticates an email address and an API token through basic authentication, and Data
@@ -299,13 +307,17 @@ class JiraSettings(BaseModel):
     both. ``None`` derives the answer from :attr:`url`, because a Cloud site always sits
     under ``atlassian.net``.
 
-    Three fields default to an empty string, and that is the safe default rather than a
+    Four fields default to an empty string, and that is the safe default rather than a
     missing one. Each one is private, so the tracked configuration file leaves it blank. A
     default here would survive a replaced file, and ``SODBREAK_CONFIG_FILE`` pointing at an
-    absent path leaves nothing else. The query is the one that matters: it is the whole gate
-    on what the agent touches, because :meth:`~sodbreak.jira.queue.WorkQueue.refresh` writes
-    every matched issue into the store and nothing filters a second time. So an unconfigured
-    process reaches no board at all.
+    absent path leaves nothing else. So an unconfigured process reaches no board at all.
+
+    **The framework files its own issues.** A failing target gets one Jira issue, of type
+    :attr:`framework_type`, carrying a ``sbstandard:<target_id>`` label. That issue then
+    enters the same queue as any other. :attr:`auto_file_framework` decides whether the
+    worker files one on its own, and it is off by default. :attr:`max_framework_issues`
+    caps how many stay open at once, and :attr:`refile_after_days` stops a closed issue
+    from coming straight back.
 
     :attr:`start_delay_seconds` holds a new issue back. A person writes an issue and then
     keeps editing it, and a cycle that starts at once plans against half an issue. The clock
@@ -321,7 +333,28 @@ class JiraSettings(BaseModel):
 
     url: str = ""
     project_key: str = ""
-    jql: str = ""
+    epic: str = Field(
+        default="",
+        description="The epic every work issue hangs under, such as ABC-12.",
+    )
+    framework_type: str = Field(
+        default="",
+        description="The issue type a framework issue takes. Empty files nothing.",
+    )
+    auto_file_framework: bool = Field(
+        default=False,
+        description="Let the worker file an issue for a failing target with no person asking.",
+    )
+    max_framework_issues: int = Field(
+        default=3,
+        ge=1,
+        description="How many framework issues stay open in the epic at once, at most.",
+    )
+    refile_after_days: int = Field(
+        default=180,
+        ge=0,
+        description="How long a closed framework issue blocks a replacement. 0 never refiles.",
+    )
     lease_seconds: int = Field(default=3600, ge=60)
     start_delay_seconds: int = Field(
         default=21600,
@@ -346,6 +379,49 @@ class JiraSettings(BaseModel):
         description="The IANA zone that names the day in a summary comment. Stored times stay UTC.",
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _no_jql(cls, data: Any) -> Any:
+        """Refuse the removed ``jira.jql`` key by name.
+
+        The model sets ``extra="ignore"``, so a stale ``jql`` in a local file or in the
+        environment would otherwise drop in silence. The queue would then switch from the
+        query a person wrote to the epic, and nothing would say so. The whole gate on what
+        the agent touches must not move quietly.
+
+        :param data: The raw input, before validation.
+        :raises ValueError: The input carries ``jql``.
+        :returns: The input unchanged.
+        """
+        if isinstance(data, dict) and "jql" in data:
+            raise ValueError(
+                "jira.jql is gone. The queue is now jira.project_key plus jira.epic, and "
+                "sodbreak composes the query. Remove jql and set jira.epic, or export "
+                "SODBREAK_JIRA_EPIC. Unset SODBREAK_JIRA_JQL as well. To keep a hand written "
+                "query for one run, pass sodbreak worker --jql."
+            )
+        return data
+
+    @field_validator("epic")
+    @classmethod
+    def _issue_key_shape(cls, value: str) -> str:
+        """Refuse an epic that is not a Jira issue key.
+
+        A person reaches for the epic name or its summary here, and both load fine and
+        return an empty queue. An empty queue reads as a quiet board rather than as a
+        misconfiguration, so the shape is checked at startup instead.
+
+        :param value: The configured epic.
+        :raises ValueError: The value is not an issue key.
+        :returns: The value unchanged.
+        """
+        if value and not ISSUE_KEY_PATTERN.match(value):
+            raise ValueError(
+                f"jira.epic {value!r} is not a Jira issue key. It takes the shape ABC-12, "
+                "which is the project key, a hyphen, and the issue number."
+            )
+        return value
+
     @field_validator("summary_timezone")
     @classmethod
     def _known_zone(cls, value: str) -> str:
@@ -363,6 +439,25 @@ class JiraSettings(BaseModel):
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise ValueError(f"jira.summary_timezone {value!r} is not an IANA zone") from exc
         return value
+
+    @model_validator(mode="after")
+    def _epic_belongs_to_the_project(self) -> JiraSettings:
+        """Refuse an epic from a different project than :attr:`project_key`.
+
+        A mismatched pair is a copy error, and it produces an empty queue with no stated
+        reason. The two values arrive from different places often enough for this to happen.
+
+        :raises ValueError: The epic carries a different project key.
+        :returns: The settings unchanged.
+        """
+        if self.epic and self.project_key:
+            prefix = self.epic.split("-", 1)[0]
+            if prefix != self.project_key:
+                raise ValueError(
+                    f"jira.epic {self.epic!r} belongs to project {prefix!r}, and "
+                    f"jira.project_key is {self.project_key!r}. One of the two is wrong."
+                )
+        return self
 
 
 class WorkerSettings(BaseModel):

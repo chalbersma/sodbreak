@@ -48,19 +48,25 @@ url = "https://your-site.atlassian.net"
 # it gets a reader.
 project_key = "SOD"
 
-# The work queue. This is the whole gate on what the agent touches. WorkQueue.refresh writes
-# every matched issue into the store, and next_item claims the first one with no live lease.
-# Nothing filters a second time, so a broad query hands the agent your whole board.
+# The epic that holds the work. This is the whole gate on what the agent touches.
+# WorkQueue.refresh writes every matched issue into the store, and next_item claims the first
+# one with no live lease. Nothing filters a second time.
 #
-# Three rules keep it safe.
+# sodbreak composes the query from the epic:
 #
-#   1. Name one project. That bounds the blast radius to one board.
-#   2. Name a state a person sets on purpose. A status, a label, or an assignee all work.
-#      A query over `status = Open` claims everything.
-#   3. Order it. The queue takes the first free match, so ORDER BY is the priority rule.
+#   parent = "SOD-1" AND statusCategory != Done ORDER BY priority DESC, created ASC
 #
-# Start narrower than you think you want. One label on one issue proves the loop.
-jql = "project = SOD AND status = 'Ready for Agent' ORDER BY priority DESC, created ASC"
+# So the gate is one epic rather than one query. Move an issue under the epic to queue it, and
+# move it out to take it back. Start with an epic that holds one issue.
+#
+# The epic must belong to project_key above. A mismatched pair fails at startup, because it
+# would otherwise return an empty queue that reads like a quiet board.
+epic = "SOD-1"
+
+# The issue type a framework issue takes. A failing maturity target gets one Jira issue of
+# this type, labelled sbstandard:<target-id>. Use a type your project actually offers, and
+# read `sodbreak work groom --dry-run` before you turn on auto_file_framework.
+framework_type = "Task"
 
 [forge]
 # Two values work: github or bitbucket. The spelling is lower case and exact, because

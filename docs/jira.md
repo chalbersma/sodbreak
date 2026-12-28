@@ -4,11 +4,62 @@ Jira is the only queue. An issue is the unit of work, and sodbreak owns no backl
 own. [The cycle loop](loop.md) says how the worker claims an issue, how the lease works, and
 how the start delay holds a new issue back.
 
-This page says what sodbreak writes back.
+This page says how the queue is composed, and what sodbreak writes back.
+
+## One epic is the queue
+
+A project owns one Jira project and one epic. Every issue under that epic that nobody has
+finished is work for sodbreak. So sodbreak composes the query rather than reading one.
+
+```text
+parent = "ABC-12" AND statusCategory != Done ORDER BY priority DESC, created ASC
+```
+
+Queueing an issue means moving it under the epic. Taking it back means moving it out. A
+person needs no JQL at all, and `jira.epic` is the whole gate on what the agent touches.
+[Configuration](configuration.md#what-to-put-in-jiraepic) says why each clause is there and
+what to do on a board that spells the epic link another way.
+
+`sodbreak worker --jql` still takes a hand written query, for one run.
+
+## Two sources of work, kept apart
+
+A cycle has two possible reasons to exist.
+
+A person filed an issue
+: The cycle serves that issue, and nothing else. The scorecard is a guardrail. A step may
+  not raise a failing maturity target that the issue did not ask about.
+
+The framework says a target fails
+: The cycle serves the maturity framework, and plans from the scorecard.
+
+Both reasons reach the worker as a Jira issue, because the framework files one. The worker
+runs a cycle only when the queue hands it an issue, so framework work used to reach a cycle
+only by riding inside a ticket cycle. The ticket then lost. Filing an issue makes the two
+sources symmetric, and [the cycle loop](loop.md) says what each one allows the planner to do.
+
+### The `sbstandard:` label binds an issue to a target
+
+A Jira label of `sbstandard:<target-id>` says the issue advances that target. A target id
+already matches the label shape, so no mapping table sits between the two.
+
+```text
+sbstandard:owasp-a05-injection
+```
+
+The label does two jobs.
+
+1. It tells the groom that an issue for the target exists already, so a second one never
+   gets filed.
+2. It widens what a ticket cycle may plan. An issue carrying the label may advance that
+   target as well as deliver what it asks for.
+
+So a person writes the label by hand to say "this ticket is for that target". A stored map
+could not describe an issue a person wrote, which is why the binding lives on the issue.
 
 ## What sodbreak writes
 
-sodbreak writes three things to an issue, and nothing else.
+sodbreak writes four things to an issue, and nothing else.
 
 A status change
 : The queue moves the issue between its own states through the stored work item. It changes
@@ -21,6 +72,10 @@ A question comment
 
 A weekly summary comment
 : What the rest of this page covers.
+
+A new issue, for a failing target
+: One issue per failing maturity target, carrying the `sbstandard:` label. A person presses
+  a button on the target page, or `jira.auto_file_framework` lets the worker file it.
 
 Every comment goes up in wiki markup. The client pins `api_version="2"` on Jira Cloud and on
 Data Center both, because version 3 takes a document tree instead.

@@ -1,5 +1,5 @@
 flowchart TD
-    jira["Jira<br/>JQL query"] --> queue["Work queue<br/>DynamoDB lease"]
+    jira["Jira<br/>one epic"] --> queue["Work queue<br/>DynamoDB lease"]
     queue --> engine["Cycle engine"]
 
     engine --> improve["Improve<br/>assessment councils"]

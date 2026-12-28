@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from requests.exceptions import HTTPError, RequestException
 
+from sodbreak.jira.queries import epic_queue
 from sodbreak.models.work import WorkItem
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
@@ -71,8 +72,10 @@ FIELDS = (
     "priority",
     "labels",
     "status",
+    "parent",
     "created",
     "updated",
+    "resolutiondate",
 )
 
 #: How many issues one page holds, at most. Jira caps a search page at 100.
@@ -266,6 +269,21 @@ def _named(value: Any) -> str:
     return ""
 
 
+def _keyed(value: Any) -> str:
+    """Read the ``key`` out of a Jira sub-object.
+
+    A parent arrives as a whole issue object rather than as a key, so this is the second
+    reader beside :func:`_named`. The parent carries both a key and a name, and the key is
+    the one that identifies the epic.
+
+    :param value: The sub-object, such as ``{"key": "ABC-12"}``.
+    :returns: The key, or an empty string.
+    """
+    if isinstance(value, dict):
+        return str(value.get("key", ""))
+    return ""
+
+
 def _timestamp(value: Any) -> datetime | None:
     """Read one Jira timestamp.
 
@@ -308,7 +326,7 @@ class JiraClient:
     api: JiraApi | None = None
     session: requests.Session | None = None
     project_key: str = ""
-    _jql: str = field(default="", repr=False)
+    _epic: str = field(default="", repr=False)
 
     @classmethod
     def from_settings(
@@ -336,16 +354,29 @@ class JiraClient:
             api=api,
             session=session,
             project_key=jira.project_key,
-            _jql=jira.jql,
+            _epic=jira.epic,
         )
 
     @property
-    def default_jql(self) -> str:
-        """Return the configured query.
+    def epic(self) -> str:
+        """Return the epic the queue reads.
 
-        :returns: The JQL from ``jira.jql``.
+        :returns: The epic key from ``jira.epic``, or an empty string.
         """
-        return self._jql
+        return self._epic
+
+    @property
+    def default_jql(self) -> str:
+        """Return the composed work queue.
+
+        The query is derived from ``jira.epic`` rather than configured.
+        :func:`~sodbreak.jira.queries.epic_queue` holds the composition and states why each
+        clause is there.
+
+        :returns: The query. An empty epic returns an empty string, and :meth:`search`
+            reports it.
+        """
+        return epic_queue(self._epic)
 
     def ensure_api(self) -> JiraApi:
         """Return the API object, building it on the first call.
@@ -489,17 +520,17 @@ class JiraClient:
         A generator rather than a list, because a board may hold thousands of issues and
         the queue stops at the first claimable one.
 
-        :param jql: The query. ``None`` uses ``jira.jql``.
+        :param jql: The query. ``None`` composes one from ``jira.epic``.
         :param max_issues: Stop after this many issues.
-        :raises JiraError: Jira answered with no object, or no query is configured.
+        :raises JiraError: Jira answered with no object, or no epic is configured.
         :yields: One raw issue object per matched issue.
         """
-        query = jql if jql is not None else self._jql
+        query = jql if jql is not None else self.default_jql
         if not query:
             raise JiraError(
-                "jira.jql is empty. The query is private, so the tracked configuration file "
-                "leaves it blank. Set it in config/sodbreak.local.toml, or export "
-                "SODBREAK_JIRA_JQL."
+                "jira.epic is empty, so sodbreak can compose no work queue. The epic is "
+                "private, so the tracked configuration file leaves it blank. Set it in "
+                "config/sodbreak.local.toml, or export SODBREAK_JIRA_EPIC."
             )
         seen = 0
         start = 0
@@ -565,7 +596,10 @@ class JiraClient:
             labels=[str(label) for label in fields.get("labels") or []],
             url=self.browse_url(str(key)),
             jira_status=_named(fields.get("status")),
+            parent_key=_keyed(fields.get("parent")),
             jira_created_at=_timestamp(fields.get("created")),
+            jira_updated_at=_timestamp(fields.get("updated")),
+            resolved_at=_timestamp(fields.get("resolutiondate")),
         )
 
     def work_items(
@@ -573,7 +607,7 @@ class JiraClient:
     ) -> list[WorkItem]:
         """Read one query straight into work items.
 
-        :param jql: The query. ``None`` uses ``jira.jql``.
+        :param jql: The query. ``None`` composes one from ``jira.epic``.
         :param max_issues: Stop after this many issues.
         :returns: The work items, in the order Jira returned them.
         """

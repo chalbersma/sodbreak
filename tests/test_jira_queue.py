@@ -25,6 +25,7 @@ import time_machine
 from sodbreak.config import load_settings
 from sodbreak.jira.client import JiraClient
 from sodbreak.jira.feedback import DENIAL, FeedbackChannel, answer_pattern, marker_for
+from sodbreak.jira.queries import epic_queue
 from sodbreak.jira.queue import WorkQueue, work_record, worker_id
 from sodbreak.models.work import QuestionKind, QuestionStatus, WorkItemStatus
 from sodbreak.storage.base import Record, RecordKind
@@ -95,7 +96,7 @@ def client(api: FakeApi) -> JiraClient:
     :param api: The fake API.
     :returns: The client.
     """
-    return JiraClient(url="https://jira.example.invalid", api=api, _jql="project = SOD")
+    return JiraClient(url="https://jira.example.invalid", api=api, _epic="SOD-1")
 
 
 @pytest.fixture
@@ -206,15 +207,15 @@ class TestRefreshingTheQueue:
         queue = WorkQueue(client=client, records=records, owner="worker-a")
         assert queue.refresh() == []
 
-    def test_the_configured_query_reaches_jira(
+    def test_the_composed_query_reaches_jira(
         self, records: MemoryRecordStore, api: FakeApi
     ) -> None:
-        """A refresh with no argument has to use the configured query."""
-        client = JiraClient(url="https://jira.example.invalid", api=api, _jql="project = SOD")
+        """A refresh with no argument has to use the query composed from the epic."""
+        client = JiraClient(url="https://jira.example.invalid", api=api, _epic="SOD-1")
         queue = WorkQueue(client=client, records=records, owner="worker-a")
         queue.refresh()
-        assert client.default_jql == "project = SOD"
-        assert api.calls[0][1]["jql"] == "project = SOD"
+        assert client.default_jql == epic_queue("SOD-1")
+        assert api.calls[0][1]["jql"] == epic_queue("SOD-1")
 
     def test_an_explicit_query_wins(self, queue: WorkQueue, api: FakeApi) -> None:
         queue.refresh("key = SOD-9")
@@ -652,7 +653,8 @@ class TestTheStartDelay:
     ) -> None:
         """Every item stored before this feature holds none, and a poll fills it in."""
         plain = FakeApi([{"issues": [an_issue("SOD-1")], "total": 1}])
-        first = WorkQueue(client=JiraClient(url=client.url, api=plain, _jql="x"), records=records)
+        bare = JiraClient(url=client.url, api=plain, _epic="SOD-1")
+        first = WorkQueue(client=bare, records=records)
         assert first.refresh()[0].jira_created_at is None
         later = WorkQueue(client=client, records=records, start_delay_seconds=DELAY)
         assert later.refresh()[0].jira_created_at == START
@@ -689,7 +691,7 @@ class TestTheStartDelay:
         """The fail open rule. A parse bug must not freeze the whole queue."""
         plain = FakeApi([{"issues": [an_issue("SOD-1")], "total": 1}])
         queue = WorkQueue(
-            client=JiraClient(url=client.url, api=plain, _jql="project = SOD"),
+            client=JiraClient(url=client.url, api=plain, _epic="SOD-1"),
             records=records,
             start_delay_seconds=delay,
         )

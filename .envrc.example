@@ -62,17 +62,21 @@ export AWS_BEARER_TOKEN_BEDROCK=
 # export VLLM_API_KEY=
 
 # ---------------------------------------------------------------------------------------
-# Jira. The work queue reads a JQL query, so the account needs browse and comment rights
-# on the project only.
+# Jira. The work queue is one epic, and sodbreak composes the query from it. The account
+# needs browse and comment rights on the project. It also needs create rights, because
+# sodbreak files an issue for a failing maturity target.
 #
-# The first three are private rather than secret. This repository is public, so the tracked
+# The first four are private rather than secret. This repository is public, so the tracked
 # configuration file leaves them blank. Set them here, or in config/sodbreak.local.toml,
-# which git also ignores. A variable here beats that file. A long JQL query reads better in
-# the file, so prefer the file for the query and this file for a one-off override.
+# which git also ignores. A variable here beats that file.
+#
+# SODBREAK_JIRA_EPIC takes an issue key, such as ABC-12. It must belong to the project key
+# above. SODBREAK_JIRA_FRAMEWORK_TYPE takes an issue type your project offers, such as Task.
 # ---------------------------------------------------------------------------------------
 export SODBREAK_JIRA_URL=
 export SODBREAK_JIRA_PROJECT_KEY=
-export SODBREAK_JIRA_JQL=
+export SODBREAK_JIRA_EPIC=
+export SODBREAK_JIRA_FRAMEWORK_TYPE=
 export SODBREAK_JIRA_USER=
 export SODBREAK_JIRA_TOKEN=
 

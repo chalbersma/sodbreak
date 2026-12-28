@@ -130,7 +130,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--jql",
         default=None,
         metavar="QUERY",
-        help="Poll this JQL query instead of the configured jira.jql value.",
+        help="Poll this JQL query instead of the one composed from jira.epic.",
     )
     parser.add_argument(
         "--poll-seconds",

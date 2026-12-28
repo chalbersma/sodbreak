@@ -495,10 +495,24 @@ class WorkItemSchema(_Base):
     labels = ma.fields.List(ma.fields.String(), load_default=list)
     url = ma.fields.String(load_default="")
     jira_status = ma.fields.String(load_default="")
+    parent_key = ma.fields.String(
+        load_default="",
+        metadata={"description": "The epic the issue hangs under."},
+    )
     jira_created_at = ma.fields.AwareDateTime(
         allow_none=True,
         load_default=None,
         metadata={"description": "When Jira created the issue. The start delay runs from this."},
+    )
+    jira_updated_at = ma.fields.AwareDateTime(
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "When Jira last changed the issue."},
+    )
+    resolved_at = ma.fields.AwareDateTime(
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "When Jira resolved the issue. Null means no resolution."},
     )
     status = ma.fields.Enum(WorkItemStatus, by_value=True, load_default=WorkItemStatus.QUEUED)
     lease = ma.fields.Nested(LeaseSchema, allow_none=True, load_default=None)

@@ -187,7 +187,7 @@ throwaway `worker` container, so the worker does not have to be up.
 
 ## Private values
 
-The Jira site, the project key, the JQL query, and the forge coordinates are private rather
+The Jira site, the project key, the epic, and the forge coordinates are private rather
 than secret. This repository is public, so the tracked configuration file leaves each one
 blank. Put yours in a file git ignores.
 

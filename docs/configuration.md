@@ -112,7 +112,7 @@ one renders as `null`, so an operator can tell them apart without seeing either.
 ## Private values
 
 A private value is not a credential, and it still must stay out of a public repository. The
-Jira site names an employer. The JQL query names a board and a workflow. The forge
+Jira site names an employer. The project key and the epic name a board. The forge
 coordinates name a repository. None of these is a secret, and all of them leak.
 
 So seven keys stay empty in the tracked file.
@@ -121,7 +121,7 @@ So seven keys stay empty in the tracked file.
 | --- | --- |
 | `jira.url` | `SODBREAK_JIRA_URL` |
 | `jira.project_key` | `SODBREAK_JIRA_PROJECT_KEY` |
-| `jira.jql` | `SODBREAK_JIRA_JQL` |
+| `jira.epic` | `SODBREAK_JIRA_EPIC` |
 | `forge.base_url` | `SODBREAK_FORGE_BASE_URL` |
 | `forge.org` | `SODBREAK_FORGE_ORG` |
 | `forge.repo` | `SODBREAK_FORGE_REPO` |
@@ -134,8 +134,7 @@ $ cp config/sodbreak.local.toml.example config/sodbreak.local.toml
 $ $EDITOR config/sodbreak.local.toml
 ```
 
-A variable beats that file, so a deployment needs no file at all. Prefer the file for the JQL
-query, because a long query with quotes and spaces reads better there than in a shell export.
+A variable beats that file, so a deployment needs no file at all.
 
 :::{note}
 The settings denylist cannot cover these keys. `jira.url` is an ordinary string that the
@@ -145,32 +144,76 @@ only, and these fields have to read from a file too. So the guard is a test inst
 that git ignores every `local` path the loader reads.
 :::
 
-An empty `jira.url` stops the queue before any request. An empty `jira.jql` does the same, and
-that refusal matters: an empty query matches every issue in the instance. Both messages name
-the file and the variable that fix them.
+An empty `jira.url` stops the queue before any request. An empty `jira.epic` does the same,
+because sodbreak can compose no query without it. Both messages name the file and the
+variable that fix them.
 
-### What to put in `jira.jql`
+### What to put in `jira.epic`
 
-The query is the whole gate on what the agent touches. `WorkQueue.refresh` writes every issue
-the query matches into the store, and `next_item` claims the first one with no live lease.
-Nothing filters a second time. So a broad query hands the agent your whole board.
-
-Write it against a state a person sets on purpose.
+The epic is the whole gate on what the agent touches. `WorkQueue.refresh` writes every issue
+the composed query matches into the store, and `next_item` claims the first one with no live
+lease. Nothing filters a second time.
 
 ```toml
 [jira]
-jql = "project = ABC AND status = 'Ready for Agent' ORDER BY priority DESC, created ASC"
+project_key = "ABC"
+epic = "ABC-12"
 ```
 
-Three rules keep it safe.
+sodbreak composes one query from that pair.
 
-1. Name one project. `project = ABC` bounds the blast radius to one board.
-2. Name a deliberate state. A status, a label such as `agent-ready`, or an assignee all work.
-   Use one a human has to set. A query over `status = Open` claims everything.
-3. Order it. The queue takes the first free match, so `ORDER BY` is the priority rule.
+```text
+parent = "ABC-12" AND statusCategory != Done ORDER BY priority DESC, created ASC
+```
 
-Start the query narrower than you think you want. One label on one issue proves the loop
-before the board does.
+So queueing an issue means moving it under the epic, and taking it back means moving it out.
+A person needs no JQL at all.
+
+Three parts carry a decision.
+
+1. **`parent`** names the epic. One project owns one epic, so the epic bounds the blast
+   radius the way a project key used to.
+2. **`statusCategory != Done`** answers whether anyone still expects work on the issue. Every
+   Jira project maps every status into one of three built-in categories. A person can rename
+   a status and cannot rename a category. A `resolution IS EMPTY` test has a hole, because a
+   workflow can close an issue without setting a resolution, and that issue then stays in the
+   queue forever.
+3. **`ORDER BY`** is the priority rule. The queue takes the first free match.
+
+The epic must belong to `project_key`. A mismatched pair fails at startup, because it would
+otherwise return an empty queue that reads like a quiet board.
+
+Start with an epic that holds one issue. One issue proves the loop before the board does.
+
+:::{admonition} `parent` is not universal JQL
+:class: warning
+
+A company-managed Jira Cloud project from before the issue hierarchy change, and many Data
+Center versions, spell the epic as `"Epic Link"` or `cf[10014]`. On those boards the composed
+query fails with `Field 'parent' does not exist`. Run `sodbreak worker --jql` with a hand
+written query there.
+:::
+
+### The issues sodbreak files itself
+
+A failing maturity target gets its own Jira issue, labelled `sbstandard:<target-id>`. That
+issue then joins the same queue as any other, so the planner serves one source per cycle. See
+[Jira](jira.md).
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `jira.framework_type` | `""` | The issue type a framework issue takes, such as `Task`. |
+| `jira.auto_file_framework` | `false` | Let the worker file one with no person asking. |
+| `jira.max_framework_issues` | `3` | How many stay open in the epic at once, at most. |
+| `jira.refile_after_days` | `180` | How long a closed one blocks a replacement. |
+
+An empty `jira.framework_type` files nothing. An issue of the wrong type is worse than no
+issue, because the board rejects it and the reason reaches nobody. Read
+`sodbreak work groom --dry-run` before you set `auto_file_framework`.
+
+`refile_after_days` of `0` stops the worker from refiling on its own at all. The button on the
+target page always files, whatever the window says, so a person is informed rather than
+blocked.
 
 ### What to put in `jira.start_delay_seconds`
 

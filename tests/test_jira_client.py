@@ -37,6 +37,7 @@ from sodbreak.jira.client import (
     plain_text,
     raise_for_status,
 )
+from sodbreak.jira.queries import epic_queue
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -260,15 +261,15 @@ class RecordingAdapter(BaseAdapter):
 def a_client(api: FakeApi, *, cloud: bool = False, **changes: Any) -> JiraClient:
     """Build a client wired to a fake API.
 
-    The query carries a value, because :meth:`JiraClient.search` refuses an empty one. An
-    empty query matches every issue in the instance, so the refusal is the point.
+    The epic carries a value, because :meth:`JiraClient.search` refuses an empty one. With no
+    epic sodbreak can compose no query at all, so the refusal is the point.
 
     :param api: The fake API.
     :param cloud: Which product to act like.
     :param changes: Other constructor values.
     :returns: The client.
     """
-    changes.setdefault("_jql", "project = SOD")
+    changes.setdefault("_epic", "SOD-1")
     return JiraClient(
         url=CLOUD_URL if cloud else DC_URL,
         token=SecretStr("not-a-real-token"),
@@ -457,6 +458,57 @@ class TestTheCreateTime:
         assert a_client(FakeApi()).work_item(an_issue()).jira_created_at is None
 
 
+class TestTheParent:
+    """A reader confirms an issue came from the right epic, so the parent key arrives."""
+
+    def test_the_search_asks_jira_for_it(self) -> None:
+        assert "parent" in FIELDS
+
+    def test_the_key_arrives_rather_than_the_name(self) -> None:
+        """A parent carries both, and the key is the one that identifies the epic."""
+        parent = {"key": "SOD-1", "fields": {"summary": "Agent work"}}
+        assert a_client(FakeApi()).work_item(an_issue(parent=parent)).parent_key == "SOD-1"
+
+    @pytest.mark.parametrize("raw", [None, "SOD-1", 42, {}])
+    def test_an_unreadable_parent_is_empty_rather_than_an_error(self, raw: object) -> None:
+        """An issue outside any epic is still an issue, and ``--jql`` returns one."""
+        assert a_client(FakeApi()).work_item(an_issue(parent=raw)).parent_key == ""
+
+    def test_an_absent_key_is_empty(self) -> None:
+        assert a_client(FakeApi()).work_item(an_issue()).parent_key == ""
+
+
+class TestTheResolutionTime:
+    """The refile window measures from this, so it must mean what its name says.
+
+    An open issue carries no resolution date, and the field stays ``None``. The groom reads
+    the Jira update time instead on an issue that closed with no resolution recorded. That
+    fallback belongs to the groom, which knows the issue is closed. A mapping that filled
+    the field from ``updated`` would report every open issue as resolved.
+    """
+
+    def test_the_search_asks_jira_for_both(self) -> None:
+        assert "resolutiondate" in FIELDS
+        assert "updated" in FIELDS
+
+    def test_the_resolution_date_arrives(self) -> None:
+        item = a_client(FakeApi()).work_item(an_issue(resolutiondate="2026-12-27T22:46:48.000Z"))
+        assert item.resolved_at == dt.datetime(2026, 12, 27, 22, 46, 48, tzinfo=dt.UTC)
+
+    def test_the_update_time_arrives_too(self) -> None:
+        """The groom falls back to it, so the mapping has to carry it."""
+        item = a_client(FakeApi()).work_item(an_issue(updated="2026-12-20T10:00:00.000Z"))
+        assert item.jira_updated_at == dt.datetime(2026, 12, 20, 10, 0, 0, tzinfo=dt.UTC)
+
+    def test_an_open_issue_reports_no_resolution(self) -> None:
+        """This is the claim the class exists for."""
+        item = a_client(FakeApi()).work_item(
+            an_issue(resolutiondate=None, updated="2026-12-20T10:00:00.000Z")
+        )
+        assert item.resolved_at is None
+        assert item.jira_updated_at is not None
+
+
 class TestPagingADataCenterSearch:
     """Data Center pages with an offset and a total."""
 
@@ -506,36 +558,46 @@ class TestPagingADataCenterSearch:
         with pytest.raises(JiraError, match="no object"):
             a_client(api).work_items()
 
-    def test_an_empty_query_is_refused(self) -> None:
-        """An empty JQL matches every issue in the instance, so it never reaches Jira.
+    def test_no_epic_is_refused(self) -> None:
+        """With no epic sodbreak can compose no query, so nothing reaches Jira.
 
-        The tracked configuration file leaves the query blank on purpose, because the query
-        names a board and a workflow. So this refusal is the normal state of a fresh
-        checkout rather than a rare mistake.
+        The tracked configuration file leaves the epic blank on purpose, because the epic
+        names a board. So this refusal is the normal state of a fresh checkout rather than a
+        rare mistake.
         """
         api = FakeApi([{"issues": [], "total": 0}])
         with pytest.raises(JiraError, match=r"config/sodbreak\.local\.toml"):
-            a_client(api, _jql="").work_items()
+            a_client(api, _epic="").work_items()
         assert api.calls == []
 
-    def test_the_empty_query_error_names_the_variable(self) -> None:
+    def test_the_missing_epic_error_names_the_variable(self) -> None:
         api = FakeApi([{"issues": [], "total": 0}])
-        with pytest.raises(JiraError, match="SODBREAK_JIRA_JQL"):
-            a_client(api, _jql="").work_items()
+        with pytest.raises(JiraError, match="SODBREAK_JIRA_EPIC"):
+            a_client(api, _epic="").work_items()
 
-    def test_an_explicit_query_beats_an_empty_default(self) -> None:
-        """``sodbreak worker --jql`` must still run with no configured query."""
+    def test_an_explicit_query_beats_a_missing_epic(self) -> None:
+        """``sodbreak worker --jql`` must still run with no configured epic."""
         api = FakeApi([{"issues": [an_issue("SOD-1")], "total": 1}])
-        client = a_client(api, _jql="")
+        client = a_client(api, _epic="")
         assert [item.key for item in client.work_items("project = SOD")] == ["SOD-1"]
 
-    def test_the_configured_query_is_the_default(self, no_config_file: Path) -> None:
+    def test_the_composed_query_is_the_default(self, no_config_file: Path) -> None:
         api = FakeApi([{"issues": [], "total": 0}])
         settings = load_settings(
-            None, jira={"url": DC_URL, "jql": "project = SOD"}, jira_token="not-a-real-token"
+            None,
+            jira={"url": DC_URL, "project_key": "SOD", "epic": "SOD-1"},
+            jira_token="not-a-real-token",
         )
         JiraClient.from_settings(settings, api=api).work_items()
-        assert api.calls[0][1]["jql"] == "project = SOD"
+        assert api.calls[0][1]["jql"] == epic_queue("SOD-1")
+
+    def test_the_epic_reaches_the_client(self, no_config_file: Path) -> None:
+        settings = load_settings(
+            None,
+            jira={"url": DC_URL, "project_key": "SOD", "epic": "SOD-1"},
+            jira_token="not-a-real-token",
+        )
+        assert JiraClient.from_settings(settings, api=FakeApi()).epic == "SOD-1"
 
 
 class TestPagingACloudSearch:

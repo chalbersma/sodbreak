@@ -121,13 +121,55 @@ model_mix = ["planner.deep", "planner.deep", "planner.contrarian"]
 # base_url = "http://gpu-box.internal:11434/v1"
 # api_key_var = "TEAM_OLLAMA_KEY"
 
-# Every value in this section is private. Set them in config/sodbreak.local.toml, or export
-# SODBREAK_JIRA_URL, SODBREAK_JIRA_PROJECT_KEY, and SODBREAK_JIRA_JQL. An empty url stops the
+# The first three values here are private. Set them in config/sodbreak.local.toml, or export
+# SODBREAK_JIRA_URL, SODBREAK_JIRA_PROJECT_KEY, and SODBREAK_JIRA_EPIC. An empty url stops the
 # queue with a clear error, so an unconfigured checkout cannot reach anyone's Jira.
 [jira]
 url = ""
 project_key = ""
-jql = ""
+
+# One project owns one epic, and every unfinished issue under it is work for sodbreak. So
+# sodbreak composes the query rather than reading one:
+#
+#   parent = "ABC-12" AND statusCategory != Done ORDER BY priority DESC, created ASC
+#
+# The epic is the whole gate on what the agent touches, because WorkQueue.refresh writes
+# every matched issue into the store and nothing filters a second time. Start with an epic
+# that holds one issue. One issue proves the loop.
+#
+# statusCategory answers whether anyone still expects work on the issue. A workflow can close
+# an issue without setting a resolution, so a resolution test would hold that issue in the
+# queue forever. A person can rename a status and cannot rename a category.
+#
+# A board that spells the epic link as "Epic Link" or cf[10014] rejects `parent`. Pass
+# `sodbreak worker --jql` on such a board.
+epic = ""
+
+# The issue type a framework issue takes, such as "Task" or "Story". A failing maturity
+# target gets one Jira issue of this type, carrying a sbstandard:<target-id> label. That
+# issue then joins the same queue as any other.
+#
+# Empty files nothing. An issue of the wrong type is worse than no issue, because a board
+# rejects it and the reason reaches nobody.
+framework_type = ""
+
+# Let the worker file that issue with no person asking. Off by default, because filing an
+# issue writes to a real board. With it off, the target page drafts the issue and a person
+# presses the button.
+auto_file_framework = false
+
+# How many framework issues stay open in the epic at once, at most. The cap stops a project
+# with twenty failing targets from filling a board on its first poll.
+max_framework_issues = 3
+
+# How long a closed framework issue blocks a replacement, in days. A person can close such an
+# issue without the target improving, from a faulty council or a stale maturity record. Six
+# months gives time to repair the cause before the board fills again.
+#
+# A person is never blocked. The button on the target page files the issue whatever this
+# says. Set 0 to stop the worker from refiling on its own at all.
+refile_after_days = 180
+
 lease_seconds = 3600
 page_size = 50
 comment_on_question = true

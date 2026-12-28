@@ -34,7 +34,7 @@ Read the modules in this order.
 : The pull request contract, plus the branch guard that makes the human gate real.
 
 `jira.queue`
-: A JQL query in front, a lease behind.
+: One epic in front, a lease behind.
 
 `jira.feedback`
 : Carries a question to a person, and reads the answer back.
@@ -290,7 +290,7 @@ Jira owns what the work is. The record store owns who is working on it. A Jira s
 board owner's label, and a lease is a concurrency primitive, so the two stay apart. sodbreak
 writes no Jira status.
 
-Two workers reading one JQL query see one issue, so something has to break the tie.
+Two workers reading one epic see one issue, so something has to break the tie.
 `WorkQueue.claim` breaks it with a compare-and-set write through
 `RecordStore.put_if_unchanged`. The loser gets `False` back and moves to the next issue. No
 lock service is involved.

@@ -184,7 +184,7 @@ class WorkQueue:
         that flag to start one issue early, and a refresh runs on every poll, so merging it
         would put the issue back on hold seconds later.
 
-        :param jql: The query. ``None`` uses ``jira.jql``.
+        :param jql: The query. ``None`` composes one from ``jira.epic``.
         :param max_issues: Stop after this many issues.
         :returns: The items the query matched, as the store now holds them.
         """
@@ -249,7 +249,7 @@ class WorkQueue:
     def next_item(self, jql: str | None = None) -> WorkItem | None:
         """Refresh the queue and claim the first issue this worker can take.
 
-        :param jql: The query. ``None`` uses ``jira.jql``.
+        :param jql: The query. ``None`` composes one from ``jira.epic``.
         :returns: The leased item, or None when nothing is claimable.
         """
         for item in self.refresh(jql):

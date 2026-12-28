@@ -616,7 +616,7 @@ class Worker:
         :param max_polls: Stop after this many polls. ``0`` means no limit.
         :param stop_when_idle: Stop on the first poll that claims nothing, rather than
             waiting. An operator that wants to drain the queue once sets this.
-        :param jql: The query to poll. ``None`` uses ``jira.jql``.
+        :param jql: The query to poll. ``None`` composes one from ``jira.epic``.
         :returns: What the run produced. A keyboard interrupt returns the partial report
             rather than raising, so an operator who stops a worker still reads the total.
         """

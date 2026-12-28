@@ -253,7 +253,7 @@ def client(api: FakeApi) -> JiraClient:
     :param api: The fake API.
     :returns: The client.
     """
-    return JiraClient(url="https://jira.example.invalid", api=api, _jql="project = SOD")
+    return JiraClient(url="https://jira.example.invalid", api=api, _epic="SOD-1")
 
 
 @pytest.fixture

@@ -1,8 +1,8 @@
 """A Jira issue, its lease, and a question for a human.
 
-Jira supplies the work. A JQL query from configuration selects it, because the queue is a
-filter over an existing board. A project that marks work ready with a label needs a
-different query than one that uses a status.
+Jira supplies the work. One epic selects it, because a project owns one Jira project and one
+epic. Every unfinished issue under that epic is work for sodbreak, and
+:func:`~sodbreak.jira.queries.epic_queue` composes the query.
 
 A lease stops two workers from claiming one issue. The lease carries a timeout, so a
 crashed worker releases its issue rather than holding it forever.
@@ -141,9 +141,21 @@ class WorkItem(BaseModel):
     labels: list[str] = Field(default_factory=list)
     url: str = Field(default="")
     jira_status: str = Field(default="", description="The status name Jira reported.")
+    parent_key: str = Field(
+        default="",
+        description="The epic the issue hangs under. A reader confirms the queue from it.",
+    )
     jira_created_at: datetime | None = Field(
         default=None,
         description="When Jira created the issue. The start delay runs from this.",
+    )
+    jira_updated_at: datetime | None = Field(
+        default=None,
+        description="When Jira last changed the issue.",
+    )
+    resolved_at: datetime | None = Field(
+        default=None,
+        description="When Jira resolved the issue. None means no resolution is recorded.",
     )
     status: WorkItemStatus = WorkItemStatus.QUEUED
     lease: Lease | None = None

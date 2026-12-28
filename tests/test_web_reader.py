@@ -488,9 +488,11 @@ def make_work_item(
         labels=["agent", "security"],
         url=f"https://example.invalid/browse/{ISSUE_KEY}",
         jira_status="Ready for Agent",
+        parent_key="SOD-1",
         # A day before the seeded clock, so the six hour start delay has long elapsed. A
         # test that wants a held item sets this itself.
         jira_created_at=SEEDED_NOW - dt.timedelta(days=1),
+        jira_updated_at=SEEDED_NOW,
         status=status,
         lease=lease,
         branch=f"sodbreak/{ISSUE_KEY.lower()}",

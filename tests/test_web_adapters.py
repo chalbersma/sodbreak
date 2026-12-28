@@ -157,7 +157,12 @@ INSTANCES: dict[type[BaseModel], BaseModel] = {
     ),
     Cycle: make_cycle(stages=make_stages()),
     Lease: Lease(owner="worker-1", acquired_at=_NOW, expires_at=_NOW + dt.timedelta(hours=1)),
-    WorkItem: make_work_item().model_copy(update={"token_multiplier": 2.0}),
+    # A running item carries no resolution, so the fixture sets one here rather than in the
+    # shared builder. This class asks whether every field round trips, not whether the
+    # combination is one a real queue produces.
+    WorkItem: make_work_item().model_copy(
+        update={"token_multiplier": 2.0, "resolved_at": _NOW},
+    ),
     Question: make_question(options=["yes", "no"], answer="yes").model_copy(
         update={"jira_comment_id": "10042", "tool_call_id": "call-1"},
     ),
