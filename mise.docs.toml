@@ -6,9 +6,10 @@
 #
 # mise packages no graphviz, which PlantUML needs for a class diagram and a component diagram.
 # Install it with your own package manager. See docs/development.md.
+#
+# The Mermaid renderer is not here. It moved to mise.toml, because the worker renders a chart for
+# the Jira summary comment and the worker image installs mise.toml alone.
 [tools]
 java = "temurin-21.0.13+9.0.LTS" # runs PlantUML
 # The jar, not the native builds: those skip macos-x64. docs/conf.py runs it with `java -jar`.
 "github:plantuml/plantuml" = { version = "1.2026.10", asset_pattern = "plantuml-[0-9]*[0-9].jar", bin = "plantuml.jar" }
-# Renders Mermaid in Rust, with no browser or Node. docs/conf.py runs its mmdc-compatible subcommand.
-"github:Latias94/merman" = { version = "0.12.0", bin = "merman-cli" }

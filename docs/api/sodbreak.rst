@@ -34,4 +34,5 @@ Submodules
    sodbreak.config
    sodbreak.golden
    sodbreak.logging
+   sodbreak.mermaid
    sodbreak.sarif

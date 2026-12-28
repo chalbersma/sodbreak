@@ -24,11 +24,11 @@ help: ## Show this list
 # ---------------------------------------------------------------------------------------
 
 .PHONY: tools
-tools: ## Install the OS tools from mise.toml (python, uv, gitleaks)
+tools: ## Install the OS tools from mise.toml (python, uv, gitleaks, merman)
 	mise install
 
 .PHONY: tools-docs
-tools-docs: ## Install the diagram renderers from mise.docs.toml (java, plantuml, merman)
+tools-docs: ## Install the diagram renderers from mise.docs.toml (java, plantuml)
 	MISE_ENV=docs mise install
 
 .PHONY: tools-deploy

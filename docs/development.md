@@ -15,9 +15,9 @@ local developer and every Docker image, so the two cannot drift.
 
 | File | Load with | Supplies |
 | --- | --- | --- |
-| `mise.toml` | always | `uv`, Python 3.14, `gitleaks` |
+| `mise.toml` | always | `uv`, Python 3.14, `gitleaks`, merman |
 | `mise.sandbox.toml` | `MISE_ENV=sandbox` | `ripgrep` and every linter, for the Act sandbox image |
-| `mise.docs.toml` | `MISE_ENV=docs` | `java`, PlantUML, merman |
+| `mise.docs.toml` | `MISE_ENV=docs` | `java`, PlantUML |
 | `mise.deploy.toml` | `MISE_ENV=deploy` | `helm`, `kubectl`, `k3d`, `aws-cli`, `yq` |
 
 Each overlay extends `mise.toml` rather than replacing it. `MISE_ENV=sandbox mise install`
@@ -268,6 +268,12 @@ the text, so one diagram has one home.
 Mermaid renders through merman, a Rust renderer that needs no browser and no Node.
 `docs/_tools/mmdc.py` is a shim that supplies the `mmdc` compatible interface, because
 `mermaid_cmd` holds one command path and merman installs no `mmdc` alias.
+
+merman is pinned in `mise.toml` rather than in `mise.docs.toml`, and that placement is
+deliberate. The worker renders a Gantt chart for the Jira summary comment, through
+`sodbreak.mermaid`. The worker image installs `mise.toml` alone, so a docs-only pin would
+leave the worker with no renderer. Both callers find the binary through
+`sodbreak.mermaid.find_merman`.
 
 PlantUML renders through the jar that `mise.docs.toml` installs. A PlantUML class or component
 diagram needs graphviz, which mise does not package. So the diagrams here are Mermaid plus
