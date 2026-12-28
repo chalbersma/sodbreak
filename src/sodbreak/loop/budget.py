@@ -32,6 +32,9 @@ stop before its first request. See
 ``max_cycle_tokens`` has nothing left, so :meth:`CycleBudget.from_cycle` would refuse the
 turn before it started. That is the one case a person most wants to continue, so a turn
 reads ``budget.turn_tokens`` instead.
+
+:func:`repair_limits` is the third exception, and it reads no cycle remainder at all. Its
+own docstring says why.
 """
 
 from __future__ import annotations
@@ -50,6 +53,7 @@ __all__ = [
     "CycleBudget",
     "act_limits",
     "council_limits",
+    "repair_limits",
     "turn_limits",
 ]
 
@@ -80,6 +84,41 @@ def council_limits(settings: Settings, *, test_models: bool = False) -> UsageLim
     return UsageLimits(
         request_limit=settings.budget.act_request_limit,
         cost_limit=Decimal(str(settings.budget.council_run_usd)),
+    )
+
+
+def repair_limits(settings: Settings, *, test_models: bool = False) -> UsageLimits | None:
+    """Build the limits one repair pass carries, or refuse the pass outright.
+
+    This reads the ``repair_*`` ceilings alone. It takes no cycle remainder, and that is
+    deliberate rather than an oversight.
+
+    Every token limited Act run ends unverified. ``WrapUpAtLimits`` makes the final request
+    answer with no tools, so no check can run after it. A cycle that stopped at its ceiling
+    is therefore the exact case the repair pass most wants to serve, and a remainder of zero
+    would refuse it. One observed Act run spent 1.95M tokens, so one bounded dollar spent
+    saving it is a better trade than throwing it away over a lint error.
+
+    The pass stays bounded three ways. ``repair_run_usd`` caps the dollars, the two limits
+    cap the requests and the tool calls, and the executor runs the pass once per Act run.
+
+    :param settings: The resolved settings.
+    :param test_models: The run answers with ``TestModel`` rather than a provider.
+    :returns: The limits, or ``None`` when ``repair_run_usd`` is zero and the pass is off.
+    """
+    budget = settings.budget
+    if budget.repair_run_usd <= 0.0:
+        return None
+    limits = UsageLimits(
+        request_limit=budget.repair_request_limit,
+        tool_calls_limit=budget.repair_tool_calls_limit,
+    )
+    if test_models:
+        return limits
+    return UsageLimits(
+        request_limit=limits.request_limit,
+        tool_calls_limit=limits.tool_calls_limit,
+        cost_limit=Decimal(str(budget.repair_run_usd)),
     )
 
 

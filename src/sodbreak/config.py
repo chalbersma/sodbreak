@@ -458,6 +458,12 @@ class BudgetSettings(BaseModel):
     ``max_cycle_tokens``. A cycle that used its whole token ceiling would otherwise refuse
     every turn, so a run that stopped mid plan could never be told to continue. See
     :meth:`~sodbreak.loop.budget.CycleBudget.for_turn`.
+
+    The ``repair_*`` values bound the repair pass, which runs after an Act run fails the
+    verification gate. They sit apart from the ``act_*`` values because the task is
+    different. The repair agent reads a short prompt and fixes one check, where the Act
+    agent reads a repository and runs a plan. :attr:`repair_run_usd` at ``0.0`` turns the
+    pass off, which is why that one field allows zero where :attr:`act_run_usd` does not.
     """
 
     max_cycle_tokens: int = Field(default=6_000_000, gt=0)
@@ -474,6 +480,13 @@ class BudgetSettings(BaseModel):
     act_request_limit: int = Field(default=200, gt=0)
     act_tool_calls_limit: int = Field(default=400, gt=0)
     act_run_usd: float = Field(default=5.0, gt=0.0)
+    repair_run_usd: float = Field(
+        default=1.0,
+        ge=0.0,
+        description="Dollars one repair pass may spend. 0.0 turns the pass off.",
+    )
+    repair_request_limit: int = Field(default=40, gt=0)
+    repair_tool_calls_limit: int = Field(default=60, gt=0)
     council_run_usd: float = Field(default=2.0, gt=0.0)
 
 

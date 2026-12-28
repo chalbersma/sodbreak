@@ -27,6 +27,9 @@ An approval request is data, not a prompt
 :var ACTOR_ROLE: The ``[models]`` key the Act stage reads. The role sits here rather than in
     an executor, because the engine needs the name too. It credits that model as a commit
     co-author, and no executor reports which model ran. See :mod:`sodbreak.llm.authors`.
+:var REPAIRER_ROLE: The ``[models]`` key the repair pass reads. It sits beside
+    :data:`ACTOR_ROLE` for the same reason, and it falls back to it when the table holds no
+    such key.
 :var ALL_STEPS: What an empty :attr:`ActRequest.step_ids` means, for a reader of a log line.
 
 :class:`~sodbreak.models.cycle.ActUnverified` is re-exported here, because an executor
@@ -57,6 +60,7 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
 __all__ = [
     "ACTOR_ROLE",
     "ALL_STEPS",
+    "REPAIRER_ROLE",
     "ActError",
     "ActEvent",
     "ActExecutor",
@@ -73,6 +77,10 @@ __all__ = [
 #: The ``[models]`` key the Act stage reads. The engine resolves it to credit the model in a
 #: commit trailer, and an executor resolves it to build the agent.
 ACTOR_ROLE = "actor"
+
+#: The ``[models]`` key the repair pass reads. A table with no such key falls back to
+#: :data:`ACTOR_ROLE`, so the pass runs for a deployment that never configured it.
+REPAIRER_ROLE = "repairer"
 
 #: A request with no step ids runs the whole plan. The constant names that for a reader.
 ALL_STEPS = "all"
@@ -291,6 +299,10 @@ class ActResult:
     :ivar conversation_id: The conversation this run saved its messages under. A later run
         passes it back on :attr:`ActRequest.conversation_id` to continue from here.
         ``None`` means nothing was saved, which a dry run and a failed save both do.
+    :ivar repair_model: The model a repair pass ran on, when one ran. The Act stage credits
+        it as a commit co-author, because a repair pass that cleared the gate wrote part of
+        what commits. An empty string means no pass ran, so nothing gets credited for work
+        nobody did. See :mod:`sodbreak.llm.authors`.
     """
 
     cycle_id: str
@@ -306,6 +318,7 @@ class ActResult:
     dry_run: bool = False
     unverified: ActUnverified | None = None
     conversation_id: str | None = None
+    repair_model: str = ""
 
     @property
     def blocked(self) -> bool:

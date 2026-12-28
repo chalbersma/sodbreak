@@ -172,12 +172,14 @@ def make_result(
     questions: list[ActQuestion] | None = None,
     error: str | None = None,
     status: ActStepStatus = ActStepStatus.DONE,
+    repair_model: str = "",
 ) -> ActResult:
     """Build what a fake executor returns.
 
     :param questions: The approvals the run waits on.
     :param error: The failure message, when the run failed.
     :param status: How the one step ended.
+    :param repair_model: The model a repair pass ran on. An empty string means no pass ran.
     :returns: The result.
     """
     return ActResult(
@@ -191,6 +193,7 @@ def make_result(
         questions=questions or [],
         stopped=StopReason.BLOCKED if questions else StopReason.FINISHED,
         error=error,
+        repair_model=repair_model,
     )
 
 
@@ -1567,6 +1570,59 @@ class TestTheActDelivery:
         plan.president_model = "anthropic:claude-opus-5-5"
         await self.run(settings, registry, targets, tmp_path, git=git, state=CycleState(plan=plan))
         assert git.messages[0].count("Co-authored-by:") == 1
+
+    async def test_a_repair_pass_earns_its_own_credit(
+        self, settings: Settings, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A repair pass that cleared the gate wrote part of what commits."""
+        git = FakeGit(self.commit())
+        registry = ModelRegistry(models={"actor": "fireworks:deepseek-v3"})
+        plan = make_plan()
+        plan.president_model = "anthropic:claude-opus-5-5"
+        await self.run(
+            settings,
+            registry,
+            targets,
+            tmp_path,
+            git=git,
+            state=CycleState(plan=plan),
+            executor=FakeExecutor(make_result(repair_model="anthropic:claude-sonnet-5")),
+        )
+        assert git.messages[0].endswith(
+            "Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\n"
+            "Co-authored-by: deepseek-v3 <noreply@fireworks.ai>\n"
+            "Co-authored-by: Claude Sonnet 5 <noreply@anthropic.com>"
+        )
+
+    async def test_no_repair_pass_credits_no_repairer(
+        self, settings: Settings, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """An empty model string credits nobody, so no commit claims work nobody did."""
+        git = FakeGit(self.commit())
+        registry = ModelRegistry(models={"actor": "fireworks:deepseek-v3"})
+        plan = make_plan()
+        plan.president_model = "anthropic:claude-opus-5-5"
+        await self.run(settings, registry, targets, tmp_path, git=git, state=CycleState(plan=plan))
+        assert git.messages[0].count("Co-authored-by:") == 2
+
+    async def test_a_repairer_that_also_acted_is_credited_once(
+        self, settings: Settings, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The fallback runs the pass on the actor model, which is the common case."""
+        git = FakeGit(self.commit())
+        registry = ModelRegistry(models={"actor": "fireworks:deepseek-v3"})
+        plan = make_plan()
+        plan.president_model = "anthropic:claude-opus-5-5"
+        await self.run(
+            settings,
+            registry,
+            targets,
+            tmp_path,
+            git=git,
+            state=CycleState(plan=plan),
+            executor=FakeExecutor(make_result(repair_model="fireworks:deepseek-v3")),
+        )
+        assert git.messages[0].count("Co-authored-by:") == 2
 
     async def test_a_test_run_credits_nobody(
         self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path

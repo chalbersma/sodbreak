@@ -74,6 +74,10 @@ model_mix = ["planner.deep", "planner.deep", "planner.contrarian"]
 "planner.deep" = "fireworks:auto"
 "planner.contrarian" = "fireworks:nemotron-lightning-3p5-30b-a3b"
 "actor" = "fireworks:auto"
+# The repair pass, which runs after an Act run fails the repository's checks. Remove this
+# key and the pass runs on "actor" instead. Point it at a different model when a cheaper or
+# a more careful one fixes a lint error better than the model that wrote the change.
+"repairer" = "fireworks:auto"
 "evidence" = "fireworks:nemotron-lightning-3p5-30b-a3b"
 # A self hosted LiteLLM gateway works through the litellm prefix. It talks HTTP to the
 # gateway and needs no Python package.
@@ -242,6 +246,20 @@ act_request_limit = 200
 act_tool_calls_limit = 400
 act_run_usd = 5.0
 council_run_usd = 2.0
+# The repair pass bounds, which are much smaller because the job is much smaller. The pass
+# reads a short prompt, runs one check, and fixes what the output names. It carries no Act
+# history, so it starts near zero rather than near 59,000 input tokens per request.
+#
+# These read no cycle remainder on purpose. A token limited Act run always ends unverified,
+# because the final request answers with no tools and no check can run after it. So the
+# cycle that most wants a repair pass is the one with nothing left, and a remainder would
+# refuse it. One bounded dollar is a better trade than throwing a 1.95M token run away over
+# a lint error.
+#
+# Set repair_run_usd to 0.0 to turn the pass off.
+repair_run_usd = 1.0
+repair_request_limit = 40
+repair_tool_calls_limit = 60
 
 [storage]
 # dynamo | memory

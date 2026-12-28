@@ -294,6 +294,7 @@ instruction. After two redirects it gives up.
 `ActResult.unverified` then holds the attempt count and the failed check list.
 {meth}`~sodbreak.loop.stages.ActStage.run` reads it before `deliver`, so the stage fails and
 commits nothing. The worktree keeps the edits, so a retry under `max_act_runs` loses nothing.
+A [repair pass](#a-failed-check-gets-one-repair-pass) runs first and often saves the retry.
 
 ### Every check is a `make` target
 
@@ -371,6 +372,7 @@ The harness answers most of this, so sodbreak writes almost no limit logic.
 | Graceful stop at a limit | `WrapUpAtLimits()` |
 | Untrusted input defense | `PromptInjectionDefender()` |
 | A check before the commit | `RequireVerification(max_attempts=2)` |
+| Cost ceiling, one repair pass | `UsageLimits(cost_limit=...)` from `repair_limits` |
 | Bounded tool output | `ToolOutputLimits()` |
 
 `WrapUpAtLimits` matters more than it looks. A run that reaches a ceiling returns a partial
@@ -383,6 +385,62 @@ Nothing in the report says the ceiling was the reason. So the engine writes
 `StageRecord.token_limit`, which holds what the stage was allowed, and
 `StageRecord.hit_token_limit` compares it against what the stage used. See [the budget
 section](loop.md#every-stage-records-what-it-was-allowed).
+
+### A failed check gets one repair pass
+
+A failed gate used to cost a whole second Act run. One observed run spent 1.95M tokens across
+33 requests. Throwing that away because `make lint` reported one unused import is a bad
+trade.
+
+So the executor runs one small agent instead, right where the gate failed. It runs once per
+Act run, and the dollars it may spend are the whole of its freedom.
+
+**It reads a fresh prompt, not the Act history.** A retry continues the saved conversation,
+which already carries about 59,000 input tokens per request and an "implement the plan"
+persona. The repair agent gets `REPAIR_INSTRUCTIONS`, the failing command names, the shell
+rules, the check list, and the plan rationale with the step intents. It does not get the
+acceptance criteria or the file lists. It needs the intent of the change, so that it keeps
+it, not the instructions that produced it.
+
+**It reads the failing output itself.** Nothing hands it a log. `ActUnverified` carries the
+command names and never the output, so the agent runs each named check and reads what comes
+back. `git` and `make` are already on `act.allowed_commands`, so this needs no new privilege.
+A verdict naming no command means the run edited code and ran no check at all, and the prompt
+then asks for every check in the list.
+
+**The gate judges the repair, never the model.** `RepairReport` holds one field, a summary,
+and carries no success flag on purpose. The repair agent gets its own `RequireVerification`,
+and the verdict that agent earns is the one `ActResult.unverified` reports. A model that
+claims a fix while `make lint` still fails gets no commit.
+
+**It saves no conversation.** `ActResult.conversation_id` still names the Act conversation.
+Saving the repair context would move {meth}`~sodbreak.models.cycle.Cycle.conversation_id`
+onto it, and a later `sodbreak cycle say` would then continue the repair rather than the work.
+
+**It blocks on nobody.** The pass builds its capabilities with `deny_unanswered=True`. An
+automatic remedy that waits for a person is not a remedy.
+
+**One transcript holds both runs.** The pass appends a `repair` event naming the model and
+the failing commands, its own attempt events, and a `repair_result` event. So the cycle page
+reads as one story. The Act run failed the gate, the repair ran, and here is what happened.
+`usage` is the sum of the two runs and `tool_calls` concatenates, so the budget charges both
+with no second stage record.
+
+**A pass that breaks changes nothing.** The executor catches what the pass raises, logs it,
+appends a `repair_stopped` event, and returns the original verdict. The stage then fails
+exactly as it did before this feature existed.
+
+**The commit credits it.** A pass that cleared the gate wrote part of what commits, so
+`ActResult.repair_model` names the model and `ActStage.message` adds a third
+`Co-authored-by` trailer. A pass that never ran reports an empty string, and
+{func}`~sodbreak.llm.authors.authors_for` drops an empty value and a repeat. So the trailer
+appears only when a repairer worked, and only once when the repairer was also the actor.
+
+The `[models]` table picks the model. A `repairer` key runs the pass on that model, and a
+table with no such key falls back to `actor`. An unresolvable `repairer` value falls back the
+same way and logs one line, so a typo costs a log line rather than a cycle. `[budget]` holds
+the three ceilings, and `repair_run_usd = 0.0` turns the pass off. See
+[configuration](configuration.md#the-repair-pass).
 
 See [configuration](configuration.md) for the `[act]` and `[budget]` tables, and [the cycle
 loop](loop.md) for how `CycleBudget` narrows a per run ceiling to what the cycle has left.

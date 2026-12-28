@@ -27,6 +27,7 @@ from sodbreak.loop.budget import (
     CycleBudget,
     act_limits,
     council_limits,
+    repair_limits,
     turn_limits,
 )
 from sodbreak.models.cycle import CONTINUE_LABEL, Cycle, Stage, StageRecord
@@ -132,6 +133,42 @@ class TestTheActLimits:
             act_limits(settings, usd=-1.0)
 
 
+class TestTheRepairLimits:
+    """The repair pass reads its own three values, and no cycle remainder."""
+
+    def test_every_ceiling_comes_from_the_repair_values(self, settings: Settings) -> None:
+        limits = repair_limits(settings)
+        assert limits is not None
+        assert limits.request_limit == settings.budget.repair_request_limit
+        assert limits.tool_calls_limit == settings.budget.repair_tool_calls_limit
+        assert limits.cost_limit == Decimal(str(settings.budget.repair_run_usd))
+
+    def test_the_pass_is_cheaper_than_one_act_run(self, settings: Settings) -> None:
+        """The job is smaller, so the defaults say so. This guards an edit to either one."""
+        assert settings.budget.repair_run_usd < settings.budget.act_run_usd
+        assert settings.budget.repair_request_limit < settings.budget.act_request_limit
+
+    def test_zero_dollars_turns_the_pass_off(self, settings: Settings) -> None:
+        """The documented off switch. ``None`` is what the executor reads as "do not run"."""
+        settings.budget.repair_run_usd = 0.0
+        assert repair_limits(settings) is None
+
+    def test_a_negative_value_turns_it_off_too(self, settings: Settings) -> None:
+        """Nothing should produce one, and a negative cost limit would read as unlimited."""
+        settings.budget.repair_run_usd = -1.0
+        assert repair_limits(settings) is None
+
+    def test_no_token_ceiling_is_set(self, settings: Settings) -> None:
+        """No cycle remainder reaches this.
+
+        A token limited Act run always ends unverified, so a remainder would refuse the pass
+        in the one case it most wants to serve.
+        """
+        limits = repair_limits(settings)
+        assert limits is not None
+        assert limits.total_tokens_limit is None
+
+
 class TestTheTestPath:
     """A ceiling pydantic-ai cannot enforce is noise, not a guard."""
 
@@ -140,6 +177,12 @@ class TestTheTestPath:
 
     def test_a_test_act_run_carries_no_cost_ceiling(self, settings: Settings) -> None:
         assert act_limits(settings, test_models=True).cost_limit is None
+
+    def test_a_test_repair_pass_carries_no_cost_ceiling(self, settings: Settings) -> None:
+        limits = repair_limits(settings, test_models=True)
+        assert limits is not None
+        assert limits.cost_limit is None
+        assert limits.request_limit == settings.budget.repair_request_limit
 
     def test_a_test_act_run_keeps_every_other_ceiling(self, settings: Settings) -> None:
         """Only the price lookup is missing. The loop guard still has to work."""

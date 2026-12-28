@@ -971,9 +971,14 @@ class ActStage:
     def message(self, ctx: StageContext, plan: Plan, result: ActResult) -> str:
         """Build the commit message, with the trace in the trailers.
 
-        Two models wrote the change, so two can earn a credit. The president merged the
-        plan, and the actor carried it out. One model that did both earns one line, because
+        Up to three models wrote the change, so three can earn a credit. The president
+        merged the plan, the actor carried it out, and a repair pass may have got it past
+        the checks. One model that did two of those earns one line, because
         :func:`~sodbreak.llm.authors.authors_for` drops a repeat.
+
+        :attr:`~sodbreak.act.protocol.ActResult.repair_model` is empty when no repair pass
+        ran, and ``authors_for`` drops an empty value. So a commit credits the repairer only
+        when a repairer worked on it.
 
         :param ctx: The stage context.
         :param plan: The plan the run carried out.
@@ -986,7 +991,9 @@ class ActStage:
             targets=plan.targets(),
             step_ids=[step.step_id for step in result.steps if step.succeeded()],
             work_item_key="" if ctx.work_item is None else ctx.work_item.key,
-            co_authors=authors_for([plan.president_model, self.actor_model(ctx)]),
+            co_authors=authors_for(
+                [plan.president_model, self.actor_model(ctx), result.repair_model]
+            ),
         )
 
     @staticmethod

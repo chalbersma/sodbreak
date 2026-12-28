@@ -116,15 +116,22 @@ commit.
 
 ### The commit names the models that wrote it
 
-Two models shape one change. The meta council president merges the plan, and the Act model
-carries it out. So the commit credits both, and `sodbreak.llm.authors` builds the lines.
+Up to three models shape one change. The meta council president merges the plan, the Act
+model carries it out, and a [repair pass](act.md#a-failed-check-gets-one-repair-pass) may get
+it past the checks. So the commit credits each of them, and `sodbreak.llm.authors` builds
+the lines.
 
 The Plan credit goes to the president alone. Every member voted, and one member merged the
 drafts into the plan the run followed. Crediting all five would name four models whose text
 no commit carries.
 
-One model that ran both stages earns one line rather than two. `authors_for` drops a repeat,
-so a cycle with one model in the mix says so once.
+The repair credit appears only when a repair pass ran. `ActResult.repair_model` is an empty
+string otherwise, and `authors_for` drops an empty value. A commit that credits a repairer is
+a commit a repairer worked on.
+
+One model that ran two of the three stages earns one line rather than two. `authors_for`
+drops a repeat, so a cycle with one model in the mix says so once. The repair pass falls back
+to the actor model, so that is the common case rather than the rare one.
 
 The display name comes from `genai-prices`, which this project already reads for the dollar
 figure. So `anthropic:claude-opus-5-5` becomes `Claude Opus 5.5` with no table of this

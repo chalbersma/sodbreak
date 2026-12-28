@@ -398,7 +398,14 @@ swaps the whole mix. This is what makes a sweep cheap to run.
 "councilor.contrarian" = "anthropic:claude-sonnet-5"
 "planner.deep" = "anthropic:claude-opus-5-5"
 "actor" = "anthropic:claude-opus-5-5"
+"repairer" = "anthropic:claude-sonnet-5"
 ```
+
+`repairer` is the one optional role. It runs the [repair
+pass](act.md#a-failed-check-gets-one-repair-pass), which fixes a check the Act run broke.
+Remove the key and the pass runs on `actor`, so a deployment that never configured it still
+gets the pass. Point it at a different model when a cheaper or a more careful one fixes a
+lint error better than the model that wrote the change.
 
 pydantic-ai resolves the prefix itself. `anthropic:` reaches Claude. `fireworks:` reaches
 Fireworks AI. `litellm:` reaches a self hosted LiteLLM gateway over HTTP, and it needs no
@@ -576,6 +583,9 @@ turn_tokens = 2000000        # one Act turn a person asked for
 act_request_limit = 200      # one Act run, model requests
 act_tool_calls_limit = 400   # one Act run, tool calls
 act_run_usd = 5.0            # one Act run, dollars
+repair_run_usd = 1.0         # one repair pass, dollars. 0.0 turns the pass off
+repair_request_limit = 40    # one repair pass, model requests
+repair_tool_calls_limit = 60 # one repair pass, tool calls
 ```
 
 `max_cycle_tokens` is the value to watch. Act reads files and runs commands, and every
@@ -594,6 +604,24 @@ that used its whole token ceiling would otherwise refuse every turn, so a run th
 mid plan could never be told to continue. Nothing starts a turn except a person, so this
 ceiling bounds one deliberate ask rather than an unattended loop. See [a turn gets its own
 token allowance](act.md#a-turn-gets-its-own-token-allowance).
+
+### The repair pass
+
+The three `repair_*` values bound the [repair
+pass](act.md#a-failed-check-gets-one-repair-pass), which runs after an Act run fails the
+repository's checks. They sit apart from the `act_*` values because the task is different.
+The repair agent reads a short prompt and fixes one check. The Act agent reads a repository
+and runs a plan. So the defaults are much smaller.
+
+These read no cycle remainder, which is deliberate. Every token limited Act run ends
+unverified, because the final request answers with no tools and no check can run after it. So
+the cycle that most wants a repair pass is the one with nothing left, and a remainder would
+refuse it. The pass stays bounded three ways instead. `repair_run_usd` caps the dollars, the
+two limits cap the requests and the tool calls, and the pass runs once per Act run.
+
+`repair_run_usd = 0.0` turns the pass off. That is why this one field accepts zero where
+`act_run_usd` does not. A non-positive `act_run_usd` is a stopped cycle rather than a cheap
+run, so the loader refuses it.
 
 ## AWS endpoints
 

@@ -20,7 +20,14 @@ from typing import TYPE_CHECKING
 
 from sodbreak.act.conversations import BlobConversationStore, ConversationStores
 from sodbreak.act.dry_run import NOTE_DIR, DryRunExecutor
-from sodbreak.act.harness import ACTOR_ROLE, ActReport, HarnessExecutor, StepReport
+from sodbreak.act.harness import (
+    ACTOR_ROLE,
+    REPAIRER_ROLE,
+    ActReport,
+    HarnessExecutor,
+    RepairReport,
+    StepReport,
+)
 from sodbreak.act.protocol import (
     ALL_STEPS,
     ActError,
@@ -45,6 +52,7 @@ __all__ = [
     "ACTOR_ROLE",
     "ALL_STEPS",
     "NOTE_DIR",
+    "REPAIRER_ROLE",
     "ActError",
     "ActEvent",
     "ActExecutor",
@@ -58,6 +66,7 @@ __all__ = [
     "ConversationStores",
     "DryRunExecutor",
     "HarnessExecutor",
+    "RepairReport",
     "SandboxUnavailableError",
     "StepReport",
     "StopReason",

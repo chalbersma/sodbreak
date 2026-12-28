@@ -38,6 +38,7 @@ from sodbreak.act.harness import (
     ACTOR_ROLE,
     ATTEMPT_CHARS,
     FILE_TOOLS,
+    REPAIRER_ROLE,
     SHELL_TOOLS,
     VERIFICATION_ATTEMPTS,
     ActReport,
@@ -48,6 +49,7 @@ from sodbreak.act.harness import (
     mirror_path,
     outcomes_for,
     questions_for,
+    repair_prompt,
     sandbox_capability,
     shell_rules,
 )
@@ -61,7 +63,7 @@ from sodbreak.act.protocol import (
     StopReason,
 )
 from sodbreak.config import Sandbox, Settings
-from sodbreak.llm.registry import ModelRegistry
+from sodbreak.llm.registry import ModelRegistry, UnknownRoleError
 from sodbreak.models.plan import Plan, PlanStep, Risk
 
 if TYPE_CHECKING:
@@ -1083,3 +1085,419 @@ class TestChoosingTheCapabilityList:
             registry=ModelRegistry.for_testing([ACTOR_ROLE]),
         )
         assert "FileSystem" in names_of(executor.capabilities_for(act_request))
+
+
+class TestTheRepairCapabilityList:
+    """The repair pass reads its own three differences, and the rest of the list is shared.
+
+    The sharing matters as much as the differences. The repair agent gets the same sandbox,
+    the same path bound, the same command allowlist, and the same operator denylist. A
+    second list would be a second security surface to keep in step with the first.
+    """
+
+    @pytest.fixture
+    def executor(self, settings: Settings) -> HarnessExecutor:
+        """Build an executor that composes its own list.
+
+        :param settings: The resolved settings.
+        :returns: The executor.
+        """
+        settings.act.sandbox = Sandbox.LOCAL
+        return HarnessExecutor(
+            settings=settings,
+            registry=ModelRegistry.for_testing([ACTOR_ROLE]),
+        )
+
+    def test_it_never_waits_for_a_person(
+        self, executor: HarnessExecutor, act_request: ActRequest
+    ) -> None:
+        """An automatic remedy that blocks on a person is not a remedy."""
+        built = executor.repair_capabilities_for(act_request)
+        assert "DenyUnanswered" in names_of(built)
+
+    def test_it_denies_even_when_the_act_run_would_defer(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """``capabilities_for`` reads ``deny_unanswered``. This pass needs the opposite."""
+        settings.act.sandbox = Sandbox.LOCAL
+        executor = HarnessExecutor(
+            settings=settings,
+            registry=ModelRegistry.for_testing([ACTOR_ROLE]),
+            deny_unanswered=False,
+        )
+        assert "DenyUnanswered" not in names_of(executor.capabilities_for(act_request))
+        assert "DenyUnanswered" in names_of(executor.repair_capabilities_for(act_request))
+
+    def test_it_takes_the_repair_tool_budget(
+        self, executor: HarnessExecutor, act_request: ActRequest, settings: Settings
+    ) -> None:
+        built = executor.repair_capabilities_for(act_request)
+        assert find(built, "ToolBudgets").total == settings.budget.repair_tool_calls_limit
+
+    def test_it_persists_no_step(self, executor: HarnessExecutor, act_request: ActRequest) -> None:
+        """The pass runs no plan step, so there is nothing to resume."""
+        assert "StepPersistence" not in names_of(executor.repair_capabilities_for(act_request))
+
+    def test_it_keeps_the_gate(self, executor: HarnessExecutor, act_request: ActRequest) -> None:
+        """The gate judges the repair. Without it the model would judge itself."""
+        built = executor.repair_capabilities_for(act_request)
+        assert find(built, "RequireVerification").max_attempts == VERIFICATION_ATTEMPTS
+
+    def test_the_discovered_checks_reach_the_gate(
+        self, executor: HarnessExecutor, act_request: ActRequest
+    ) -> None:
+        """No second container probe runs, so the Act run's answer has to carry over."""
+        checks = RepoChecks(found=["make docs-lint"], reader="probe")
+        built = executor.repair_capabilities_for(act_request, checks)
+        assert find(built, "RequireVerification").verification_commands == (
+            checks.verification_patterns()
+        )
+
+    def test_it_keeps_the_command_allowlist(
+        self, executor: HarnessExecutor, act_request: ActRequest, settings: Settings
+    ) -> None:
+        built = executor.repair_capabilities_for(act_request)
+        assert find(built, "Shell").allowed_commands == list(settings.act.allowed_commands)
+
+    def test_an_injected_list_wins(self, settings: Settings, act_request: ActRequest) -> None:
+        """A test holds no capability, so the repair pass reaches no container either."""
+        executor = executor_with(reporting(ActReport()), settings)
+        assert executor.repair_capabilities_for(act_request) == []
+
+
+class TestTheRepairPrompt:
+    """The repair prompt is small, and it carries intent rather than instructions."""
+
+    @staticmethod
+    def verdict(*commands: str) -> ActUnverified:
+        """Build a gate verdict.
+
+        :param commands: The checks that failed.
+        :returns: The verdict.
+        """
+        return ActUnverified(attempts=2, failed_commands=list(commands))
+
+    def test_it_names_every_failed_check(self, act_request: ActRequest) -> None:
+        prompt = repair_prompt(act_request, self.verdict("make lint", "make test"))
+        assert "`make lint`" in prompt
+        assert "`make test`" in prompt
+
+    def test_an_empty_command_list_asks_for_every_check(self, act_request: ActRequest) -> None:
+        """An empty list means the run edited code and ran no check at all."""
+        prompt = repair_prompt(act_request, self.verdict())
+        assert "No check ran" in prompt
+
+    def test_it_carries_the_plan_intent(self, act_request: ActRequest) -> None:
+        """The agent has to keep the change, so it has to know what the change was for."""
+        prompt = repair_prompt(act_request, self.verdict("make lint"))
+        assert "Parameterize the user lookup query" in prompt
+        assert act_request.plan.rationale in prompt
+
+    def test_it_leaves_out_the_acceptance_criteria(self, act_request: ActRequest) -> None:
+        """Those are instructions for work another agent already did."""
+        prompt = repair_prompt(act_request, self.verdict("make lint"))
+        assert "No formatted SQL string remains" not in prompt
+
+    def test_it_leaves_out_the_file_list(self, act_request: ActRequest) -> None:
+        prompt = repair_prompt(act_request, self.verdict("make lint"))
+        assert "src/app/users.py" not in prompt
+
+    def test_it_is_much_shorter_than_the_act_prompt(self, act_request: ActRequest) -> None:
+        """The size is the point. A long prompt wastes the saving the pass exists for."""
+        assert len(repair_prompt(act_request, self.verdict("make lint"))) < len(
+            act_prompt(act_request)
+        )
+
+    def test_the_shell_rules_reach_it(self, settings: Settings, act_request: ActRequest) -> None:
+        """The agent runs commands, so it needs the same allowlist the Act agent read."""
+        prompt = repair_prompt(act_request, self.verdict("make lint"), rules=shell_rules(settings))
+        assert "one command per" in prompt.lower()
+
+    def test_the_check_list_reaches_it(self, act_request: ActRequest) -> None:
+        checks = RepoChecks(found=["make lint"], reader="probe")
+        prompt = repair_prompt(
+            act_request, self.verdict("make lint"), checks=checks.prompt_section()
+        )
+        assert checks.prompt_section() in prompt
+
+
+class TestTheRepairPass:
+    """A failed gate gets one bounded second agent, and the gate judges that one too.
+
+    Every test here scripts both agents. The Act gate and the repair gate are injected
+    rather than run, because ``RequireVerification`` needs a container to have anything to
+    verify. What these tests hold is the wiring: whether the pass runs, whose verdict
+    reaches the result, what the result reports, and what happens when the pass breaks.
+    """
+
+    FAILED = "make lint"
+
+    class Gated(HarnessExecutor):
+        """An executor whose two gates answer however a test asks.
+
+        :ivar repair_roles: Every role the repair pass asked for, so a test can read the
+            fallback rather than a log line.
+        """
+
+        def __init__(
+            self,
+            *,
+            act_failed: bool = True,
+            repair_failed: bool = False,
+            repair_raises: Exception | None = None,
+            **kwargs: Any,
+        ) -> None:
+            """Set up the executor.
+
+            :param act_failed: The Act gate reports a failed check.
+            :param repair_failed: The repair gate reports a failed check too.
+            :param repair_raises: What :meth:`build_repair_agent` raises instead of
+                answering.
+            :param kwargs: Passed on to :class:`HarnessExecutor`.
+            """
+            super().__init__(**kwargs)
+            self.act_failed = act_failed
+            self.repair_failed = repair_failed
+            self.repair_raises = repair_raises
+            self.repair_roles: list[str] = []
+
+        @staticmethod
+        def _verdict() -> ActUnverified:
+            """Build the verdict a gate reports.
+
+            :returns: The verdict.
+            """
+            return ActUnverified(attempts=2, failed_commands=[TestTheRepairPass.FAILED])
+
+        def build_agent(
+            self,
+            request: ActRequest,
+            checks: RepoChecks | None = None,
+            unverified: list[ActUnverified] | None = None,
+        ) -> Agent[None, Any]:
+            """Build the Act agent, and record the scripted verdict.
+
+            :param request: The run.
+            :param checks: What the pre-flight found.
+            :param unverified: Where the gate records its verdict.
+            :returns: The agent.
+            """
+            agent = super().build_agent(request, checks=checks, unverified=unverified)
+            if unverified is not None and self.act_failed:
+                unverified.append(self._verdict())
+            return agent
+
+        def build_repair_agent(
+            self,
+            request: ActRequest,
+            checks: RepoChecks | None,
+            unverified: list[ActUnverified],
+            role: str,
+        ) -> Agent[None, Any]:
+            """Build the repair agent, and record the scripted verdict.
+
+            :param request: The Act run that failed the gate.
+            :param checks: What the pre-flight found.
+            :param unverified: Where the gate records its verdict.
+            :param role: The role the pass runs as.
+            :returns: The agent.
+            """
+            self.repair_roles.append(role)
+            if self.repair_raises is not None:
+                raise self.repair_raises
+            agent = super().build_repair_agent(request, checks, unverified, role)
+            if self.repair_failed:
+                unverified.append(self._verdict())
+            return agent
+
+    @staticmethod
+    def answering(summary: str) -> FunctionModel:
+        """Build a model that answers once with a summary.
+
+        One payload validates for both output types. ``ActReport`` defaults its step list,
+        and ``RepairReport`` holds the summary alone.
+
+        :param summary: What the model says it did.
+        :returns: The model.
+        """
+
+        def answer(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[ToolCallPart(info.output_tools[0].name, {"summary": summary})]
+            )
+
+        return scripted(answer)
+
+    def executor(
+        self,
+        settings: Settings,
+        *,
+        roles: Sequence[str] = (ACTOR_ROLE,),
+        **kwargs: Any,
+    ) -> Gated:
+        """Build the scripted executor.
+
+        :param settings: The resolved settings.
+        :param roles: The roles the registry answers. The default holds no ``repairer``,
+            which is the fallback case.
+        :param kwargs: Passed on to :class:`Gated`.
+        :returns: The executor.
+        """
+        return self.Gated(
+            settings=settings,
+            registry=ModelRegistry.for_testing(list(roles), model=self.answering("fixed it")),
+            capabilities=[],
+            **kwargs,
+        )
+
+    async def test_a_passing_act_run_gets_no_repair_pass(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The pass is a remedy, so nothing runs it when there is nothing to remedy."""
+        executor = self.executor(settings, act_failed=False)
+        result = await executor.run(act_request)
+        assert executor.repair_roles == []
+        assert result.unverified is None
+        assert [event.type for event in result.events].count("repair") == 0
+
+    async def test_a_failed_gate_starts_one_pass(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        executor = self.executor(settings)
+        result = await executor.run(act_request)
+        assert len(executor.repair_roles) == 1
+        assert [event.type for event in result.events].count("repair") == 1
+
+    async def test_a_passing_repair_clears_the_verdict(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """This is the saving. The stage then commits the Act run's work as normal."""
+        result = await self.executor(settings).run(act_request)
+        assert result.unverified is None
+
+    async def test_the_gate_judges_the_repair_and_not_the_model(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The agent reports a fix while its own gate still reports a failed check."""
+        result = await self.executor(settings, repair_failed=True).run(act_request)
+        assert result.unverified is not None
+        assert result.unverified.failed_commands == [self.FAILED]
+        assert result.succeeded is False
+
+    async def test_the_transcript_reads_as_one_story(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """One cycle page, one transcript. The Act run failed, the repair ran, here is why."""
+        result = await self.executor(settings).run(act_request)
+        types = [event.type for event in result.events]
+        assert types.index("unverified") < types.index("repair")
+        assert types[-1] == "repair_result"
+
+    async def test_the_repair_event_names_the_failing_check(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        result = await self.executor(settings).run(act_request)
+        started = next(event for event in result.events if event.type == "repair")
+        assert started.payload["failed_commands"] == [self.FAILED]
+        assert started.payload["model"]
+
+    async def test_the_result_event_reports_what_the_gate_said(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        result = await self.executor(settings, repair_failed=True).run(act_request)
+        done = next(event for event in result.events if event.type == "repair_result")
+        assert done.payload["verified"] is False
+        assert done.payload["failed_commands"] == [self.FAILED]
+
+    async def test_the_usage_holds_both_runs(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """``ctx.budget.record`` reads one number, so the pass has to be inside it."""
+        one = await self.executor(settings, act_failed=False).run(act_request)
+        two = await self.executor(settings).run(act_request)
+        assert two.usage.requests > one.usage.requests
+
+    async def test_the_summary_counts_both_runs_of_tool_calls(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """One result, one count. The stage record reads it, so the pass has to be in it."""
+        result = await self.executor(settings).run(act_request)
+        assert f"{len(result.tool_calls)} tool calls" in result.summary()
+
+    async def test_the_result_names_the_model_the_pass_ran_on(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The Act stage credits it as a commit co-author, so the result has to carry it."""
+        result = await self.executor(settings).run(act_request)
+        assert result.repair_model
+
+    async def test_no_pass_names_no_model(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """An empty string credits nobody, so no commit claims work nobody did."""
+        result = await self.executor(settings, act_failed=False).run(act_request)
+        assert result.repair_model == ""
+
+    async def test_a_pass_that_raised_names_no_model_either(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """It wrote nothing that reaches a commit, because nothing commits at all."""
+        broken = UsageLimitExceeded("the repair pass ran out")
+        result = await self.executor(settings, repair_raises=broken).run(act_request)
+        assert result.repair_model == ""
+
+    async def test_the_pass_falls_back_to_the_actor_role(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """A deployment that never configured ``repairer`` still gets the pass."""
+        executor = self.executor(settings)
+        await executor.run(act_request)
+        assert executor.repair_roles == [ACTOR_ROLE]
+
+    async def test_a_configured_role_wins(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        executor = self.executor(settings, roles=(ACTOR_ROLE, REPAIRER_ROLE))
+        await executor.run(act_request)
+        assert executor.repair_roles == [REPAIRER_ROLE]
+
+    async def test_zero_dollars_turns_the_pass_off(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The documented off switch. The Act verdict then passes through unchanged."""
+        settings.budget.repair_run_usd = 0.0
+        executor = self.executor(settings)
+        result = await executor.run(act_request)
+        assert executor.repair_roles == []
+        assert result.unverified is not None
+
+    async def test_a_pass_that_raises_leaves_the_verdict_alone(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """A remedy that breaks must not turn a clean failure into a crash."""
+        broken = UsageLimitExceeded("the repair pass ran out")
+        result = await self.executor(settings, repair_raises=broken).run(act_request)
+        assert result.unverified is not None
+        assert result.unverified.failed_commands == [self.FAILED]
+        stopped = next(event for event in result.events if event.type == "repair_stopped")
+        assert "ran out" in stopped.payload["reason"]
+
+    async def test_a_broken_repairer_model_raises_nothing(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """A typo in ``[models]`` costs a log line, not a cycle."""
+        broken = UnknownRoleError("the table holds no such role")
+        result = await self.executor(settings, repair_raises=broken).run(act_request)
+        assert result.unverified is not None
+        assert result.stopped is StopReason.FINISHED
+
+    async def test_the_act_conversation_stays_the_one_a_person_continues(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """The regression this guards would break ``sodbreak cycle say``.
+
+        A saved repair context would move ``Cycle.conversation_id`` onto the small prompt,
+        and a later turn would then continue the repair rather than the work.
+        """
+        result = await self.executor(settings).run(act_request)
+        assert result.conversation_id is None

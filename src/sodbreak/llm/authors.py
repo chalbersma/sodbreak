@@ -1,7 +1,8 @@
 """Name the models that co-authored a commit.
 
-A cycle writes code that two models shaped. The meta council president merged the plan, and
-the Act model carried it out. A commit that names neither hides who wrote it.
+A cycle writes code that up to three models shaped. The meta council president merged the
+plan, the Act model carried it out, and a repair pass may have got it past the checks. A
+commit that names none of them hides who wrote it.
 
 So :func:`authors_for` turns a model string into one ``Co-authored-by`` value, and
 :func:`sodbreak.forges.workspace.commit_message` writes it as a trailer. The convention is
