@@ -31,6 +31,40 @@ A stale record drops rather than raising
 : A record an older version wrote fails validation. The reader returns `None` for that row.
   A page that loses one row is more useful than a page that returns a 500.
 
+## The header says whether a worker runs
+
+Every page header carries one badge beside the project name. It reads `worker: running`,
+`worker: idle`, `worker: down`, `worker: none`, or `worker: unknown`. Hovering it shows the
+worker id and either the issue it holds or how long ago it last wrote.
+
+The badge is there because an empty queue and a dead worker look the same on every other
+page. A work item sitting at `queued` tells you nothing about whether anything will pick it
+up.
+
+The five words mean five different things.
+
+`running`
+: A worker wrote recently, and it holds an issue or a cycle.
+
+`idle`
+: A worker wrote recently, and it holds nothing. The queue is empty or everything in it is
+  held.
+
+`down`
+: A worker wrote once and then stopped writing. The tooltip carries the age and the reason,
+  when the worker managed to record one.
+
+`none`
+: The store answered and holds no worker record. Nothing has ever run against this store.
+
+`unknown`
+: The record store did not answer. This is not the same as `none`.
+
+The badge is a liveness signal rather than a health check. It proves a worker wrote
+recently. It does not prove the worker reaches Jira, and it does not prove a cycle makes
+progress. See [the worker heartbeat](loop.md#the-worker-heartbeat) for what the worker
+writes and when.
+
 ## The dashboard plots a band, not an average
 
 The dashboard shows one row per maturity band. It shows no project average on purpose.

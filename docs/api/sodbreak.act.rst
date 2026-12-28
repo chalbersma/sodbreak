@@ -17,3 +17,4 @@ Submodules
    sodbreak.act.dry_run
    sodbreak.act.harness
    sodbreak.act.protocol
+   sodbreak.act.sandbox

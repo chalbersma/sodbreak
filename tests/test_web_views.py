@@ -27,6 +27,9 @@ from sodbreak.models.cycle import CycleStatus, StageStatus
 from sodbreak.models.score import MaturityMove
 from sodbreak.models.usage import Usage
 from sodbreak.models.work import QuestionStatus, WorkItemStatus
+from sodbreak.models.worker import WorkerState
+from sodbreak.storage.base import StorageError
+from sodbreak.storage.keys import WORKER_PARTITION
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
 from sodbreak.web.reader import StoreReader
 from sodbreak.web.views import VIEW_MODULES
@@ -43,6 +46,7 @@ from test_web_reader import (
     SEEDED_NOW,
     STANDALONE_COUNCIL_ID,
     TARGET_IDS,
+    make_beat,
     make_cycle,
     make_registry,
     make_stages,
@@ -51,6 +55,7 @@ from test_web_reader import (
     put_act_transcript,
     put_cycle,
     put_work,
+    put_worker,
     seed,
 )
 
@@ -255,6 +260,86 @@ class TestDashboard:
     def test_the_header_hides_a_zero_count(self, bare: FlaskClient) -> None:
         """A badge reading zero is noise."""
         assert 'class="badge"' not in page(bare, "/")
+
+
+class TestTheWorkerBadge:
+    """Whether a worker runs, on every page.
+
+    The web process shares nothing with the worker but the two stores. So an empty queue
+    and a dead worker look the same on every other page, and a work item sitting at
+    ``queued`` says nothing about whether anything will take it.
+    """
+
+    @pytest.mark.parametrize(
+        "path",
+        ["/", "/targets/", "/cycles/", "/work/", "/questions/", "/settings/"],
+    )
+    def test_every_page_carries_the_badge(self, client: FlaskClient, path: str) -> None:
+        """A person reading one page should not have to visit another to learn this.
+
+        The list is the navigation, rather than :data:`PAGES`. An htmx fragment renders no
+        header, because it replaces one element inside a page that already has one.
+        """
+        assert "worker: idle" in page(client, path)
+
+    def test_a_waiting_worker_reads_as_idle(self, client: FlaskClient) -> None:
+        body = page(client, "/")
+        assert 'class="tag ok"' in body
+        assert "worker: idle" in body
+
+    def test_a_working_worker_reads_as_running(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        put_worker(records, make_beat(state=WorkerState.RUNNING, issue_key=ISSUE_KEY))
+        body = page(client, "/")
+        assert "worker: running" in body
+        assert ISSUE_KEY in body
+
+    def test_a_worker_that_stopped_writing_reads_as_down(
+        self,
+        client: FlaskClient,
+        seeded_clock: time_machine.Coordinates,
+    ) -> None:
+        """This is the whole point. The queue looks the same either way."""
+        seeded_clock.shift(dt.timedelta(days=1))
+        body = page(client, "/")
+        assert "worker: down" in body
+        assert 'class="tag bad"' in body
+
+    def test_a_dead_worker_shows_what_killed_it(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        seeded_clock: time_machine.Coordinates,
+    ) -> None:
+        """The word down alone sends a person to the container logs for no reason."""
+        put_worker(records, make_beat(note="JiraError: the name does not resolve"))
+        seeded_clock.shift(dt.timedelta(days=1))
+        assert "the name does not resolve" in page(client, "/")
+
+    def test_an_empty_store_reads_as_none(self, bare: FlaskClient) -> None:
+        """Nothing has ever run here, which is not the same as a death."""
+        assert "worker: none" in page(bare, "/")
+
+    def test_a_store_that_does_not_answer_reads_as_unknown(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """An error page renders through the same processor, so a raise would hide the first."""
+        answers = records.query
+
+        def refuse(pk: str, sk_prefix: str | None = None, limit: int | None = None) -> Any:
+            if pk == WORKER_PARTITION:
+                raise StorageError("the table is gone")
+            return answers(pk, sk_prefix=sk_prefix, limit=limit)
+
+        records.query = refuse  # type: ignore[method-assign]
+        body = page(client, "/")
+        assert "worker: unknown" in body
+        assert 'class="tag warn"' in body
 
 
 class TestProposalDecision:

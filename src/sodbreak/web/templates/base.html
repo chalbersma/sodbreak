@@ -23,6 +23,15 @@
     <header class="bar">
       <a class="brand" href="{{ url_for('dashboard.index') }}">sodbreak</a>
       <span class="project">{{ project_id }}</span>
+      {#
+        The worker badge. The web process cannot see the worker, so this reads the heartbeat
+        the worker writes. "down" means a worker wrote once and then stopped writing.
+      #}
+      {% if worker_fleet %}
+        <span class="tag {{ worker_fleet.tone }}" title="{{ worker_fleet.detail }}">
+          worker: {{ worker_fleet.label }}
+        </span>
+      {% endif %}
       <nav>
         <a href="{{ url_for('dashboard.index') }}">Dashboard</a>
         <a href="{{ url_for('targets.index') }}">Targets</a>

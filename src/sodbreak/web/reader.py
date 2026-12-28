@@ -27,6 +27,7 @@ scan over a growing table.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -41,8 +42,10 @@ from sodbreak.models.cycle import Cycle, CycleStatus, Stage, StageRecord
 from sodbreak.models.plan import Plan
 from sodbreak.models.score import ProjectState, Scorecard
 from sodbreak.models.work import Question, QuestionStatus, WorkItem, WorkItemStatus
+from sodbreak.models.worker import WorkerFleet, WorkerHeartbeat
 from sodbreak.storage.base import Record, RecordKind, StorageError
 from sodbreak.storage.keys import (
+    WORKER_PARTITION,
     ballot_round_prefix,
     council_key,
     cycle_key,
@@ -55,6 +58,7 @@ from sodbreak.storage.keys import (
     transcript_blob_key,
     verdict_prefix,
     work_key,
+    worker_prefix,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
@@ -473,6 +477,36 @@ class StoreReader:
         :returns: The open questions, newest first.
         """
         return self.questions(status=QuestionStatus.OPEN, limit=limit)
+
+    # --- the workers ---------------------------------------------------------------------
+
+    def workers(self, limit: int = DEFAULT_LIMIT) -> list[WorkerHeartbeat]:
+        """Read what every worker last said about itself.
+
+        The web process shares nothing with a worker but the two stores, so this query is
+        the only way a page can say whether anything runs. One query returns every worker,
+        because every worker writes into one partition.
+
+        A heartbeat carries no status, so the status index never holds one. That is why
+        this reads a partition rather than a status.
+
+        :param limit: Stop after this many workers.
+        :returns: The heartbeats, the freshest first.
+        """
+        found = _models(
+            WorkerHeartbeat,
+            self.records.query(WORKER_PARTITION, sk_prefix=worker_prefix()),
+        )
+        found.sort(key=lambda beat: beat.updated_at, reverse=True)
+        return found[:limit]
+
+    def fleet(self, now: dt.datetime | None = None) -> WorkerFleet:
+        """Reduce every worker to the one word the page header shows.
+
+        :param now: The current time. ``None`` reads the clock.
+        :returns: The fleet.
+        """
+        return WorkerFleet.of(self.workers(), now or dt.datetime.now(tz=dt.UTC))
 
     # --- health ------------------------------------------------------------------------
 

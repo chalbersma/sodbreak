@@ -5,7 +5,7 @@ that issue, it reports the outcome back to the queue, and it runs the Act turns 
 for. Everything else arrives already built, so this module holds no construction logic and
 no stage logic.
 
-Five behaviours in here need stating, because each one is a decision rather than an
+Six behaviours in here need stating, because each one is a decision rather than an
 implementation detail.
 
 A requested turn runs before a new issue
@@ -33,11 +33,18 @@ One bad cycle does not stop the worker
     first stage, such as git refusing to create the worktree. The loop catches that, marks
     the item failed, and polls again. An unattended worker that dies on one bad issue stops
     working on every other issue too, which is the worse failure.
+
+The worker says whether it runs
+    The web process shares nothing with the worker but the two stores, so it cannot see a
+    process or a port. The worker writes one :class:`~sodbreak.models.worker.WorkerHeartbeat`
+    record on a timer, and the page header reads it. A worker that dies writes nothing, and
+    the record then goes stale. See :meth:`Worker._pulse`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import enum
 import logging
 from dataclasses import dataclass, field
@@ -48,6 +55,9 @@ from sodbreak.loop.engine import CycleEngine
 from sodbreak.loop.stages import next_turn
 from sodbreak.models.cycle import CycleStatus, StageStatus
 from sodbreak.models.work import WorkItemStatus
+from sodbreak.models.worker import WorkerHeartbeat, WorkerState
+from sodbreak.storage.base import Record, RecordKind, StorageError
+from sodbreak.storage.keys import worker_key
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from pathlib import Path
@@ -65,12 +75,16 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.storage.base import BlobStore, RecordStore
     from sodbreak.targets.registry import TargetRegistry
 
-__all__ = ["MIN_HEARTBEAT_SECONDS", "Worker", "WorkerReport", "WorkerStop"]
+__all__ = ["MAX_PULSE_SECONDS", "MIN_HEARTBEAT_SECONDS", "Worker", "WorkerReport", "WorkerStop"]
 
 LOGGER = logging.getLogger(__name__)
 
 #: The shortest lease renewal interval the worker uses, whatever the configuration says.
 MIN_HEARTBEAT_SECONDS = 1.0
+
+#: The longest gap between two heartbeat writes, whatever ``worker.poll_seconds`` says. A
+#: worker that polls once an hour would otherwise look dead for most of that hour.
+MAX_PULSE_SECONDS = 60.0
 
 
 class WorkerStop(enum.StrEnum):
@@ -163,14 +177,26 @@ class Worker:
     :ivar poll_seconds: How long to wait after a poll that claimed nothing.
     :ivar heartbeat_seconds: How often to renew the lease while a cycle runs. ``0.0``
         renews nothing, which suits a short dry run.
+    :ivar pulse_seconds: How often to write this worker's own heartbeat record. ``0.0``
+        writes nothing, which keeps every direct construction and every test quiet.
     :ivar dry_run: Push nothing and open no pull request.
+    :ivar state: What the worker does right now.
+    :ivar cycle_id: The cycle running now, when a requested turn names one.
+    :ivar issue_key: The issue running now, when a claim holds one.
     """
 
     queue: WorkQueue
     engine: CycleEngine
     poll_seconds: float = 30.0
     heartbeat_seconds: float = 0.0
+    pulse_seconds: float = 0.0
     dry_run: bool = False
+
+    # The loop writes these three, and :meth:`_pulse` reads them. Keeping them here puts
+    # every heartbeat write on one timer rather than scattering writes through the loop.
+    state: WorkerState = field(default=WorkerState.IDLE, init=False)
+    cycle_id: str | None = field(default=None, init=False)
+    issue_key: str | None = field(default=None, init=False)
 
     @classmethod
     def from_settings(
@@ -229,6 +255,7 @@ class Worker:
             engine=engine,
             poll_seconds=settings.worker.poll_seconds,
             heartbeat_seconds=heartbeat_interval(settings),
+            pulse_seconds=pulse_interval(settings),
             dry_run=dry_run,
         )
 
@@ -242,6 +269,10 @@ class Worker:
         """
         self.queue.set_status(item.key, WorkItemStatus.RUNNING)
         beat = self._start_heartbeat(item.key)
+        # The engine names the cycle itself, so this worker reports the issue alone until
+        # the run returns. An operator reading the header wants to know work happens, and
+        # the issue key is what the queue page already shows.
+        self._state_is(WorkerState.RUNNING, issue_key=item.key)
         try:
             result = await self.engine.run(work_item=item, dry_run=self.dry_run)
         except Exception:
@@ -250,6 +281,7 @@ class Worker:
             return None
         finally:
             await _stop(beat)
+            self._state_is(WorkerState.IDLE)
         self._report(item, result)
         return result
 
@@ -313,6 +345,7 @@ class Worker:
         # Read the turn number before the run. The engine numbers the turn the same way, and
         # a run that fails before it writes a transcript records no label to count.
         number = next_turn(cycle)
+        self._state_is(WorkerState.RUNNING, issue_key=cycle.work_item_key, cycle_id=ask.cycle_id)
         try:
             result = await self.engine.continue_act(
                 cycle,
@@ -323,6 +356,8 @@ class Worker:
             LOGGER.exception("turn on cycle %s raised", ask.cycle_id)
             self._finish_turn(queue, ask, error=f"{type(exc).__name__}: {exc}")
             return None
+        finally:
+            self._state_is(WorkerState.IDLE)
         outcome = result.outcomes[-1]
         self._finish_turn(
             queue,
@@ -428,6 +463,89 @@ class Worker:
                 LOGGER.warning("the lease on %s is gone, so renewal stops", issue_key)
                 return
 
+    # --- this worker's own heartbeat -----------------------------------------------------
+
+    def _state_is(
+        self,
+        state: WorkerState,
+        *,
+        issue_key: str | None = None,
+        cycle_id: str | None = None,
+    ) -> None:
+        """Record what this worker does now, for the next heartbeat to carry.
+
+        :param state: What the worker does now.
+        :param issue_key: The issue running now, or None.
+        :param cycle_id: The cycle running now, or None.
+        """
+        self.state = state
+        self.issue_key = issue_key
+        self.cycle_id = cycle_id
+
+    def _start_pulse(self, report: WorkerReport) -> asyncio.Task[None] | None:
+        """Start the task that writes this worker's heartbeat.
+
+        :param report: The running report, which supplies the counters.
+        :returns: The task, or None when the heartbeat is off.
+        """
+        if self.pulse_seconds <= 0.0:
+            return None
+        return asyncio.create_task(self._pulse(report))
+
+    async def _pulse(self, report: WorkerReport) -> None:
+        """Write this worker's heartbeat until the task is cancelled.
+
+        This runs on its own timer rather than inside the poll loop. The loop does not poll
+        while a cycle runs, and an Act run takes minutes. A heartbeat tied to the poll would
+        go stale during the one period real work happens, so the page would report a fault
+        on a healthy worker.
+
+        :param report: The running report, which supplies the counters.
+        """
+        while True:
+            await asyncio.sleep(self.pulse_seconds)
+            self._write_pulse(report)
+
+    def _write_pulse(
+        self,
+        report: WorkerReport,
+        *,
+        state: WorkerState | None = None,
+        note: str | None = None,
+    ) -> None:
+        """Write one heartbeat record.
+
+        A store that refuses the write logs a warning and nothing else. A worker that died
+        because it could not describe itself would be a worse outcome than a page that
+        cannot say whether it runs.
+
+        :param report: The running report, which supplies the counters.
+        :param state: The state to write. ``None`` writes :attr:`state`.
+        :param note: Why the worker stopped, or what the last poll refused.
+        """
+        if self.pulse_seconds <= 0.0:
+            return
+        beat = WorkerHeartbeat(
+            worker_id=self.queue.owner,
+            state=self.state if state is None else state,
+            interval_seconds=self.pulse_seconds,
+            polls=report.polls,
+            cycles=len(report.cycles),
+            cycle_id=self.cycle_id,
+            issue_key=self.issue_key,
+            note=note,
+            updated_at=dt.datetime.now(tz=dt.UTC),
+        )
+        pk, sk = worker_key(beat.worker_id)
+        # A plain put, not a conditional one. One worker owns one record, so no second
+        # writer can race it. The record carries no status, which keeps it out of the
+        # sparse index the queue pages read.
+        record = Record(pk=pk, sk=sk, kind=RecordKind.WORKER, data=beat.model_dump(mode="json"))
+        try:
+            self.queue.records.put(record)
+        except StorageError as exc:
+            LOGGER.warning("this worker could not write its heartbeat: %s", exc)
+
     # --- the loop ------------------------------------------------------------------------
 
     async def run(
@@ -456,6 +574,11 @@ class Worker:
             rather than raising, so an operator who stops a worker still reads the total.
         """
         report = WorkerReport()
+        note: str | None = None
+        # Write once before the first poll. A worker that waits a whole interval would leave
+        # the page saying nothing runs while it starts, which is the wrong answer.
+        self._write_pulse(report)
+        pulse = self._start_pulse(report)
         try:
             while True:
                 report.polls += 1
@@ -488,6 +611,16 @@ class Worker:
                     await asyncio.sleep(self.poll_seconds)
         except KeyboardInterrupt:
             report.stop = WorkerStop.INTERRUPT
+        except Exception as exc:
+            # Record why, then let it go. The loop has no answer for a fault it did not
+            # expect, and a worker that hid one would keep the container alive while doing
+            # nothing. The note is the only account a page gets of a death like this.
+            note = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            await _stop(pulse)
+            self._state_is(WorkerState.STOPPED)
+            self._write_pulse(report, note=note or str(report.stop))
         LOGGER.info("worker finished: %s", report.summary())
         return report
 
@@ -502,10 +635,26 @@ def heartbeat_interval(settings: Settings) -> float:
     return max(share, MIN_HEARTBEAT_SECONDS)
 
 
-async def _stop(task: asyncio.Task[None] | None) -> None:
-    """Cancel the heartbeat task and wait for it to finish.
+def pulse_interval(settings: Settings) -> float:
+    """Work out how often the worker writes its own heartbeat.
 
-    :param task: The task, or None when renewal was off.
+    The poll interval is the natural rate, because a worker that polls every 30 seconds is
+    plainly alive every 30 seconds. A long poll interval is the exception. A worker that
+    polls once an hour still writes every :data:`MAX_PULSE_SECONDS`, so a page notices a
+    death in minutes rather than in hours.
+
+    :param settings: The resolved settings.
+    :returns: The interval in seconds, never above :data:`MAX_PULSE_SECONDS`.
+    """
+    return min(settings.worker.poll_seconds, MAX_PULSE_SECONDS)
+
+
+async def _stop(task: asyncio.Task[None] | None) -> None:
+    """Cancel one background task and wait for it to finish.
+
+    The lease renewal and this worker's own heartbeat both run this way.
+
+    :param task: The task, or None when the writer was off.
     """
     if task is None:
         return

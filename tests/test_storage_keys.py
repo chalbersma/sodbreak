@@ -55,6 +55,16 @@ class TestPartitions:
         assert partition == work
         assert sort == "QUESTION#q-1"
 
+    def test_every_worker_shares_one_partition(self) -> None:
+        """So one query returns every worker, which is what a page header reads."""
+        first = keys.worker_key("box-a-1")
+        second = keys.worker_key("box-b-2")
+        assert first[0] == second[0] == keys.WORKER_PARTITION
+        assert first[1] != second[1]
+
+    def test_a_worker_heartbeat_names_the_worker_in_its_sort_key(self) -> None:
+        assert keys.worker_key("box-1234") == ("WORKER", "WORKER#box-1234")
+
 
 class TestSortOrder:
     """A prefix query has to return run order, not alphabetical order."""
@@ -110,6 +120,15 @@ class TestPrefixes:
         assert keys.verdict_key("cy-1", "zen-explicit")[1].startswith(prefix)
         assert not keys.plan_key("cy-1")[1].startswith(prefix)
         assert not keys.stage_key("cy-1", 0, "improve")[1].startswith(prefix)
+
+    def test_the_worker_prefix_selects_every_heartbeat(self) -> None:
+        prefix = keys.worker_prefix()
+        assert keys.worker_key("box-1")[1].startswith(prefix)
+        assert keys.worker_key("box-2")[1].startswith(prefix)
+
+    def test_the_worker_prefix_excludes_the_meta_sort_key(self) -> None:
+        """Nothing writes a META record there today, and this says it cannot creep in."""
+        assert not keys.META.startswith(keys.worker_prefix())
 
 
 class TestBlobKeys:

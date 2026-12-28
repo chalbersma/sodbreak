@@ -322,6 +322,20 @@ select {
   white-space: nowrap;
 }
 
+.tag.ok {
+  padding: 0 0.4em;
+  border: 1px solid var(--ok);
+  background: #f0faf4;
+  color: var(--ok);
+  white-space: nowrap;
+}
+
+/* The worker badge sits in the bar beside the project name, so it needs no extra spacing
+   of its own. The cursor is the hint that the title text is worth reading. */
+.bar .tag {
+  cursor: help;
+}
+
 /* One form field with its label, its control, and its hint stacked. */
 .field {
   display: flex;

@@ -21,4 +21,5 @@ Submodules
    sodbreak.cli.serve_cmd
    sodbreak.cli.storage_cmd
    sodbreak.cli.targets_cmd
+   sodbreak.cli.work_cmd
    sodbreak.cli.worker_cmd

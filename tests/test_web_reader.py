@@ -57,6 +57,7 @@ from sodbreak.models.work import (
     WorkItem,
     WorkItemStatus,
 )
+from sodbreak.models.worker import WorkerHeartbeat, WorkerState
 from sodbreak.storage.base import Record, RecordKind, StorageError
 from sodbreak.storage.keys import (
     ballot_key,
@@ -69,6 +70,7 @@ from sodbreak.storage.keys import (
     transcript_blob_key,
     verdict_key,
     work_key,
+    worker_key,
 )
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
 from sodbreak.targets.registry import TargetRegistry
@@ -97,6 +99,9 @@ OPEN_QUESTION_ID = "q-open"
 
 #: The question somebody already answered.
 ANSWERED_QUESTION_ID = "q-done"
+
+#: The worker the seeded store describes. One worker, idle, having written just now.
+WORKER_ID = "box-123"
 
 #: The targets the seeded library holds, lowest maturity first.
 TARGET_IDS = ("demo-one", "demo-two", "demo-three")
@@ -694,6 +699,43 @@ def put_question(records: MemoryRecordStore, question: Question) -> None:
     )
 
 
+def make_beat(
+    worker_id: str = WORKER_ID,
+    *,
+    state: WorkerState = WorkerState.IDLE,
+    age: float = 0.0,
+    **extra: Any,
+) -> WorkerHeartbeat:
+    """Build one worker heartbeat.
+
+    :param worker_id: The worker id.
+    :param state: What the worker said it was doing.
+    :param age: How many seconds before :data:`SEEDED_NOW` the worker wrote.
+    :param extra: Anything else a test sets, such as ``issue_key``.
+    :returns: The heartbeat.
+    """
+    return WorkerHeartbeat(
+        worker_id=worker_id,
+        state=state,
+        interval_seconds=30.0,
+        updated_at=SEEDED_NOW - dt.timedelta(seconds=age),
+        **extra,
+    )
+
+
+def put_worker(records: MemoryRecordStore, beat: WorkerHeartbeat) -> None:
+    """Write one worker heartbeat.
+
+    The record carries no status on purpose. The status index is sparse, and a heartbeat
+    that rewrote itself every minute would churn the index for no reader.
+
+    :param records: The record store.
+    :param beat: The heartbeat to write.
+    """
+    pk, sk = worker_key(beat.worker_id)
+    records.put(Record(pk=pk, sk=sk, kind=RecordKind.WORKER, data=beat.model_dump(mode="json")))
+
+
 def put_transcript(
     blobs: MemoryBlobStore,
     run: CouncilRun,
@@ -762,6 +804,7 @@ def seed(records: MemoryRecordStore, blobs: MemoryBlobStore) -> None:
             answer="Push it.",
         ),
     )
+    put_worker(records, make_beat())
 
 
 @pytest.fixture
@@ -1196,6 +1239,74 @@ class TestQuestions:
     def test_the_header_count_reads_the_open_questions(self, seeded: StoreReader) -> None:
         """Every page header shows this count."""
         assert [question.id for question in seeded.open_questions()] == [OPEN_QUESTION_ID]
+
+
+class TestWorkers:
+    """The one read that says whether anything runs.
+
+    The web process shares nothing with the worker but these two stores. So this query is
+    the only honest answer a page has.
+    """
+
+    def test_the_seeded_worker_reads_back(self, seeded: StoreReader) -> None:
+        assert [beat.worker_id for beat in seeded.workers()] == [WORKER_ID]
+
+    def test_every_worker_reads_with_one_query(
+        self, records: MemoryRecordStore, seeded: StoreReader
+    ) -> None:
+        """Every worker writes into one partition, which is what makes this one read."""
+        put_worker(records, make_beat("box-456"))
+        assert {beat.worker_id for beat in seeded.workers()} == {WORKER_ID, "box-456"}
+
+    def test_the_freshest_worker_comes_first(
+        self, records: MemoryRecordStore, seeded: StoreReader
+    ) -> None:
+        put_worker(records, make_beat("box-old", age=600.0))
+        assert seeded.workers()[0].worker_id == WORKER_ID
+
+    def test_the_limit_stops_the_listing(
+        self, records: MemoryRecordStore, seeded: StoreReader
+    ) -> None:
+        put_worker(records, make_beat("box-456"))
+        assert len(seeded.workers(limit=1)) == 1
+
+    def test_an_empty_store_reads_as_no_worker(self, empty: StoreReader) -> None:
+        """Nothing has ever run, which is not the same as a death."""
+        assert empty.workers() == []
+        assert empty.fleet(SEEDED_NOW).label == "none"
+
+    def test_a_work_item_is_not_a_worker(self, seeded: StoreReader) -> None:
+        """The work partition and the worker partition share four letters and no more."""
+        assert [beat.worker_id for beat in seeded.workers()] == [WORKER_ID]
+
+    def test_a_stale_record_drops_rather_than_raising(
+        self, records: MemoryRecordStore, seeded: StoreReader
+    ) -> None:
+        """A page that loses one worker row beats a page that returns a 500."""
+        pk, sk = worker_key("box-broken")
+        records.put(Record(pk=pk, sk=sk, kind=RecordKind.WORKER, data={"nope": True}))
+        assert [beat.worker_id for beat in seeded.workers()] == [WORKER_ID]
+
+    def test_the_fleet_reads_the_waiting_worker(self, seeded: StoreReader) -> None:
+        fleet = seeded.fleet(SEEDED_NOW)
+        assert (fleet.label, fleet.tone) == ("idle", "ok")
+        assert WORKER_ID in fleet.detail
+
+    def test_the_fleet_reads_a_working_worker(
+        self, records: MemoryRecordStore, seeded: StoreReader
+    ) -> None:
+        put_worker(records, make_beat(state=WorkerState.RUNNING, issue_key=ISSUE_KEY))
+        fleet = seeded.fleet(SEEDED_NOW)
+        assert fleet.label == "running"
+        assert ISSUE_KEY in fleet.detail
+
+    def test_a_worker_that_stopped_writing_reads_as_down(self, seeded: StoreReader) -> None:
+        """The seeded record is fresh at the seeded moment and stale a day later."""
+        assert seeded.fleet(SEEDED_NOW + dt.timedelta(days=1)).label == "down"
+
+    def test_the_fleet_reads_the_clock_when_no_moment_arrives(self, seeded: StoreReader) -> None:
+        """Every page calls it that way, because a page has no moment of its own."""
+        assert seeded.fleet().label == "down"
 
 
 class TestHealth:

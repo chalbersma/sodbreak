@@ -79,6 +79,7 @@ class RecordKind(enum.StrEnum):
     BALLOT = "ballot"
     WORK = "work"
     QUESTION = "question"
+    WORKER = "worker"
 
 
 class Record(BaseModel):

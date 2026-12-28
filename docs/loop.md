@@ -324,7 +324,7 @@ The worker holds three jobs. It claims one issue, it runs one cycle against that
 it reports the outcome back to the queue. Every collaborator arrives already built, so the
 loop holds no construction logic and no stage logic.
 
-Five behaviours are decisions rather than details.
+Six behaviours are decisions rather than details.
 
 1. **A requested turn runs before a new issue.** A person who asked a cycle to fix something
    is waiting, and a new issue is not. So each poll checks `ContinuationQueue` first and
@@ -341,6 +341,40 @@ Five behaviours are decisions rather than details.
 5. **One bad cycle does not stop the worker.** The engine catches a failing stage. It does
    not catch a failure before the first stage, such as git refusing to create the worktree.
    The loop catches that, marks the item failed, and polls again.
+6. **The worker says whether it runs.** See the next section.
+
+## The worker heartbeat
+
+The web process shares nothing with the worker but the two stores. It cannot see a process,
+a container, or a port. So a page can say whether a worker runs only when the worker writes
+that down.
+
+The worker writes one {class}`~sodbreak.models.worker.WorkerHeartbeat` record on a timer. The
+record carries the worker id, what the worker does now, the issue it holds, its counters, and
+the time it wrote. Every worker writes into the one `WORKER` partition, so the page header
+reads every worker with one query.
+
+Three decisions shape it.
+
+1. **The write runs on its own timer, not inside the poll loop.** The loop does not poll
+   while a cycle runs, and an Act run takes minutes. A heartbeat tied to the poll would go
+   stale during the one period real work happens. So the page would report a fault on a
+   healthy worker.
+2. **A store that refuses the write logs a warning and nothing else.** A worker that died
+   because it could not describe itself is worse than a page that cannot say whether it
+   runs.
+3. **A worker writes one last record as it leaves.** That record carries the reason, which
+   is either the stop condition or the text of the exception that ended the run. So a page
+   can say `JiraError: ...` rather than only `down`.
+
+A worker that dies without writing leaves its last record behind. So the reader never trusts
+the state word on its own. {meth}`~sodbreak.models.worker.WorkerHeartbeat.is_stale` tests the
+age against the interval the record itself carries. Three missed writes make a heartbeat
+stale, because one missed write may be a slow store.
+
+{func}`~sodbreak.worker.runner.pulse_interval` sets the rate. It is `worker.poll_seconds`,
+capped at 60 seconds. The cap matters for a worker that polls rarely, which would otherwise
+look dead for most of its own poll interval.
 
 ## Run one cycle
 

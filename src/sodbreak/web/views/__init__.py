@@ -18,6 +18,7 @@ proposal. Both arrive as a form post with a CSRF token.
 module imports after :mod:`sodbreak.web.context` rather than beside it.
 
 :var VIEW_MODULES: The modules :func:`register_views` loads, in navigation order.
+:var UNKNOWN_FLEET: What the header shows when the record store does not answer.
 """
 
 from __future__ import annotations
@@ -25,13 +26,14 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
+from sodbreak.models.worker import WorkerFleet
 from sodbreak.storage.base import StorageError
 from sodbreak.web.context import context
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from flask import Flask
 
-__all__ = ["VIEW_MODULES", "register_views"]
+__all__ = ["UNKNOWN_FLEET", "VIEW_MODULES", "register_views"]
 
 #: The modules :func:`register_views` loads, in navigation order.
 VIEW_MODULES: tuple[str, ...] = (
@@ -42,6 +44,14 @@ VIEW_MODULES: tuple[str, ...] = (
     "work",
     "questions",
     "settings",
+)
+
+#: What the header shows when the record store does not answer. This is not the same as an
+#: empty fleet. An empty fleet means the store answered and holds no worker.
+UNKNOWN_FLEET = WorkerFleet(
+    label="unknown",
+    tone="warn",
+    detail="The record store did not answer, so nothing here knows whether a worker runs.",
 )
 
 
@@ -60,13 +70,21 @@ def header_values() -> dict[str, Any]:
     """Supply the values every page header shows.
 
     The header carries the open question count, because a blocked cycle clears only when a
-    person answers. A store that cannot answer reports zero rather than raising. An error
-    page renders through this same processor, so a raise here would turn a 500 into a
-    second 500 and hide the first one.
+    person answers. It carries the worker state too, because an empty queue and a dead
+    worker look the same on every other page.
+
+    A store that cannot answer reports zero questions and an unknown worker state rather
+    than raising. An error page renders through this same processor, so a raise here would
+    turn a 500 into a second 500 and hide the first one. The unknown state is not the same
+    as ``none``, which says the store answered and holds no worker.
 
     :returns: The values to add to every template context.
     """
     try:
-        return {"open_question_count": len(context().reader.open_questions())}
+        reader = context().reader
+        return {
+            "open_question_count": len(reader.open_questions()),
+            "worker_fleet": reader.fleet(),
+        }
     except StorageError, RuntimeError:
-        return {"open_question_count": 0}
+        return {"open_question_count": 0, "worker_fleet": UNKNOWN_FLEET}

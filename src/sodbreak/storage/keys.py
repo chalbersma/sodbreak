@@ -19,7 +19,12 @@ Partition key          Sort key                       Holds
 ``COUNCIL#<id>``       ``BALLOT#<round>#<member>``    One ballot
 ``WORK#<issue_key>``   ``META``                       The Jira issue, its lease and branch
 ``WORK#<issue_key>``   ``QUESTION#<id>``              One question for a human
+``WORKER``             ``WORKER#<worker_id>``         One worker's own heartbeat
 ====================== ============================== ===================================
+
+The worker partition carries no id of its own. Every worker writes into one partition, so a
+page reads every worker with one query. A worker is the one record kind a reader wants as a
+whole set rather than one at a time.
 
 One global secondary index, named by ``storage.status_index``, keys on ``status`` and
 ``updated_at``. The index is sparse on purpose. A record with no status never reaches it, so
@@ -37,6 +42,7 @@ from __future__ import annotations
 __all__ = [
     "META",
     "SEPARATOR",
+    "WORKER_PARTITION",
     "ballot_key",
     "ballot_round_prefix",
     "continuation_key",
@@ -61,6 +67,8 @@ __all__ = [
     "verdict_key",
     "verdict_prefix",
     "work_key",
+    "worker_key",
+    "worker_prefix",
 ]
 
 #: The character that joins a key prefix to its value.
@@ -68,6 +76,10 @@ SEPARATOR = "#"
 
 #: The sort key of the one record that describes its whole partition.
 META = "META"
+
+#: The one partition every worker heartbeat shares. A reader needs this by itself, because
+#: it reads every worker rather than one.
+WORKER_PARTITION = "WORKER"
 
 
 def project_key(project_id: str) -> tuple[str, str]:
@@ -270,6 +282,30 @@ def question_prefix() -> str:
     :returns: The prefix a query passes as ``sk_prefix``.
     """
     return f"QUESTION{SEPARATOR}"
+
+
+def worker_key(worker_id: str) -> tuple[str, str]:
+    """Return the key of one worker's heartbeat.
+
+    Every worker writes into one partition. So the header reads every worker with one
+    query, which is what a page showing whether anything runs needs.
+
+    :param worker_id: The worker id, which matches a lease owner.
+    :returns: The partition key and the sort key.
+    """
+    return WORKER_PARTITION, f"{WORKER_PARTITION}{SEPARATOR}{worker_id}"
+
+
+def worker_prefix() -> str:
+    """Return the sort key prefix that selects worker heartbeats.
+
+    One query with this prefix returns every worker that has ever written. A worker that
+    never comes back leaves its last record behind, which is what tells a reader it died
+    rather than never existed.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"{WORKER_PARTITION}{SEPARATOR}"
 
 
 def transcript_blob_key(cycle_id: str, council_id: str) -> str:

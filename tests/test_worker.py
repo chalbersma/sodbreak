@@ -3,9 +3,10 @@
 Every collaborator arrives already built, so this module hands the worker a fake queue and
 a fake engine. The loop then runs with no Jira, no git, no model, and no clock to wait on.
 
-Five behaviours carry a decision rather than an implementation detail, and each one has its
+Six behaviours carry a decision rather than an implementation detail, and each one has its
 own class below. A requested turn runs before a new issue. A blocked issue keeps its lease. A
-failed cycle releases it. A long run renews it. One bad cycle does not stop the loop.
+failed cycle releases it. A long run renews it. One bad cycle does not stop the loop. And the
+worker writes down whether it runs, because nothing else can see it.
 """
 
 from __future__ import annotations
@@ -33,12 +34,18 @@ from sodbreak.models.cycle import (
 from sodbreak.models.score import ProjectState
 from sodbreak.models.usage import Usage
 from sodbreak.models.work import Lease, WorkItem, WorkItemStatus
-from sodbreak.storage.base import Record, RecordKind
-from sodbreak.storage.keys import continuation_key, cycle_key
+from sodbreak.models.worker import WorkerHeartbeat, WorkerState
+from sodbreak.storage.base import Record, RecordKind, StorageError
+from sodbreak.storage.keys import WORKER_PARTITION, continuation_key, cycle_key, worker_prefix
 from sodbreak.storage.memory import MemoryRecordStore
 from sodbreak.targets.registry import TargetRegistry
 from sodbreak.worker import Worker, WorkerReport, WorkerStop
-from sodbreak.worker.runner import MIN_HEARTBEAT_SECONDS, heartbeat_interval
+from sodbreak.worker.runner import (
+    MAX_PULSE_SECONDS,
+    MIN_HEARTBEAT_SECONDS,
+    heartbeat_interval,
+    pulse_interval,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -153,12 +160,20 @@ def ask_turn(
 class FakeQueue:
     """Stand in for the work queue, and record every status change."""
 
-    def __init__(self, items: list[WorkItem | None] | None = None) -> None:
+    def __init__(
+        self,
+        items: list[WorkItem | None] | None = None,
+        *,
+        records: MemoryRecordStore | None = None,
+    ) -> None:
         """Hold the items the loop will claim.
 
         :param items: One entry per poll. ``None`` means the poll claimed nothing. The
             list runs out and then every poll claims nothing.
+        :param records: Where the worker writes its own heartbeat.
         """
+        self.owner = "box-123"
+        self.records = records if records is not None else MemoryRecordStore()
         self.items = list(items or [])
         self.statuses: list[tuple[str, WorkItemStatus, bool, str | None]] = []
         self.renewals: list[str] = []
@@ -683,6 +698,172 @@ class TestTheHeartbeat:
         assert "the lease on SOD-1 is gone" in caplog.text
 
 
+class SpyStore(MemoryRecordStore):
+    """A record store that remembers every write rather than only the last one.
+
+    One worker owns one heartbeat key, so each write replaces the one before it. A state the
+    worker held for one second therefore leaves nothing behind. A test that wants to see the
+    worker say ``running`` has to watch the writes rather than read the store.
+    """
+
+    def __init__(self) -> None:
+        """Build an empty store that records its writes."""
+        super().__init__()
+        self.writes: list[Record] = []
+
+    def put(self, record: Record) -> None:
+        """Write one record, and keep a copy.
+
+        :param record: The record to write.
+        """
+        self.writes.append(record.model_copy(deep=True))
+        super().put(record)
+
+
+def beats(records: MemoryRecordStore) -> list[WorkerHeartbeat]:
+    """Read back the heartbeat each worker last wrote.
+
+    :param records: The record store the worker wrote to.
+    :returns: The heartbeats, in sort key order.
+    """
+    found = records.query(WORKER_PARTITION, sk_prefix=worker_prefix())
+    return [WorkerHeartbeat.model_validate(record.data) for record in found]
+
+
+def written(records: SpyStore) -> list[WorkerHeartbeat]:
+    """Read every heartbeat the worker wrote, in write order.
+
+    :param records: The spy store the worker wrote to.
+    :returns: The heartbeats, oldest first.
+    """
+    return [
+        WorkerHeartbeat.model_validate(record.data)
+        for record in records.writes
+        if record.kind is RecordKind.WORKER
+    ]
+
+
+class TestThePulseInterval:
+    """How often a worker promises to say it is alive."""
+
+    def test_the_interval_follows_the_poll_interval(self, settings: Settings) -> None:
+        """A worker that polls every 30 seconds is plainly alive every 30 seconds."""
+        settings.worker.poll_seconds = 30.0
+        assert pulse_interval(settings) == pytest.approx(30.0)
+
+    def test_a_rare_poll_still_writes_within_the_cap(self, settings: Settings) -> None:
+        """Without the cap an hourly poll would leave the page saying down for an hour."""
+        settings.worker.poll_seconds = 3600.0
+        assert pulse_interval(settings) == pytest.approx(MAX_PULSE_SECONDS)
+
+
+class TestTheWorkerHeartbeat:
+    """The record that tells a page whether anything runs.
+
+    The web process shares nothing with the worker but the two stores. So every claim the
+    page makes rests on this one record.
+    """
+
+    async def test_no_pulse_writes_nothing(self) -> None:
+        """Every direct construction and every other test leaves this off."""
+        queue, engine = FakeQueue(), FakeEngine()
+        await make_worker(queue, engine).run(stop_when_idle=True)
+        assert beats(queue.records) == []
+
+    async def test_the_first_write_lands_before_the_first_poll(self) -> None:
+        """A worker that waited a whole interval would let the page say nothing runs."""
+        queue, engine = FakeQueue(), FakeEngine()
+        worker = make_worker(queue, engine, pulse_seconds=600.0)
+        await worker.run(max_polls=1)
+        assert [beat.worker_id for beat in beats(queue.records)] == ["box-123"]
+
+    async def test_the_record_carries_no_status(self) -> None:
+        """The status index is sparse on purpose, and a queue view reads no worker."""
+        queue, engine = FakeQueue(), FakeEngine()
+        await make_worker(queue, engine, pulse_seconds=600.0).run(max_polls=1)
+        found = queue.records.query(WORKER_PARTITION, sk_prefix=worker_prefix())
+        assert [record.status for record in found] == [None]
+        assert [record.kind for record in found] == [RecordKind.WORKER]
+
+    async def test_the_record_carries_the_promised_interval(self) -> None:
+        """The reader needs no configuration, because the promise travels with the record."""
+        queue, engine = FakeQueue(), FakeEngine()
+        await make_worker(queue, engine, pulse_seconds=42.0).run(max_polls=1)
+        assert beats(queue.records)[0].interval_seconds == pytest.approx(42.0)
+
+    async def test_a_long_run_writes_while_the_cycle_runs(self) -> None:
+        """The loop does not poll during a cycle, so a poll driven write would go stale."""
+        records = SpyStore()
+        queue = FakeQueue([make_item()], records=records)
+        engine = FakeEngine(delay=0.05)
+        worker = make_worker(queue, engine, pulse_seconds=0.005)
+        await worker.run(max_cycles=1)
+        running = [beat for beat in written(records) if beat.state is WorkerState.RUNNING]
+        assert running
+        assert running[0].issue_key == "SOD-1"
+
+    async def test_the_last_write_says_stopped_and_why(self) -> None:
+        """A page reads this to tell a clean exit from a death that wrote nothing."""
+        queue, engine = FakeQueue(), FakeEngine()
+        await make_worker(queue, engine, pulse_seconds=600.0).run(stop_when_idle=True)
+        final = beats(queue.records)[0]
+        assert final.state is WorkerState.STOPPED
+        assert final.note == "idle"
+
+    async def test_an_unexpected_fault_lands_in_the_note(self) -> None:
+        """This is what the page shows rather than only the word down."""
+        queue, engine = FakeQueue([make_item()]), FakeEngine()
+        worker = make_worker(queue, engine, pulse_seconds=600.0)
+        queue.items = [make_item()]
+
+        def explode(jql: str | None = None) -> WorkItem | None:
+            raise RuntimeError("the name does not resolve")
+
+        queue.next_item = explode  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError):
+            await worker.run()
+        final = beats(queue.records)[0]
+        assert final.state is WorkerState.STOPPED
+        assert final.note == "RuntimeError: the name does not resolve"
+
+    async def test_the_counters_reach_the_record(self) -> None:
+        queue, engine = FakeQueue([make_item()]), FakeEngine()
+        await make_worker(queue, engine, pulse_seconds=600.0).run(max_cycles=1)
+        final = beats(queue.records)[0]
+        assert (final.polls, final.cycles) == (1, 1)
+
+    async def test_a_store_that_refuses_the_write_only_warns(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A worker that died because it could not describe itself is the worse outcome."""
+        queue, engine = FakeQueue(), FakeEngine()
+
+        def refuse(record: Record) -> None:
+            raise StorageError("the table is gone")
+
+        queue.records.put = refuse  # type: ignore[method-assign]
+        with caplog.at_level("WARNING"):
+            report = await make_worker(queue, engine, pulse_seconds=600.0).run(stop_when_idle=True)
+        assert report.stop is WorkerStop.IDLE
+        assert "could not write its heartbeat" in caplog.text
+
+    async def test_a_turn_names_the_cycle_it_runs(self) -> None:
+        """A turn carries a cycle id, which a claimed issue does not."""
+        records = SpyStore()
+        queue = FakeQueue(records=records)
+        engine = FakeEngine(
+            records=records,
+            cycles={"cy-1": make_cycle()},
+            turns=[make_turn()],
+            delay=0.05,
+        )
+        ask_turn(records)
+        await make_worker(queue, engine, pulse_seconds=0.005).run(max_polls=1)
+        running = [beat for beat in written(records) if beat.state is WorkerState.RUNNING]
+        assert running
+        assert running[0].cycle_id == "cy-1"
+
+
 class TestThePollingLoop:
     """Where the loop stops, and what it reports when it does."""
 
@@ -763,6 +944,7 @@ class TestBuildingFromSettings:
         )
         assert worker.poll_seconds == pytest.approx(12.0)
         assert worker.heartbeat_seconds == pytest.approx(150.0)
+        assert worker.pulse_seconds == pytest.approx(12.0)
         assert worker.engine.remove_workspace is settings.worker.remove_workspace
 
     def test_the_engine_carries_the_tree_and_the_library(
