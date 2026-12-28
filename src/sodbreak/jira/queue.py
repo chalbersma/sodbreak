@@ -206,7 +206,11 @@ class WorkQueue:
                     "labels": fresh.labels,
                     "url": fresh.url,
                     "jira_status": fresh.jira_status,
+                    "status_category": fresh.status_category,
+                    "parent_key": fresh.parent_key,
                     "jira_created_at": fresh.jira_created_at,
+                    "jira_updated_at": fresh.jira_updated_at,
+                    "resolved_at": fresh.resolved_at,
                 }
             )
             self.save(merged, expected_version=version)

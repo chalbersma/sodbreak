@@ -170,6 +170,21 @@ running before reaching for the override.
 cycle, and the worker claims the issue on its next poll. The flag never clears, which makes a
 repeated call safe.
 
+`groom` runs the pass that files the issues the maturity framework asks for. It is the same
+pass the worker runs on an idle poll, from a terminal. `--dry-run` prints what a real pass
+would file and writes nothing, so it needs no Jira credential at all. `--library DIR` reads
+the target library from somewhere other than the configured root.
+
+```console
+$ sodbreak work groom --dry-run
+$ sodbreak work groom --format json
+```
+
+`groom` exits 2 when the target library is unreadable, when the Jira credential is absent, or
+when at least one create failed. A drafted target is not a failure. It waits on a person, and
+the output says where to read it. See
+[how a framework issue gets filed](jira.md#how-a-framework-issue-gets-filed).
+
 Note that `sodbreak cycle run --work-item ABC-412` never waits. It reads the issue straight
 from Jira and takes no lease, so the delay does not reach it. See
 [the cycle loop](loop.md) for the clock and the fail open rule.

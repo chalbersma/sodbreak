@@ -1,12 +1,13 @@
 """The writes the web process owns.
 
-The web process reads almost everything and writes five things. A person answers a
+The web process reads almost everything and writes six things. A person answers a
 question. A person confirms or rejects a maturity change. A person returns a failed issue
 to the queue. A person starts a held issue early. A person tells a cycle to run one more Act
-turn. Those are the decisions the loop cannot make for itself.
+turn. A person asks for the Jira issue a failing target deserves. Those are the decisions
+the loop cannot make for itself.
 
 :class:`~sodbreak.jira.feedback.FeedbackChannel` already owns the answer path, and it
-writes the record without reaching Jira. So this module holds the other four.
+writes the record without reaching Jira. So this module holds the other five.
 
 Promotion is the one decision with no undo that matters. Raising maturity activates new
 targets, and a new target starts low, so the dashboard drops right after the change. A
@@ -23,6 +24,11 @@ up on its next poll.
 An early start is smaller still. It sets one flag and starts nothing, so the worker reads it
 on the next poll. The flag never clears, because a delay that already elapsed makes it
 meaningless.
+
+A requested Jira issue is the one write that reaches outside this project. The web process
+holds no Jira credential, so :meth:`StoreWriter.request_ticket` records the request and the
+worker files the issue on its next idle poll. The record is small and the consequence is
+not, so the route that calls it says so in its own docstring.
 
 A requested Act turn follows the requeue pattern for the same reason, and
 :mod:`sodbreak.loop.continuations` owns the queue it writes to. :meth:`StoreWriter.say`
@@ -44,11 +50,13 @@ from sodbreak.logging import get_logger
 from sodbreak.loop.continuations import ContinuationQueue
 from sodbreak.loop.engine import apply_proposal, project_record
 from sodbreak.models.score import MaturityMove, ProjectState
-from sodbreak.models.work import WorkItem, WorkItemStatus
+from sodbreak.models.work import TicketState, WorkItem, WorkItemStatus
 from sodbreak.storage.keys import project_key, work_key
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
+    from sodbreak.jira.groom import GroomChannel
     from sodbreak.models.cycle import Continuation
+    from sodbreak.models.work import FrameworkTicket
     from sodbreak.storage.base import RecordStore
 
 __all__ = [
@@ -59,6 +67,7 @@ __all__ = [
     "RequeueError",
     "StartNowError",
     "StoreWriter",
+    "TicketError",
 ]
 
 LOGGER = get_logger(__name__)
@@ -128,16 +137,27 @@ class StartNowError(Exception):
     """
 
 
+class TicketError(Exception):
+    """No Jira issue can be requested for this target.
+
+    The message says why in one sentence, for the same two readers as
+    :class:`RequeueError`.
+    """
+
+
 @dataclass(slots=True)
 class StoreWriter:
     """Write the project decision a person makes.
 
     :ivar records: The record store.
     :ivar project_id: Which project the decision applies to.
+    :ivar groom: The framework issue channel, or ``None`` to request no issue. The channel
+        this process holds carries no queue, so it writes a record and reaches no board.
     """
 
     records: RecordStore
     project_id: str = "sodbreak"
+    groom: GroomChannel | None = None
 
     def confirm_proposal(self, *, by: str = "web") -> ProjectState:
         """Carry out the open maturity proposal.
@@ -329,6 +349,44 @@ class StoreWriter:
             extra={"project": self.project_id, "issue": issue_key, "by": by},
         )
         return started
+
+    def request_ticket(self, target_id: str, *, by: str = "web") -> FrameworkTicket:
+        """Ask the worker to file the Jira issue one failing target deserves.
+
+        **This write makes another process reach a real Jira board.** The web process holds
+        no Jira credential, so it cannot file the issue itself. It records the request, and
+        the worker files it on its next idle poll. That is the same route a human answer to
+        a question already takes.
+
+        A person is never blocked by the refile window. The page states how many days are
+        left, and this records the request whatever the window says, because the choice is
+        then informed. An already filed issue is the one refusal of that shape, because a
+        second issue for one target is a duplicate rather than a decision.
+
+        :param target_id: The target the issue advances.
+        :param by: Who asked. It goes into the record and into the log line.
+        :raises TicketError: No groom channel is wired, the target library holds no such
+            target, the target passes, or an issue is already open for it.
+        :returns: The requested ticket.
+        """
+        if self.groom is None:
+            raise TicketError("this process cannot request a Jira issue")
+        if self.groom.targets is None or target_id not in self.groom.targets:
+            raise TicketError(f"no target {target_id!r} is loaded")
+        if not any(verdict.target_id == target_id for verdict in self.groom.failing()):
+            raise TicketError(
+                f"{target_id} does not fail right now, so it needs no issue. A target with "
+                "no recorded verdict counts as passing until a cycle scores it."
+            )
+        held = self.groom.get(target_id)
+        if held is not None and held.state is TicketState.FILED:
+            raise TicketError(f"{held.issue_key} is already open for {target_id}")
+        ticket = self.groom.request(target_id, by=by)
+        LOGGER.info(
+            "a person requested a framework issue",
+            extra={"project": self.project_id, "target": target_id, "by": by},
+        )
+        return ticket
 
     def say(self, cycle_id: str, message: str, *, by: str = "web") -> Continuation:
         """Tell one cycle to run one more Act turn.

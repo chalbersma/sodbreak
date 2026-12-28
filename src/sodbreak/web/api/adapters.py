@@ -15,8 +15,9 @@ own validation.
 
 :data:`SCHEMA_MODELS` pairs every full fidelity schema with its model.
 ``tests/test_web_adapters.py`` walks it and round trips each pair. A field added to a model
-and forgotten in the schema fails that test. The two summary schemas are absent on purpose,
-because a summary drops fields by design.
+and forgotten in the schema fails that test. The two summary schemas and
+:class:`~sodbreak.web.api.schemas.TicketViewSchema` are absent on purpose, because each one
+drops fields by design.
 
 :var SCHEMA_MODELS: Every schema that round trips, mapped to its pydantic model.
 """
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from sodbreak.jira.groom import TicketDraft
 from sodbreak.models.council import (
     Ballot,
     Citation,
@@ -44,7 +46,7 @@ from sodbreak.models.score import (
 )
 from sodbreak.models.target import EvidenceSpec, Target
 from sodbreak.models.usage import Usage
-from sodbreak.models.work import Lease, Question, WorkItem
+from sodbreak.models.work import FrameworkTicket, Lease, Question, WorkItem
 from sodbreak.web.api.schemas import (
     BallotSchema,
     CitationSchema,
@@ -63,6 +65,8 @@ from sodbreak.web.api.schemas import (
     StageRecordSchema,
     TargetSchema,
     TargetScoreSchema,
+    TicketDraftSchema,
+    TicketSchema,
     TranscriptEventSchema,
     UsageSchema,
     VerdictSchema,
@@ -96,6 +100,8 @@ SCHEMA_MODELS: dict[type[ma.Schema], type[BaseModel]] = {
     StageRecordSchema: StageRecord,
     TargetSchema: Target,
     TargetScoreSchema: TargetScore,
+    TicketDraftSchema: TicketDraft,
+    TicketSchema: FrameworkTicket,
     TranscriptEventSchema: TranscriptEvent,
     UsageSchema: Usage,
     VerdictSchema: Verdict,

@@ -5,10 +5,10 @@ template that raises, a ``url_for`` call that names a blueprint nobody registere
 field that no longer exists on a model. None of those show in a return value, and all three
 reach a person as a 500.
 
-Four forms write. The question page answers a question. The dashboard decides a maturity
+Five forms write. The question page answers a question. The dashboard decides a maturity
 proposal. The work page and the cycle page both return a failed issue to the queue. The cycle
-page also asks for another Act turn. Each one arrives as a form post, and :class:`TestCsrf`
-proves the token is checked.
+page also asks for another Act turn. The target page asks sodbreak to file a Jira issue. Each
+one arrives as a form post, and :class:`TestCsrf` proves the token is checked.
 
 The application builder lives in ``tests/test_web_api.py``, so a page and an endpoint read
 one configuration and one seeded store.
@@ -26,11 +26,17 @@ from sodbreak.loop.continuations import MAX_MESSAGE, ContinuationQueue
 from sodbreak.models.cycle import CycleStatus, StageStatus
 from sodbreak.models.score import MaturityMove
 from sodbreak.models.usage import Usage
-from sodbreak.models.work import QuestionStatus, WorkItemStatus
+from sodbreak.models.work import (
+    FrameworkTicket,
+    QuestionStatus,
+    TicketState,
+    WorkItemStatus,
+)
 from sodbreak.models.worker import WorkerState
 from sodbreak.storage.base import StorageError
 from sodbreak.storage.keys import WORKER_PARTITION
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
+from sodbreak.web.context import EXTENSION_KEY
 from sodbreak.web.reader import StoreReader
 from sodbreak.web.views import VIEW_MODULES
 from sodbreak.web.writer import TOKEN_MULTIPLIERS
@@ -72,6 +78,7 @@ PAGES = (
     "/",
     "/targets/",
     f"/targets/{TARGET_IDS[0]}",
+    f"/targets/{TARGET_IDS[1]}",
     "/cycles/",
     f"/cycles/{CYCLE_ID}",
     f"/cycles/{CYCLE_ID}/stages/2/transcript",
@@ -91,6 +98,10 @@ VLLM = {
     "base_url": "http://vllm.internal:8000/v1",
     "model": "vllm:qwen3-coder-30b",
 }
+
+#: The Jira coordinates a configured project carries. Every one is private, so a tracked
+#: file leaves it blank and the example value never names a real board.
+TICKET_JIRA = {"project_key": "ABC", "epic": "ABC-12", "framework_type": "Task"}
 
 #: A value no provider would accept. It stands in for a key, so a test can assert that the
 #: page never carries it.
@@ -438,6 +449,207 @@ class TestTargets:
         response = client.get("/targets/nope")
         assert response.status_code == 404
         assert "Dashboard" in response.text
+
+
+class TestTheTargetTicket:
+    """Cover the drafted Jira issue, and the button that requests it.
+
+    The seeded store holds one failing target and one passing one, so both branches of the
+    section read from the same example. The channel carries no queue, so no test here
+    reaches a Jira board.
+    """
+
+    #: The target the seeded store scores below the pass level.
+    FAILING = TARGET_IDS[1]
+
+    #: A rejection body of the shape a project with mandatory fields returns.
+    REJECTION = (
+        "The project refused the create. customfield_10100 Component is required. "
+        "customfield_10200 Team is required. customfield_10300 Sprint is required."
+    )
+
+    def configured(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        **jira: Any,
+    ) -> Flask:
+        """Return an application whose Jira coordinates are set.
+
+        :param records: The record store.
+        :param blobs: The blob store.
+        :param registry: The target library.
+        :param jira: Values that replace the defaults in the ``[jira]`` section.
+        :returns: The application.
+        """
+        seed(records, blobs)
+        values = dict(TICKET_JIRA)
+        values.update(jira)
+        return make_app(records, blobs, registry, jira=values)
+
+    def save_ticket(self, app: Flask, **changes: Any) -> None:
+        """Write one ticket record for the failing target.
+
+        :param app: The application.
+        :param changes: Values that replace the defaults on the ticket.
+        """
+        app.extensions[EXTENSION_KEY].groom.save(
+            FrameworkTicket(project_id=PROJECT_ID, target_id=self.FAILING, **changes)
+        )
+
+    def test_a_failing_target_shows_the_draft(self, client: FlaskClient) -> None:
+        """The preview and the filed issue are the same bytes, so the page shows both parts."""
+        body = page(client, f"/targets/{self.FAILING}")
+        assert "File this issue" in body
+        assert f"sbstandard:{self.FAILING}" in body
+        assert "level 2" in body
+
+    def test_a_passing_target_shows_no_button(self, client: FlaskClient) -> None:
+        """A target that meets the pass level needs no work, and that is an answer."""
+        body = page(client, f"/targets/{TARGET_IDS[0]}")
+        assert "File this issue" not in body
+        assert "needs no issue" in body
+
+    def test_an_unscored_target_says_so(self, client: FlaskClient) -> None:
+        """No verdict counts as passing, so the page must not offer a draft of nothing."""
+        body = page(client, f"/targets/{TARGET_IDS[2]}")
+        assert "File this issue" not in body
+        assert "nothing to write about" in body
+
+    def test_an_unconfigured_project_names_what_is_absent(self, client: FlaskClient) -> None:
+        """Every Jira coordinate is private, so a tracked file leaves all three blank."""
+        body = page(client, f"/targets/{self.FAILING}")
+        assert "jira.project_key" in body
+        assert "config/sodbreak.local.toml" in body
+
+    def test_a_configured_project_names_no_absent_setting(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """The same page must stop warning once the three values are set."""
+        app = self.configured(records, blobs, registry)
+        body = page(app.test_client(), f"/targets/{self.FAILING}")
+        assert "is empty" not in body
+        assert "ABC-12" in body
+
+    def test_a_filed_record_shows_the_key_and_no_button(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """A second issue for one target is a duplicate, so the button has to go."""
+        app = self.configured(records, blobs, registry)
+        self.save_ticket(
+            app,
+            state=TicketState.FILED,
+            issue_key="ABC-401",
+            issue_url="https://jira.example.invalid/browse/ABC-401",
+        )
+        body = page(app.test_client(), f"/targets/{self.FAILING}")
+        assert "ABC-401" in body
+        assert "File this issue" not in body
+
+    def test_a_closed_record_states_the_window(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """A person is informed of the refile window and never blocked by it."""
+        app = self.configured(records, blobs, registry, refile_after_days=180)
+        self.save_ticket(
+            app,
+            state=TicketState.CLOSED,
+            issue_key="ABC-401",
+            closed_at=SEEDED_NOW - dt.timedelta(days=30),
+        )
+        body = page(app.test_client(), f"/targets/{self.FAILING}")
+        assert "150 more days" in body
+        assert "File this issue" in body
+
+    def test_a_failed_record_renders_the_whole_rejection(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """The mandatory field list is the only way a person learns what the board wants."""
+        app = self.configured(records, blobs, registry)
+        self.save_ticket(app, state=TicketState.FAILED, error=self.REJECTION)
+        body = page(app.test_client(), f"/targets/{self.FAILING}")
+        assert self.REJECTION in body
+        assert "File this issue" in body
+
+    def test_the_rejection_is_the_last_thing_on_the_page(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """A person reading a failure should not have to scroll past the rubric to find it."""
+        app = self.configured(records, blobs, registry)
+        self.save_ticket(app, state=TicketState.FAILED, error=self.REJECTION)
+        body = page(app.test_client(), f"/targets/{self.FAILING}")
+        assert body.index(self.REJECTION) > body.index("## Intent")
+
+    def test_the_auto_flag_says_the_worker_files_it(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """The flag is the whole difference between a draft and a filing."""
+        app = self.configured(records, blobs, registry, auto_file_framework=True)
+        assert "jira.auto_file_framework" in page(app.test_client(), f"/targets/{self.FAILING}")
+
+    def test_the_listing_shows_the_ticket_state(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """One column lets a person read the whole board at once."""
+        app = self.configured(records, blobs, registry)
+        self.save_ticket(app, state=TicketState.FILED, issue_key="ABC-401")
+        assert "ABC-401" in page(app.test_client(), "/targets/")
+
+    def test_the_button_records_a_request(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """The page writes a record. The worker reaches the Jira board, and nothing else does."""
+        app = self.configured(records, blobs, registry)
+        client = app.test_client()
+        response = client.post(f"/targets/{self.FAILING}/ticket")
+        assert response.status_code == 302
+        held = app.extensions[EXTENSION_KEY].groom.get(self.FAILING)
+        assert held is not None
+        assert held.state is TicketState.REQUESTED
+        assert "will file the issue" in client.get(f"/targets/{self.FAILING}").text
+
+    def test_a_passing_target_refuses_the_post(self, client: FlaskClient) -> None:
+        """A stale page shows the button after a cycle raised the target."""
+        response = client.post(f"/targets/{TARGET_IDS[0]}/ticket", follow_redirects=True)
+        assert response.status_code == 200
+        assert "does not fail right now" in response.text
+
+    def test_an_unknown_target_refuses_the_post(self, client: FlaskClient) -> None:
+        """An id nobody loaded names no policy, so there is nothing to write about."""
+        assert client.post("/targets/nope/ticket", follow_redirects=True).status_code == 404
 
 
 class TestCycles:
@@ -1744,6 +1956,7 @@ class TestCsrf:
             (f"/work/{ISSUE_KEY}/requeue", {"requeue": "Try again"}),
             (f"/work/{ISSUE_KEY}/start", {"start": "Start now"}),
             (f"/cycles/{CYCLE_ID}/say", {"message": "fix the lint error"}),
+            (f"/targets/{TARGET_IDS[1]}/ticket", {"request": "File this issue"}),
         ],
     )
     def test_a_post_with_no_token_is_refused(
@@ -1755,7 +1968,8 @@ class TestCsrf:
         """This is why the human writes arrive through a form rather than through the API.
 
         The requeue page is in this list on purpose. The API route of the same name carries
-        a CSRF exemption, and the HTML route must not inherit it.
+        a CSRF exemption, and the HTML route must not inherit it. The ticket route matters
+        more than either, because it makes the worker write to a real Jira board.
         """
         assert guarded.post(path, data=data).status_code == 400
 
@@ -1886,6 +2100,26 @@ class TestCsrf:
         )
         assert "that form is stale" in response.text
         assert ContinuationQueue(records=records).waiting_for(CYCLE_ID) is None
+
+    def test_the_ticket_form_checks_the_token_too(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """This route makes the worker write to a real Jira board, so both layers must hold."""
+        seed(records, blobs)
+        app = make_app(records, blobs, registry, jira=TICKET_JIRA)
+        app.config.update(WTF_CSRF_ENABLED=True)
+        app.extensions["csrf"].exempt("sodbreak.web.views.targets.ticket")
+        response = app.test_client().post(
+            f"/targets/{TARGET_IDS[1]}/ticket",
+            data={"request": "File this issue"},
+            follow_redirects=True,
+        )
+        assert "that form is stale" in response.text
+        assert app.extensions[EXTENSION_KEY].groom.get(TARGET_IDS[1]) is None
 
     def test_a_form_renders_its_token(self, guarded: FlaskClient) -> None:
         """A form with no token field could never be submitted."""

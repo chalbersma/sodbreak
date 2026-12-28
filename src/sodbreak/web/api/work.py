@@ -8,10 +8,11 @@ A reader of these endpoints should know one thing about the status index. The in
 shared across record kinds, and a cycle and a work item can both read ``blocked``. The
 read layer filters on the record kind, so a blocked cycle never appears in this listing.
 
-This module holds the two writes in the API. ``POST /work/<issue_key>/requeue`` returns a
-failed issue to the queue. ``POST /work/<issue_key>/start`` drops the start delay on a held
-issue. :func:`~sodbreak.web.api.register_api` exempts this blueprint from CSRF, because an
-API client carries no token.
+This module holds two of the three writes in the API. ``POST /work/<issue_key>/requeue``
+returns a failed issue to the queue. ``POST /work/<issue_key>/start`` drops the start delay on
+a held issue. :mod:`sodbreak.web.api.targets` holds the third.
+:func:`~sodbreak.web.api.register_api` exempts this blueprint from CSRF, because an API client
+carries no token.
 
 That exemption is the open security gap in this build, and it is deliberate. Neither route
 needs a credential, so anyone who reaches the port can start an issue and make the worker

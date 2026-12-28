@@ -26,6 +26,7 @@ every ballot of one council, with no join and no second call.
 | --- | --- | --- |
 | `PROJECT#<id>` | `META` | The project and its maturity |
 | `PROJECT#<id>` | `TARGET#<target_id>` | One target's state and last score |
+| `PROJECT#<id>` | `TICKET#<target_id>` | The Jira issue sodbreak drafted for that target |
 | `CYCLE#<cycle_id>` | `META` | The cycle record |
 | `CYCLE#<cycle_id>` | `STAGE#<n>#<stage>` | One stage record |
 | `CYCLE#<cycle_id>` | `VERDICT#<target_id>` | One verdict |
@@ -36,6 +37,9 @@ every ballot of one council, with no join and no second call.
 | `WORK#<issue_key>` | `QUESTION#<id>` | One question for a human |
 | `WORK#<issue_key>` | `SUMMARY#<iso_week>` | One week of delivered work, and its comment |
 | `WORKER` | `WORKER#<worker_id>` | One worker's own heartbeat |
+
+One query over `PROJECT#<id>` therefore reads the project, every target state, and every
+framework ticket together. The target index page reads the whole ticket column that way.
 
 The worker partition carries no id of its own. Every worker writes into that one partition,
 so the page header reads every worker with one query. A worker is the one record kind a

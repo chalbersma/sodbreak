@@ -58,6 +58,80 @@ The label does two jobs.
 So a person writes the label by hand to say "this ticket is for that target". A stored map
 could not describe an issue a person wrote, which is why the binding lives on the issue.
 
+## How a framework issue gets filed
+
+The groom is the pass that files it. It runs on a worker poll that claimed no work, and
+`sodbreak work groom` runs the same pass from a terminal. An idle poll is the right moment
+twice over. It never delays real work, and an empty queue is when the answer matters.
+
+One pass does six things.
+
+1. Read the project maturity, and the latest verdict of every active target.
+2. Compose a draft for every target that scores below `project.pass_level`.
+3. Query the epic for an issue carrying the `sbstandard:` label, open or closed.
+4. Move a drafted ticket to requested, when `jira.auto_file_framework` is on.
+5. Create the issue for every requested ticket, up to `jira.max_framework_issues`.
+6. Stop once the epic holds that many open framework issues.
+
+### sodbreak writes the description, and no model does
+
+The description is a bundle of facts the verdict already holds. The reason, the
+recommendations, the citations, and the rubric anchor at the current level and at the pass
+level. A model call would make the page slow, make the draft cost money, and make the
+preview differ from the filed issue. So `sodbreak.jira.groom.draft_for` is a pure function.
+The preview on the target page and the filed issue are the same bytes.
+
+### A person presses the button
+
+`jira.auto_file_framework` is off by default, so a draft waits on a person. Open
+`/targets/<target-id>`, read the summary and the description, and press **File this issue**.
+
+The web process holds no Jira credential, so the button files nothing by itself. It writes a
+record, and the worker files the issue on its next idle poll. That is the same route a human
+answer to a question already takes. The page then shows the issue key.
+
+A filed issue skips the start delay. The delay exists because a person keeps editing an
+issue after writing it, and sodbreak does not.
+
+### A repeat files nothing
+
+Step 3 is what makes the pass safe to run on every poll. The label query finds a hand written
+ticket, and it finds an issue whose create answer was lost. Either one flips the record to
+filed with no second create.
+
+### The refile window
+
+A person can close a framework issue without the target improving. A faulty council, a stale
+maturity record, or a target the project cannot meet all produce that. Without a rule the
+groom would file a new issue on the next poll, forever.
+
+So a closed issue blocks a replacement for `jira.refile_after_days`, which defaults to about
+six months.
+
+| What the label query finds | The record reads | Does the groom file? |
+| --- | --- | --- |
+| An open issue | `filed` | No |
+| A closed issue inside the window | `closed` | No |
+| A closed issue past the window | `draft` | Only under auto filing |
+| Nothing | `draft` or `requested` | Yes, once requested |
+
+A person is never blocked by the window. The button records the request whatever the record
+says, and the page states how many days are left so the choice is informed.
+`refile_after_days = 0` stops the groom from refiling on its own at all.
+
+### A rejection reads in full
+
+Jira refuses a create for reasons that belong to one board. A mandatory component, a
+mandatory team, or an issue type the project does not offer all read the same from here. The
+rejection body names which, and that list is the only way a person learns it.
+
+So the whole body is recorded. Nothing truncates it, and `/targets/<target-id>` renders it as
+an error block at the bottom of the page. A rejection on the issue type also logs the types
+the project does offer, so the record says what is allowed and not only what was refused.
+
+A groom failure never stops the worker. The record reads `failed`, the worker keeps polling,
+and a person reads the reason on the target page.
+
 ## What sodbreak writes
 
 sodbreak writes four things to an issue, and nothing else.

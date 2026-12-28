@@ -21,10 +21,11 @@ from flask import Flask
 from flask_smorest import Api
 
 from sodbreak.config import Settings
-from sodbreak.models.work import WorkItemStatus
+from sodbreak.models.work import FrameworkTicket, TicketState, WorkItemStatus
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
 from sodbreak.web.api import API_NAME_PREFIX, BLUEPRINT_MODULES, CSRF_EXEMPT, register_api
 from sodbreak.web.app import create_app
+from sodbreak.web.context import EXTENSION_KEY
 from sodbreak.web.writer import MAX_TOKEN_MULTIPLIER
 from test_web_reader import (
     ANSWERED_QUESTION_ID,
@@ -520,6 +521,89 @@ class TestWork:
         }
 
 
+class TestTheTargetTicket:
+    """Cover the draft read and the request write.
+
+    The channel this process holds carries no queue, so nothing here reaches a Jira board.
+    :mod:`tests.test_jira_groom` covers the filing itself.
+    """
+
+    #: The target the seeded store scores below the pass level.
+    FAILING = TARGET_IDS[1]
+
+    def test_a_failing_target_returns_the_draft(self, client: FlaskClient) -> None:
+        """An API client reads what the page shows, from the same composed draft."""
+        body = get(client, f"/targets/{self.FAILING}/ticket")
+        assert body["fails"] is True
+        assert body["draft"]["labels"] == [f"sbstandard:{self.FAILING}"]
+        assert body["draft"]["target_id"] == self.FAILING
+        assert body["ticket"] is None
+
+    def test_a_passing_target_returns_no_draft(self, client: FlaskClient) -> None:
+        """A target that needs no issue is an answer rather than an error."""
+        body = get(client, f"/targets/{TARGET_IDS[0]}/ticket")
+        assert body["fails"] is False
+        assert body["draft"] is None
+
+    def test_an_unscored_target_returns_no_draft(self, client: FlaskClient) -> None:
+        """No verdict counts as passing, so this must not read as a failing target."""
+        body = get(client, f"/targets/{TARGET_IDS[2]}/ticket")
+        assert body["fails"] is False
+        assert body["draft"] is None
+        assert body["ticket"] is None
+
+    def test_an_unknown_target_is_a_404(self, client: FlaskClient) -> None:
+        """The message says loaded rather than recorded, because a target is a file."""
+        response = client.get(f"{PREFIX}/targets/nope/ticket")
+        assert response.status_code == 404
+        assert "loaded" in response.get_json()["message"]
+
+    def test_the_post_records_a_request(self, app: Flask, client: FlaskClient) -> None:
+        """The route writes a record. The worker reaches the Jira board, and nothing else does."""
+        response = client.post(f"{PREFIX}/targets/{self.FAILING}/ticket")
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["state"] == "requested"
+        assert response.get_json()["requested_by"] == "api"
+        held = app.extensions[EXTENSION_KEY].groom.get(self.FAILING)
+        assert held is not None
+        assert held.state is TicketState.REQUESTED
+
+    def test_the_ticket_then_reads_back(self, client: FlaskClient) -> None:
+        """A client that wrote the request needs to read the state it produced."""
+        client.post(f"{PREFIX}/targets/{self.FAILING}/ticket")
+        assert get(client, f"/targets/{self.FAILING}/ticket")["ticket"]["state"] == "requested"
+
+    def test_a_repeat_post_is_safe(self, app: Flask, client: FlaskClient) -> None:
+        """A client that retries on a timeout must not get two issues."""
+        client.post(f"{PREFIX}/targets/{self.FAILING}/ticket")
+        assert client.post(f"{PREFIX}/targets/{self.FAILING}/ticket").status_code == 200
+        assert len(app.extensions[EXTENSION_KEY].groom.tickets()) == 1
+
+    def test_an_unknown_target_refuses_the_post(self, client: FlaskClient) -> None:
+        """A 404 names the cause. A 409 would say the request was understood."""
+        assert client.post(f"{PREFIX}/targets/nope/ticket").status_code == 404
+
+    def test_a_passing_target_refuses_the_post(self, client: FlaskClient) -> None:
+        """The request names a real target and asks for a change the target does not need."""
+        response = client.post(f"{PREFIX}/targets/{TARGET_IDS[0]}/ticket")
+        assert response.status_code == 409
+        assert "does not fail right now" in response.get_json()["message"]
+
+    def test_an_open_issue_refuses_the_post(self, app: Flask, client: FlaskClient) -> None:
+        """A second issue for one target is a duplicate rather than a decision."""
+        app.extensions[EXTENSION_KEY].groom.save(
+            FrameworkTicket(
+                project_id=PROJECT_ID,
+                target_id=self.FAILING,
+                state=TicketState.FILED,
+                issue_key="ABC-401",
+            )
+        )
+        response = client.post(f"{PREFIX}/targets/{self.FAILING}/ticket")
+        assert response.status_code == 409
+        assert "ABC-401 is already open" in response.get_json()["message"]
+
+
 class TestWorkRequeue:
     """Cover the one write in the API.
 
@@ -930,13 +1014,17 @@ class TestQuestions:
 class TestTheApiWrites:
     """Hold the API to one write.
 
-    The API was read only until the requeue endpoint landed. One write is a decision rather
-    than an accident, so this class names it and refuses every other one. A missed
+    The API was read only until the requeue endpoint landed. Each write is a decision rather
+    than an accident, so this class names them and refuses every other one. A missed
     :class:`flask.views.MethodView` method would otherwise open a write path in silence.
+
+    The ticket route is the widest of the three. It makes the worker write to a real Jira
+    board, so it belongs on this list more than either of the others.
     """
 
     #: Every route the API may answer with something other than a read.
     WRITES = (
+        f"{PREFIX}/targets/<target_id>/ticket",
         f"{PREFIX}/work/<issue_key>/requeue",
         f"{PREFIX}/work/<issue_key>/start",
     )

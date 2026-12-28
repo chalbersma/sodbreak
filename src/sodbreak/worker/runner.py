@@ -46,6 +46,12 @@ A failed summary never fails a cycle
     :meth:`Worker._summarize` catches everything and the cycle result still reaches the
     caller. The worker is also the process that posts it, because it is the one that holds
     both the Jira client and the renderer.
+
+An idle poll grooms the framework
+    A cycle starts only when the queue hands the worker an issue, so the maturity framework
+    needs a way to ask for one. :meth:`Worker._groom` files it. It runs on a poll that
+    claimed nothing, so it never delays real work, and an empty queue is the moment the
+    answer matters. A groom failure never stops the worker, for the reason above.
 """
 
 from __future__ import annotations
@@ -57,6 +63,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from sodbreak.jira.groom import GroomChannel
 from sodbreak.jira.summary import SummaryChannel
 from sodbreak.loop.continuations import ContinuationError, ContinuationQueue
 from sodbreak.loop.engine import CycleEngine
@@ -189,6 +196,7 @@ class Worker:
         writes nothing, which keeps every direct construction and every test quiet.
     :ivar dry_run: Push nothing and open no pull request.
     :ivar summary: The weekly Jira comment channel, or ``None`` to write no comment.
+    :ivar groom: The framework issue channel, or ``None`` to draft no issue.
     :ivar state: What the worker does right now.
     :ivar cycle_id: The cycle running now, when a requested turn names one.
     :ivar issue_key: The issue running now, when a claim holds one.
@@ -201,6 +209,7 @@ class Worker:
     pulse_seconds: float = 0.0
     dry_run: bool = False
     summary: SummaryChannel | None = None
+    groom: GroomChannel | None = None
 
     # The loop writes these three, and :meth:`_pulse` reads them. Keeping them here puts
     # every heartbeat write on one timer rather than scattering writes through the loop.
@@ -277,6 +286,9 @@ class Worker:
             pulse_seconds=pulse_interval(settings),
             dry_run=dry_run,
             summary=summary,
+            groom=GroomChannel.from_settings(
+                settings, records=queue.records, queue=queue, targets=targets
+            ),
         )
 
     # --- one issue -----------------------------------------------------------------------
@@ -331,6 +343,29 @@ class Worker:
             await self.summary.record(result.cycle, work_item, plan, headline=headline)
         except Exception:
             LOGGER.exception("the weekly summary for %s failed, so the comment is stale", item.key)
+
+    def _groom(self) -> None:
+        """Draft an issue for every failing target, and file the requested ones.
+
+        This runs on a poll that claimed nothing, so a groom never delays real work. An
+        empty queue is also the moment the answer matters, because a filed issue is what
+        fills the queue again.
+
+        Nothing in here may raise. A groom failure must never stop the worker, so a fault
+        logs and the loop sleeps as it would have anyway. The report carries the reason, and
+        a person reads it on the targets page.
+        """
+        if self.groom is None:
+            return
+        try:
+            report = self.groom.run_once(dry_run=self.dry_run)
+        except Exception:
+            LOGGER.exception("the groom pass failed, so no framework issue changed")
+            return
+        if report.failing:
+            LOGGER.info("groom: %s", report.summarize())
+        for note in report.notes:
+            LOGGER.info("groom: %s", note)
 
     def _report(self, item: WorkItem, result: CycleResult) -> None:
         """Write the cycle outcome back onto the work item.
@@ -641,6 +676,7 @@ class Worker:
                 item = self.queue.next_item(jql)
                 if item is None:
                     report.idle_polls += 1
+                    self._groom()
                     if stop_when_idle:
                         report.stop = WorkerStop.IDLE
                         break

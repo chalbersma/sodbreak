@@ -37,6 +37,7 @@ from sodbreak.jira.client import (
     plain_text,
     raise_for_status,
 )
+from sodbreak.jira.groom import TicketDraft
 from sodbreak.jira.queries import epic_queue
 
 if TYPE_CHECKING:
@@ -82,6 +83,9 @@ class FakeApi:
         self.pages = list(pages or [])
         self.issues: dict[str, Any] = {}
         self.comments: dict[str, list[dict[str, Any]]] = {}
+        self.created: list[dict[str, Any]] = []
+        self.create_raises: Exception | None = None
+        self.next_issue_number = 400
         self.added: list[tuple[str, str]] = []
         self.edited: list[tuple[str, str, str, bool]] = []
         self.attached: list[tuple[str, str, bytes]] = []
@@ -140,6 +144,35 @@ class FakeApi:
         """
         self.calls.append(("issue", {"key": key, "fields": fields}))
         return self.issues.get(key, {})
+
+    def issue_create(self, fields: dict) -> Any:
+        """Record a created issue, and answer with its new key.
+
+        The fake also stores the issue under that key, so the read back inside
+        :meth:`~sodbreak.jira.client.JiraClient.create_issue` finds it.
+
+        :param fields: The field mapping the client sent.
+        :raises Exception: :attr:`create_raises` holds one, so a test can refuse a create.
+        :returns: The created issue object.
+        """
+        self.created.append(dict(fields))
+        if self.create_raises is not None:
+            raise self.create_raises
+        self.next_issue_number += 1
+        project = fields.get("project", {}).get("key", "SOD")
+        key = f"{project}-{self.next_issue_number}"
+        self.issues[key] = {
+            "key": key,
+            "fields": {
+                "summary": fields.get("summary", ""),
+                "description": fields.get("description", ""),
+                "issuetype": fields.get("issuetype", {}),
+                "labels": list(fields.get("labels", [])),
+                "parent": fields.get("parent", {}),
+                "status": {"name": "To Do", "statusCategory": {"key": "new"}},
+            },
+        }
+        return {"key": key, "id": str(self.next_issue_number)}
 
     def issue_add_comment(self, issue_key: str, comment: str) -> Any:
         """Record a posted comment.
@@ -277,6 +310,39 @@ def a_client(api: FakeApi, *, cloud: bool = False, **changes: Any) -> JiraClient
         api=api,
         **changes,
     )
+
+
+def a_draft(**changes: Any) -> TicketDraft:
+    """Build one complete framework issue draft.
+
+    :param changes: Field values that replace the defaults.
+    :returns: The draft.
+    """
+    values: dict[str, Any] = {
+        "target_id": "demo-logging",
+        "project_key": "SOD",
+        "parent": "SOD-1",
+        "issue_type": "Task",
+        "summary": "Raise the logging target",
+        "description": "The council scored it at level 2.",
+        "labels": ("sbstandard:demo-logging",),
+    }
+    values.update(changes)
+    return TicketDraft(**values)
+
+
+def a_rejection(body: str, *, status: int = 400) -> requests.Response:
+    """Build the response Jira sends when it refuses a create.
+
+    :param body: The response body.
+    :param status: The status code.
+    :returns: The response.
+    """
+    response = requests.Response()
+    response.status_code = status
+    # requests offers no public setter for the body, and the client reads response.text.
+    response._content = body.encode()
+    return response
 
 
 class TestWhichProduct:
@@ -635,6 +701,105 @@ class TestReadingOneIssue:
     def test_an_absent_issue_raises(self) -> None:
         with pytest.raises(JiraNotFoundError, match="SOD-9"):
             a_client(FakeApi()).get_issue("SOD-9")
+
+
+class TestCreatingAnIssue:
+    """The one irreversible call. :mod:`sodbreak.jira.groom` composes what it sends."""
+
+    def test_the_draft_becomes_the_field_mapping(self) -> None:
+        api = FakeApi()
+        a_client(api).create_issue(a_draft())
+        assert api.created == [
+            {
+                "project": {"key": "SOD"},
+                "summary": "Raise the logging target",
+                "description": "The council scored it at level 2.",
+                "issuetype": {"name": "Task"},
+                "labels": ["sbstandard:demo-logging"],
+                "parent": {"key": "SOD-1"},
+            }
+        ]
+
+    def test_the_issue_is_read_back(self) -> None:
+        """Read the status, the create time, and the category back.
+
+        Jira fills all three and the queue reads all three, so the answer to the create is
+        not enough on its own.
+        """
+        api = FakeApi()
+        item = a_client(api).create_issue(a_draft())
+        assert item.key == "SOD-401"
+        assert item.labels == ["sbstandard:demo-logging"]
+        assert item.parent_key == "SOD-1"
+        assert item.status_category == "new"
+        assert item.is_finished() is False
+
+    @pytest.mark.parametrize("absent", ["project_key", "parent", "issue_type"])
+    def test_an_incomplete_draft_files_nothing(self, absent: str) -> None:
+        """An issue of the wrong type is worse than no issue, so an empty value refuses."""
+        api = FakeApi()
+        with pytest.raises(JiraError, match="file no framework issue"):
+            a_client(api).create_issue(a_draft(**{absent: ""}))
+        assert api.created == []
+
+    def test_a_rejection_reads_in_full(self) -> None:
+        """Keep the whole rejection body.
+
+        A project with mandatory fields names every one of them, and that list is exactly
+        what a person has to read. :data:`MAX_DETAIL` must not reach this body.
+        """
+        named = ", ".join(f"field {number} is mandatory" for number in range(40))
+        body = f"Jira refused the create. {named}"
+        assert len(body) > MAX_DETAIL
+        api = FakeApi()
+        api.create_raises = requests.HTTPError(response=a_rejection(body))
+        with pytest.raises(JiraError) as caught:
+            a_client(api).create_issue(a_draft())
+        assert body in str(caught.value)
+        assert "400" in str(caught.value)
+
+    def test_an_unreachable_site_says_so(self) -> None:
+        api = FakeApi()
+        api.create_raises = requests.ConnectionError("no route to host")
+        with pytest.raises(JiraError, match=DC_URL):
+            a_client(api).create_issue(a_draft())
+
+    def test_an_answer_with_no_key_raises(self) -> None:
+        """Say where to look.
+
+        Something was filed and sodbreak cannot say what, so the message names the label
+        rather than letting the next pass file a second one.
+        """
+
+        class Keyless(FakeApi):
+            def issue_create(self, fields: dict) -> Any:
+                self.created.append(dict(fields))
+                return {"id": "10001"}
+
+        with pytest.raises(JiraError, match="sbstandard:demo-logging"):
+            a_client(Keyless()).create_issue(a_draft())
+
+    def test_the_issue_types_are_unknown_without_the_call(self) -> None:
+        """``get_issue_types`` is absent from the Protocol, so a fake may not offer it."""
+        assert "no get_issue_types" in a_client(FakeApi()).issue_type_names()
+
+    def test_the_issue_types_name_what_the_board_allows(self) -> None:
+        """A refused create names what sodbreak sent, so the log names the alternatives."""
+
+        class Typed(FakeApi):
+            def get_issue_types(self) -> Any:
+                return [{"name": "Task"}, {"name": "Bug"}, {"name": "Task"}]
+
+        assert a_client(Typed()).issue_type_names() == "Bug, Task"
+
+    def test_a_failing_issue_type_read_never_raises(self) -> None:
+        """A second failure here would hide the one it was called to explain."""
+
+        class Broken(FakeApi):
+            def get_issue_types(self) -> Any:
+                raise RuntimeError("the types call failed too")
+
+        assert "also failed" in a_client(Broken()).issue_type_names()
 
 
 class TestComments:
@@ -1059,6 +1224,7 @@ class TestTheProtocol:
             "jql",
             "enhanced_jql",
             "issue",
+            "issue_create",
             "issue_add_comment",
             "issue_edit_comment",
             "issue_get_comments",

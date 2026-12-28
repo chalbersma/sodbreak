@@ -28,6 +28,7 @@ from flask_wtf.csrf import CSRFError
 
 from sodbreak.config import load_settings
 from sodbreak.jira.feedback import FeedbackChannel
+from sodbreak.jira.groom import GroomChannel
 from sodbreak.logging import get_logger
 from sodbreak.storage import blob_store, record_store
 from sodbreak.targets.registry import load_registry
@@ -77,12 +78,17 @@ def create_app(
 
     store = records if records is not None else record_store(resolved)
     bucket = blobs if blobs is not None else blob_store(resolved)
+    library = registry if registry is not None else load_registry()
+    # No queue, so the channel writes a record and reaches no Jira board. The web process
+    # holds no Jira credential, and `tests/test_compose.py` enforces that.
+    groom = GroomChannel.from_settings(resolved, records=store, targets=library)
     app.extensions[EXTENSION_KEY] = WebContext(
         settings=resolved,
         reader=StoreReader.from_settings(resolved, records=store, blobs=bucket),
-        registry=registry if registry is not None else load_registry(),
+        registry=library,
         feedback=FeedbackChannel.from_settings(resolved, records=store),
-        writer=StoreWriter(records=store, project_id=resolved.project.id),
+        groom=groom,
+        writer=StoreWriter(records=store, project_id=resolved.project.id, groom=groom),
     )
 
     csrf = CSRFProtect(app)

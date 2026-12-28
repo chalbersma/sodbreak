@@ -13,10 +13,10 @@ load the result, and rebuild the model. The rebuilt model equals the original.
 ``tests/test_web_adapters.py`` asserts that for every pair. A field added to a model and
 forgotten here fails that test rather than quietly vanishing from the API.
 
-Two schemas are deliberately not full copies. :class:`TargetSummarySchema` and
+Three schemas are deliberately not full copies. :class:`TargetSummarySchema` and
 :class:`CycleSummarySchema` serve a list page, where the full body or the full stage list
-would make the response large for no reader. Both are dump only, and neither sits in the
-round trip registry.
+would make the response large for no reader. :class:`TicketViewSchema` joins two models into
+one answer. All three are dump only, and none sits in the round trip registry.
 
 One dump rule matters. Dump from the pydantic instance, never from
 ``model_dump(mode="json")``. :class:`marshmallow.fields.Enum` wants a real enum member and
@@ -34,7 +34,7 @@ from sodbreak.models.cycle import CycleStatus, Stage, StageStatus
 from sodbreak.models.plan import Risk
 from sodbreak.models.score import ComplianceStatus, Direction, MaturityMove
 from sodbreak.models.target import TargetStatus
-from sodbreak.models.work import QuestionKind, QuestionStatus, WorkItemStatus
+from sodbreak.models.work import QuestionKind, QuestionStatus, TicketState, WorkItemStatus
 
 __all__ = [
     "ActUnverifiedSchema",
@@ -59,6 +59,9 @@ __all__ = [
     "TargetSchema",
     "TargetScoreSchema",
     "TargetSummarySchema",
+    "TicketDraftSchema",
+    "TicketSchema",
+    "TicketViewSchema",
     "TranscriptEventSchema",
     "UsageSchema",
     "VerdictSchema",
@@ -228,6 +231,75 @@ class TargetSummarySchema(_Base):
     maturity = ma.fields.Integer(dump_only=True)
     status = ma.fields.Enum(TargetStatus, by_value=True, dump_only=True)
     tags = ma.fields.List(ma.fields.String(), dump_only=True)
+
+
+class TicketDraftSchema(_Base):
+    """One Jira issue, composed and not yet filed.
+
+    sodbreak composes the draft from the target and the verdict. No model writes it, so the
+    text a client reads here is the text Jira gets.
+    """
+
+    target_id = ma.fields.String(required=True)
+    project_key = ma.fields.String(load_default="")
+    parent = ma.fields.String(load_default="")
+    issue_type = ma.fields.String(load_default="")
+    summary = ma.fields.String(load_default="")
+    description = ma.fields.String(load_default="")
+    labels = ma.fields.List(
+        ma.fields.String(),
+        load_default=tuple,
+        metadata={"description": "The sbstandard: label that binds the issue to the target."},
+    )
+
+
+class TicketSchema(_Base):
+    """What sodbreak recorded about the Jira issue for one target."""
+
+    project_id = ma.fields.String(required=True)
+    target_id = ma.fields.String(required=True)
+    state = ma.fields.Enum(TicketState, by_value=True, load_default=TicketState.DRAFT)
+    issue_key = ma.fields.String(load_default="")
+    issue_url = ma.fields.String(load_default="")
+    summary = ma.fields.String(load_default="")
+    requested_by = ma.fields.String(load_default="")
+    closed_at = ma.fields.AwareDateTime(
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "When the issue resolved. The refile window measures here."},
+    )
+    error = ma.fields.String(
+        load_default="",
+        metadata={"description": "The Jira rejection body, whole. Nothing truncates it."},
+    )
+    created_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
+    updated_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
+
+
+class TicketViewSchema(_Base):
+    """The draft and the record together, as the targets page reads them.
+
+    Both halves answer one question, so one read returns both. The schema is dump only, and
+    it is not in the round trip registry for that reason.
+    """
+
+    target_id = ma.fields.String(dump_only=True)
+    fails = ma.fields.Boolean(
+        dump_only=True,
+        metadata={"description": "Whether the target scores below the pass level right now."},
+    )
+    draft = ma.fields.Nested(
+        TicketDraftSchema,
+        allow_none=True,
+        dump_only=True,
+        metadata={"description": "The composed issue. Null when the target needs none."},
+    )
+    ticket = ma.fields.Nested(
+        TicketSchema,
+        allow_none=True,
+        dump_only=True,
+        metadata={"description": "What sodbreak recorded. Null when nobody asked yet."},
+    )
 
 
 # --- councils ------------------------------------------------------------------------
@@ -495,6 +567,15 @@ class WorkItemSchema(_Base):
     labels = ma.fields.List(ma.fields.String(), load_default=list)
     url = ma.fields.String(load_default="")
     jira_status = ma.fields.String(load_default="")
+    status_category = ma.fields.String(
+        load_default="",
+        metadata={
+            "description": (
+                "The built in category of the Jira status: new, indeterminate, or done. A "
+                "board owner renames a status freely and cannot rename a category."
+            )
+        },
+    )
     parent_key = ma.fields.String(
         load_default="",
         metadata={"description": "The epic the issue hangs under."},

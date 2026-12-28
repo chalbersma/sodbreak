@@ -27,6 +27,7 @@ __all__ = [
     "MAX_ANSWER",
     "AnswerForm",
     "ProposalForm",
+    "RequestTicketForm",
     "RequeueForm",
     "SayForm",
     "StartNowForm",
@@ -138,3 +139,18 @@ class StartNowForm(FlaskForm):
     """
 
     start = SubmitField("Start this issue now")
+
+
+class RequestTicketForm(FlaskForm):
+    """Ask the worker to file the Jira issue one failing target deserves.
+
+    The route reads the target id from the path, so the form names no target. One submit
+    field and nothing to edit, because sodbreak composes the whole issue from the verdict.
+
+    A replayed post is nearly harmless. The record already reads requested, and
+    :meth:`~sodbreak.web.writer.StoreWriter.request_ticket` refuses a target whose issue is
+    already open. A post that lands twice before the worker polls files one issue, because
+    the groom reads the record once per pass.
+    """
+
+    request = SubmitField("File this issue")

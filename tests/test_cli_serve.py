@@ -145,18 +145,22 @@ class TestTheCheckFlag:
         assert "/project/proposal" in posts
         assert "/work/<issue_key>/requeue" in posts
         assert "/work/<issue_key>/start" in posts
+        assert "/targets/<target_id>/ticket" in posts
 
-    def test_the_api_accepts_two_writes(
+    def test_the_api_accepts_three_writes(
         self,
         capsys: pytest.CaptureFixture[str],
         no_config_file: Any,
     ) -> None:
-        """The API reads, with two exceptions, and this check names them.
+        """The API reads, with three exceptions, and this check names them.
 
         ``POST /api/v1/work/<issue_key>/requeue`` returns a failed issue to the queue.
         ``POST /api/v1/work/<issue_key>/start`` drops the start delay on a held issue.
-        Neither carries authentication, so a person reading ``sodbreak serve --check``
-        before a deployment should see both listed here rather than find them later.
+        ``POST /api/v1/targets/<target_id>/ticket`` makes the worker file a Jira issue.
+        None of the three carries authentication, so a person reading
+        ``sodbreak serve --check`` before a deployment should see all three listed here
+        rather than find them later. The ticket route is the one that reaches a system other
+        people read.
         """
         wrote = {
             route["rule"]
@@ -164,6 +168,7 @@ class TestTheCheckFlag:
             if route["rule"].startswith("/api/") and route["methods"] != ["GET"]
         }
         assert wrote == {
+            "/api/v1/targets/<target_id>/ticket",
             "/api/v1/work/<issue_key>/requeue",
             "/api/v1/work/<issue_key>/start",
         }

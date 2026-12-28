@@ -28,11 +28,13 @@
         <th>Level</th>
         <th>Compliance</th>
         <th>Direction</th>
+        <th>Jira issue</th>
       </tr>
     </thead>
     <tbody>
       {% for target in targets %}
         {% set verdict = verdicts.get(target.id) %}
+        {% set ticket = tickets.get(target.id) %}
         <tr class="{{ 'active' if target.is_active(state.maturity) else 'inactive' }}">
           <td><a href="{{ url_for('targets.detail', target_id=target.id) }}">{{ target.id }}</a></td>
           <td>{{ target.title }}</td>
@@ -43,11 +45,23 @@
             {{ verdict.status if verdict else 'not scored' }}
           </td>
           <td>{{ verdict.direction if verdict else '' }}</td>
+          <td class="ticket-{{ ticket.state if ticket else 'none' }}">
+            {% if ticket and ticket.issue_key %}
+              <a href="{{ ticket.issue_url }}" rel="noopener noreferrer">{{ ticket.issue_key }}</a>
+              ({{ ticket.state }})
+            {% elif ticket %}
+              {{ ticket.state }}
+            {% endif %}
+          </td>
         </tr>
       {% else %}
-        <tr><td colspan="7">No target matches that filter.</td></tr>
+        <tr><td colspan="8">No target matches that filter.</td></tr>
       {% endfor %}
     </tbody>
   </table>
   <p class="note">A target that passes at level {{ pass_level }} or above counts toward the quorum.</p>
+  <p class="note">
+    The Jira issue column reads the framework issue sodbreak drafted for a failing target.
+    Open the target to read the draft and file it.
+  </p>
 {% endblock %}

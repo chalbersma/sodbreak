@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from sodbreak.config import Settings, load_settings
+from sodbreak.jira.groom import GroomReport
 from sodbreak.jira.summary import SummaryChannel
 from sodbreak.llm.registry import ModelRegistry
 from sodbreak.loop.continuations import ContinuationQueue
@@ -1073,6 +1074,95 @@ class TestThePollingLoop:
         assert "worker finished" in caplog.text
 
 
+class FakeGroom:
+    """Stand in for the framework issue channel.
+
+    :ivar passes: One entry per call, holding whether the caller asked for a dry run.
+    :ivar raises: What the pass raises, or ``None`` to report instead.
+    """
+
+    def __init__(
+        self, raises: Exception | None = None, *, report: GroomReport | None = None
+    ) -> None:
+        """Build the fake.
+
+        :param raises: What every pass raises.
+        :param report: What every pass returns. The default names one failing target.
+        """
+        self.passes: list[bool] = []
+        self.raises = raises
+        self.report = (
+            report
+            if report is not None
+            else GroomReport(failing=1, drafted=["demo-logging"], notes=["the cap holds"])
+        )
+
+    def run_once(self, *, dry_run: bool = False) -> GroomReport:
+        """Record the call and answer.
+
+        :param dry_run: What the worker asked for.
+        :raises Exception: :attr:`raises` holds one.
+        :returns: :attr:`report`.
+        """
+        self.passes.append(dry_run)
+        if self.raises is not None:
+            raise self.raises
+        return self.report
+
+
+class TestTheIdleGroom:
+    """The framework asks for work on a poll that claimed nothing."""
+
+    async def test_an_idle_poll_grooms(self) -> None:
+        groom = FakeGroom()
+        worker = make_worker(FakeQueue(), FakeEngine(), groom=groom)
+        await worker.run(max_polls=2)
+        assert groom.passes == [False, False]
+
+    async def test_a_claimed_poll_does_not(self) -> None:
+        """A groom on a busy queue would delay the work a person actually filed."""
+        groom = FakeGroom()
+        worker = make_worker(FakeQueue([make_item()]), FakeEngine(), groom=groom)
+        await worker.run(max_polls=1)
+        assert groom.passes == []
+
+    async def test_a_dry_run_grooms_dry(self) -> None:
+        groom = FakeGroom()
+        worker = make_worker(FakeQueue(), FakeEngine(), groom=groom, dry_run=True)
+        await worker.run(max_polls=1)
+        assert groom.passes == [True]
+
+    async def test_the_pass_reaches_the_log(self, caplog: pytest.LogCaptureFixture) -> None:
+        worker = make_worker(FakeQueue(), FakeEngine(), groom=FakeGroom())
+        with caplog.at_level("INFO"):
+            await worker.run(max_polls=1)
+        assert "1 failing, 1 drafted" in caplog.text
+        assert "the cap holds" in caplog.text
+
+    async def test_a_passing_scorecard_logs_no_summary(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An idle worker over a passing project would otherwise log one line per poll."""
+        groom = FakeGroom(report=GroomReport())
+        worker = make_worker(FakeQueue(), FakeEngine(), groom=groom)
+        with caplog.at_level("INFO"):
+            await worker.run(max_polls=2)
+        assert groom.passes == [False, False]
+        assert "groom:" not in caplog.text
+
+    async def test_a_failed_groom_never_stops_the_worker(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A board sodbreak cannot write to must not stop it from reading one."""
+        groom = FakeGroom(raises=RuntimeError("jira refused the create"))
+        worker = make_worker(FakeQueue([make_item()]), FakeEngine(), groom=groom)
+        with caplog.at_level("ERROR"):
+            report = await worker.run(max_polls=3)
+        assert report.stop is WorkerStop.MAX_POLLS
+        assert len(report.cycles) == 1
+        assert "the groom pass failed" in caplog.text
+
+
 class TestBuildingFromSettings:
     """``from_settings`` is the one place the worker reads configuration."""
 
@@ -1139,3 +1229,21 @@ class TestBuildingFromSettings:
         )
         assert worker.summary is not None
         assert worker.summary.enabled is False
+
+    def test_the_groom_channel_reads_the_queue_too(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        """The groom files an issue and then waives its start delay, so it holds the queue."""
+        queue = FakeQueue()
+        targets = TargetRegistry([])
+        worker = Worker.from_settings(
+            settings,
+            queue=queue,  # type: ignore[arg-type]
+            registry=ModelRegistry(test_models={}),
+            targets=targets,
+            root=tmp_path,
+        )
+        assert worker.groom is not None
+        assert worker.groom.queue is queue
+        assert worker.groom.records is queue.records
+        assert worker.groom.targets is targets

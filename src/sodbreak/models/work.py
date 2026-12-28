@@ -18,6 +18,14 @@ so a human reads one list rather than two.
 A summary is how the loop reports back. One :class:`IssueSummary` covers one ISO week of
 delivered work on one issue, and it holds one :class:`CycleNote` per successful cycle. The
 record is the whole input to the Jira comment, so the comment never reads a cycle again.
+
+A :class:`FrameworkTicket` runs the other direction. The maturity framework cannot ask for
+work, because a cycle starts only when the queue hands the worker an issue. So sodbreak
+drafts an issue for a failing target, and the ticket record tracks that draft from
+:attr:`TicketState.DRAFT` to a filed Jira key. The issue then enters the same queue as any
+other issue, and one planner path serves both sources.
+
+:var SECONDS_PER_DAY: How many seconds one day holds. The refile window counts in days.
 """
 
 from __future__ import annotations
@@ -30,16 +38,27 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
 
 __all__ = [
+    "DONE_CATEGORY",
+    "SECONDS_PER_DAY",
     "CycleNote",
+    "FrameworkTicket",
     "IssueSummary",
     "Lease",
     "Question",
     "QuestionKind",
     "QuestionStatus",
     "StageBar",
+    "TicketState",
     "WorkItem",
     "WorkItemStatus",
 ]
+
+#: How many seconds one day holds. The refile window counts whole days.
+SECONDS_PER_DAY = 86_400
+
+#: The status category key Jira gives every status that means the work is over. A board
+#: owner renames a status freely and cannot rename a category, so this value is stable.
+DONE_CATEGORY = "done"
 
 
 class WorkItemStatus(enum.StrEnum):
@@ -141,6 +160,10 @@ class WorkItem(BaseModel):
     labels: list[str] = Field(default_factory=list)
     url: str = Field(default="")
     jira_status: str = Field(default="", description="The status name Jira reported.")
+    status_category: str = Field(
+        default="",
+        description="The built in status category key, which is new, indeterminate, or done.",
+    )
     parent_key: str = Field(
         default="",
         description="The epic the issue hangs under. A reader confirms the queue from it.",
@@ -189,6 +212,35 @@ class WorkItem(BaseModel):
         if self.status in (WorkItemStatus.DONE, WorkItemStatus.FAILED):
             return False
         return self.lease is None or self.lease.is_expired(now)
+
+    def is_finished(self) -> bool:
+        """Report whether anybody still expects work on this issue in Jira.
+
+        This reads the status category rather than the status name or the resolution. A
+        board owner renames a status freely and cannot rename a category, and a workflow
+        can close an issue without setting a resolution. So the category is the only field
+        that answers the question on every board.
+
+        An empty category reads as unfinished. The field arrives from Jira, so an empty one
+        means sodbreak built the item by hand, and a hand built item is not a closed issue.
+
+        :returns: True when Jira puts the issue in the ``Done`` category.
+        """
+        return self.status_category.casefold() == DONE_CATEGORY
+
+    def closed_at(self) -> datetime | None:
+        """Return when this issue closed, as well as Jira records it.
+
+        The resolution date is the exact answer and it is not always there. A workflow can
+        move an issue into the ``Done`` category without setting a resolution, and that
+        issue carries no resolution date forever. The last update is then the closest
+        reading, because the move itself was an update.
+
+        :returns: The time, or ``None`` when the issue is open or carries neither time.
+        """
+        if not self.is_finished():
+            return None
+        return self.resolved_at or self.jira_updated_at
 
     def held_until(self, delay_seconds: int) -> datetime | None:
         """Return when the start delay ends, or None when no delay applies.
@@ -262,6 +314,96 @@ class WorkItem(BaseModel):
         :returns: A new list, newest first.
         """
         return list(reversed(self.cycle_ids))
+
+
+class TicketState(enum.StrEnum):
+    """How one framework ticket stands.
+
+    The state reaches ``Record.status``, so the worker reads every requested ticket through
+    the status index in one query rather than by scanning the table.
+    """
+
+    #: Nothing is requested. The targets page shows the draft and a button.
+    DRAFT = "draft"
+
+    #: A person pressed the button, or auto filing is on. The worker files it next poll.
+    REQUESTED = "requested"
+
+    #: An open issue exists. Nothing files a second one.
+    FILED = "filed"
+
+    #: The issue closed, and the refile window has not elapsed.
+    CLOSED = "closed"
+
+    #: The create call failed. :attr:`FrameworkTicket.error` says why.
+    FAILED = "failed"
+
+
+class FrameworkTicket(BaseModel):
+    """One Jira issue sodbreak drafted for one failing target.
+
+    The record exists because the web process holds no Jira credential. A person presses a
+    button, the page writes this record as ``REQUESTED``, and the worker files the issue on
+    its next poll. That is the same route a human answer to a question takes.
+
+    The record is not the draft. :func:`~sodbreak.jira.groom.draft_for` builds the draft
+    from the target and the verdict every time, so the preview on the page and the filed
+    issue are the same bytes.
+    """
+
+    project_id: str = Field(min_length=1)
+    target_id: str = Field(min_length=1)
+    state: TicketState = TicketState.DRAFT
+    issue_key: str = Field(default="", description="The Jira key, once an issue exists.")
+    issue_url: str = Field(default="", description="The page a person opens to read it.")
+    summary: str = Field(default="", description="The summary the issue carries.")
+    requested_by: str = Field(default="", description="Who pressed the button.")
+    closed_at: datetime | None = Field(
+        default=None,
+        description="When the issue resolved. The refile window measures from this.",
+    )
+    error: str = Field(
+        default="",
+        description="The Jira rejection body, whole. A project names every mandatory field.",
+    )
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def refile_allowed(self, now: datetime, *, after_days: int) -> bool:
+        """Report whether the groom may file a replacement for a closed issue.
+
+        A person can close a framework issue without the target improving. A faulty
+        council, a stale maturity record, or a target the project cannot meet all produce
+        that. Without a window the groom would file a new issue on every poll, forever.
+
+        A person is never blocked by the window. The button files whatever this returns,
+        and the page states how long is left so the choice is informed.
+
+        :param now: The current time.
+        :param after_days: How long a closed issue blocks a replacement. ``0`` never
+            refiles on the groom's own initiative.
+        :returns: True when the window has elapsed.
+        """
+        if after_days <= 0:
+            return False
+        if self.closed_at is None:
+            return True
+        return now - self.closed_at >= timedelta(days=after_days)
+
+    def days_left(self, now: datetime, *, after_days: int) -> int:
+        """Return how many days of the refile window remain.
+
+        :param now: The current time.
+        :param after_days: The window length in days.
+        :returns: The whole days left, rounded up. ``0`` once the window has elapsed.
+        """
+        if after_days <= 0 or self.closed_at is None:
+            return 0
+        left = (timedelta(days=after_days) - (now - self.closed_at)).total_seconds()
+        if left <= 0:
+            return 0
+        whole, part = divmod(left, SECONDS_PER_DAY)
+        return int(whole) + (1 if part else 0)
 
 
 class Question(BaseModel):

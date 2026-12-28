@@ -9,6 +9,7 @@ Partition key          Sort key                       Holds
 ====================== ============================== ===================================
 ``PROJECT#<id>``       ``META``                       The project and its maturity
 ``PROJECT#<id>``       ``TARGET#<target_id>``         One target's state and last score
+``PROJECT#<id>``       ``TICKET#<target_id>``         One framework issue, drafted or filed
 ``CYCLE#<cycle_id>``   ``META``                       The cycle record
 ``CYCLE#<cycle_id>``   ``STAGE#<n>#<stage>``          One stage record
 ``CYCLE#<cycle_id>``   ``VERDICT#<target_id>``        One verdict
@@ -66,6 +67,8 @@ __all__ = [
     "summary_key",
     "summary_prefix",
     "target_state_key",
+    "ticket_key",
+    "ticket_prefix",
     "transcript_blob_key",
     "verdict_key",
     "verdict_prefix",
@@ -106,6 +109,28 @@ def target_state_key(project_id: str, target_id: str) -> tuple[str, str]:
     :returns: The partition key and the sort key.
     """
     return f"PROJECT{SEPARATOR}{project_id}", f"TARGET{SEPARATOR}{target_id}"
+
+
+def ticket_key(project_id: str, target_id: str) -> tuple[str, str]:
+    """Return the key of one framework ticket.
+
+    A ticket sits in the project partition beside the target state it belongs to. So one
+    query returns the project, every target's state, and every ticket sodbreak drafted or
+    filed, with no second call.
+
+    :param project_id: The project id.
+    :param target_id: The target the ticket advances.
+    :returns: The partition key and the sort key.
+    """
+    return f"PROJECT{SEPARATOR}{project_id}", f"TICKET{SEPARATOR}{target_id}"
+
+
+def ticket_prefix() -> str:
+    """Return the sort key prefix that selects framework tickets.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"TICKET{SEPARATOR}"
 
 
 def cycle_key(cycle_id: str) -> tuple[str, str]:

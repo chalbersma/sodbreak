@@ -1,7 +1,8 @@
 """The ``sodbreak work`` command.
 
-Three actions read and write the work queue. ``list`` prints a table. ``show`` prints one
-issue in full. ``start`` drops the start delay on one issue.
+Four actions read and write the work queue. ``list`` prints a table. ``show`` prints one
+issue in full. ``start`` drops the start delay on one issue. ``groom`` files the issues the
+maturity framework asks for.
 
 ``start`` is the action that earns its place. A new issue waits ``jira.start_delay_seconds``
 after Jira created it, because a person often keeps editing an issue after writing it. A
@@ -10,6 +11,11 @@ finished, and the worker claims the issue on its next poll.
 
 ``list`` and ``show`` print the wait, so a person reads why nothing is running before
 reaching for the override.
+
+``groom`` runs the same pass the worker runs on an idle poll. A cycle starts only when the
+queue hands the worker an issue, so the maturity framework needs a way to ask for one. This
+is that way, from a terminal. ``--dry-run`` prints what a real pass would file and writes
+nothing.
 
 Note that ``sodbreak cycle run --work-item KEY`` never waits. It reads the issue straight
 from Jira and takes no lease, so the delay does not apply to it.
@@ -24,6 +30,7 @@ import argparse
 import datetime as dt
 import json
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sodbreak.cli.common import (
@@ -35,11 +42,14 @@ from sodbreak.cli.common import (
 from sodbreak.models.work import WorkItemStatus
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
+    from sodbreak.config import Settings
+    from sodbreak.jira.groom import GroomReport
     from sodbreak.models.work import WorkItem
+    from sodbreak.storage.base import RecordStore
     from sodbreak.web.writer import StoreWriter
 
 #: The actions the command accepts.
-ACTIONS = ("list", "show", "start")
+ACTIONS = ("list", "show", "start", "groom")
 
 #: The output formats the command accepts.
 FORMATS = ("text", "json")
@@ -91,7 +101,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help=(
             "list prints one row per issue. show prints one issue in full, including its "
             "lease and its cycles. start drops the start delay on one issue, so the worker "
-            "takes it on the next poll."
+            "takes it on the next poll. groom files the issues the maturity framework asks "
+            "for."
         ),
     )
     parser.add_argument(
@@ -113,6 +124,21 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         default=25,
         metavar="N",
         help="Stop after this many issues. The newest come first.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "groom only. Print what a real pass would file, and write nothing. No Jira "
+            "issue appears and no record changes."
+        ),
+    )
+    parser.add_argument(
+        "--library",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="groom only. Read the target library from this directory.",
     )
     parser.add_argument(
         "--format",
@@ -154,6 +180,8 @@ def run(args: argparse.Namespace) -> int:
     delay = settings.jira.start_delay_seconds
     try:
         records = record_store(settings)
+        if args.action == "groom":
+            return _groom(args, settings, records)
         if args.action == "start":
             writer = StoreWriter(records=records, project_id=settings.project.id)
             return _start(writer, args.issue_key, delay)
@@ -190,6 +218,78 @@ def _start(writer: StoreWriter, issue_key: str, delay: int) -> int:
     if delay <= 0:
         print("jira.start_delay_seconds reads 0, so this issue waited on nothing.")
     print(f"{item.key} no longer waits. The worker takes it on the next poll.")
+    return EXIT_OK
+
+
+def _groom(args: argparse.Namespace, settings: Settings, records: RecordStore) -> int:
+    """Draft an issue for every failing target, and file the requested ones.
+
+    A dry run builds no Jira client at all. The pass then reports what it would file and
+    reaches no board, which is the whole promise of the flag.
+
+    :param args: The parsed arguments.
+    :param settings: The resolved settings.
+    :param records: The record store.
+    :returns: A process exit code. 2 means the target library is unreadable, the Jira
+        credential is absent, or at least one create failed.
+    """
+    from sodbreak.jira.client import JiraClient, JiraError
+    from sodbreak.jira.groom import GroomChannel
+    from sodbreak.jira.queue import WorkQueue
+    from sodbreak.targets.loader import TargetFileError
+    from sodbreak.targets.registry import load_registry
+
+    try:
+        targets = load_registry(args.library if args.library is not None else settings.targets_root)
+    except TargetFileError as exc:
+        print(f"target library error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    queue = None
+    if not args.dry_run:
+        try:
+            client = JiraClient.from_settings(settings)
+        except JiraError as exc:
+            print(f"jira error: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        queue = WorkQueue.from_settings(settings, client=client, records=records)
+    channel = GroomChannel.from_settings(settings, records=records, queue=queue, targets=targets)
+    report = channel.run_once(dry_run=args.dry_run)
+    if args.output_format == "json":
+        json.dump(report.model_dump(mode="json"), sys.stdout, indent=2, sort_keys=True, default=str)
+        print()
+    else:
+        _print_groom(report, dry_run=args.dry_run)
+    return EXIT_USAGE if report.failed else EXIT_OK
+
+
+def _print_groom(report: GroomReport, *, dry_run: bool) -> int:
+    """Print one groom pass as text.
+
+    :param report: What the pass did.
+    :param dry_run: Say that nothing was written.
+    :returns: A process exit code.
+    """
+    print(report.summarize())
+    print()
+    for target_id in report.would_file:
+        print(f"would file  {target_id}")
+    for issue_key in report.filed:
+        print(f"filed       {issue_key}")
+    for target_id in report.drafted:
+        print(f"drafted     {target_id}")
+    for target_id in report.failed:
+        print(f"failed      {target_id}")
+    for note in report.notes:
+        print(f"note        {note}")
+    if report.drafted:
+        print()
+        print(
+            "A drafted target waits on a person. Open /targets/<id> to read the issue and "
+            "file it, or set jira.auto_file_framework to let the worker file it."
+        )
+    if dry_run:
+        print()
+        print("This was a dry run. No issue was filed and no record changed.")
     return EXIT_OK
 
 

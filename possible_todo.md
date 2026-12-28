@@ -414,6 +414,29 @@ Work worth doing, then notes from the phase 6 build.
   `jira.epic` and the alternative spellings. Then a setting such as `jira.epic_field`, which
   composes the clause from the configured field name. `sodbreak worker --jql` covers such a
   board today.
+- Let a model write the prose on a framework issue. `sodbreak.jira.groom.draft_for` composes
+  the description from the facts the verdict already holds, and it makes no model call. That
+  was the right first shape. The page stays fast, the draft costs nothing, and the preview and
+  the filed issue are the same bytes. A model would earn its place on one part alone: turning
+  the recommendation list into a sentence a person who did not read the rubric can act on. If
+  that ever happens, keep the deterministic draft as the fallback, and store the written
+  description so the preview still matches what Jira got.
+- Close a framework issue when its target starts passing. Nothing closes one today. A pull
+  request and a person do it, which is the honest default, because sodbreak cannot tell a
+  real fix from a council that scored generously. The refile window exists for exactly that
+  reason. A close would need two things before it is safe: a verdict at or above the pass
+  level in two consecutive cycles, and a comment on the issue saying which cycle raised it.
+  Without the second one a person reads a closed issue and cannot tell who closed it or why.
+- Count the framework issues the groom never looked at. `jira.max_framework_issues` counts
+  stored ticket records reading `filed`, and `GroomChannel.settle` writes a record only for a
+  target that fails right now. So an open `sbstandard:` issue on a target that has since
+  started passing holds a board slot and counts toward nothing. The cap then lets the epic
+  carry more framework issues than it says. One query over the epic for the label prefix would
+  count every one, at the cost of a second Jira call per pass. The current reading is the
+  cheaper one and it is the one that undercounts.
+- Say on the target page that the cap holds. `sodbreak work groom` prints a note naming it,
+  and `/targets/<target-id>` does not. The page is where a person presses the button and then
+  wonders why no issue appeared, so the page is where the sentence belongs.
 - Move the Jira search to `/rest/api/3/search/jql`. Jira Cloud has deprecated the offset based
   `/search` endpoint, and `atlassian-python-api` still calls it. The Data Center paging path
   sodbreak uses has the longer life of the two, so this is not urgent.

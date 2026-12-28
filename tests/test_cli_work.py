@@ -25,8 +25,12 @@ import pytest
 
 from sodbreak.cli import main, work_cmd
 from sodbreak.cli.common import EXIT_OK, EXIT_USAGE
+from sodbreak.models.council import ComplianceStatus, Verdict
 from sodbreak.models.work import WorkItemStatus
+from sodbreak.storage.base import Record, RecordKind
+from sodbreak.storage.keys import target_state_key
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
+from test_targets_loader import write_target
 from test_web_reader import ISSUE_KEY, make_work_item, put_work
 
 if TYPE_CHECKING:
@@ -87,6 +91,40 @@ def hold(records: MemoryRecordStore, **update: Any) -> None:
     values.update(update)
     item = make_work_item(status=WorkItemStatus.QUEUED, leased=False).model_copy(update=values)
     put_work(records, item)
+
+
+@pytest.fixture
+def library(tmp_path: Path) -> Path:
+    """Write a one target library the groom can read.
+
+    :param tmp_path: The temporary directory.
+    :returns: The library directory.
+    """
+    directory = tmp_path / "targets"
+    directory.mkdir()
+    write_target(directory, "demo-logging")
+    return directory
+
+
+def seed_verdict(records: MemoryRecordStore, target_id: str, *, level: int = 2) -> None:
+    """Write one verdict into the target state record the groom reads.
+
+    :param records: The record store.
+    :param target_id: The target the verdict covers.
+    :param level: The rubric level the council landed on.
+    """
+    verdict = Verdict(
+        target_id=target_id,
+        council_id="council-1",
+        cycle_id="cycle-1",
+        level=level,
+        status=ComplianceStatus.FAIL if level < 4 else ComplianceStatus.PASS,
+        reason="Two modules print rather than logging.",
+    )
+    pk, sk = target_state_key("sodbreak", target_id)
+    records.put(
+        Record(pk=pk, sk=sk, kind=RecordKind.TARGET_STATE, data=verdict.model_dump(mode="json"))
+    )
 
 
 class TestTheArgparseContract:
@@ -366,3 +404,67 @@ class TestStart:
         code, _, err = run(capsys, "start")
         assert code == EXIT_USAGE
         assert "needs an issue key" in err
+
+
+class TestGroom:
+    """``groom`` runs the pass the worker runs on an idle poll."""
+
+    def test_a_dry_run_reaches_no_jira(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        records: MemoryRecordStore,
+        library: Path,
+    ) -> None:
+        """A dry run builds no client at all, so no credential is needed to read the pass."""
+        seed_verdict(records, "demo-logging")
+        code, out, _ = run(capsys, "groom", "--dry-run", "--library", str(library))
+        assert code == EXIT_OK
+        assert "1 failing" in out
+        assert "No issue was filed" in out
+
+    def test_a_drafted_target_names_the_page(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        records: MemoryRecordStore,
+        library: Path,
+    ) -> None:
+        """A draft waits on a person, so the output has to say where that person goes."""
+        seed_verdict(records, "demo-logging")
+        code, out, _ = run(capsys, "groom", "--library", str(library))
+        assert code == EXIT_OK
+        assert "drafted     demo-logging" in out
+        assert "/targets/<id>" in out
+
+    def test_a_passing_scorecard_files_nothing(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        records: MemoryRecordStore,
+        library: Path,
+    ) -> None:
+        seed_verdict(records, "demo-logging", level=5)
+        code, out, _ = run(capsys, "groom", "--dry-run", "--library", str(library))
+        assert code == EXIT_OK
+        assert "0 failing" in out
+
+    def test_the_json_form_holds_the_report(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        records: MemoryRecordStore,
+        library: Path,
+    ) -> None:
+        seed_verdict(records, "demo-logging")
+        code, document = run_json(capsys, "groom", "--dry-run", "--library", str(library))
+        assert code == EXIT_OK
+        assert document["failing"] == 1
+        assert document["drafted"] == ["demo-logging"]
+        assert document["filed"] == []
+
+    def test_an_unreadable_library_is_a_usage_error(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        records: MemoryRecordStore,
+        tmp_path: Path,
+    ) -> None:
+        code, _, err = run(capsys, "groom", "--library", str(tmp_path / "absent"))
+        assert code == EXIT_USAGE
+        assert "target library error" in err

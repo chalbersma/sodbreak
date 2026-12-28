@@ -125,6 +125,22 @@ $ sodbreak targets validate
 when it finds one. That turns the library into a checked artifact rather than a folder of
 prose. `--format json` suits a script, and `--library` points at another directory.
 
+## A failing target gets its own Jira issue
+
+A cycle runs only when the queue hands the worker an issue, so the maturity framework needs a
+way to ask for one. sodbreak drafts an issue for every target that scores below
+`project.pass_level`, and a person files it.
+
+Open `/targets/<target-id>` to read the draft. The page shows the project, the epic, the
+issue type, the `sbstandard:` label, the summary, and the whole description. No model wrote
+any of it, so the text on the page is the text Jira gets. Press **File this issue** and the
+worker files it on its next idle poll.
+
+`sodbreak work groom --dry-run` prints the same drafts from a terminal and writes nothing.
+
+[The Jira page](jira.md#how-a-framework-issue-gets-filed) covers the cap, the refile window,
+and what a rejection looks like.
+
 ## A golden case file
 
 A golden case measures a council. The format exists to be read by a person, because a

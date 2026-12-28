@@ -1,9 +1,10 @@
-"""Cover the maturity decision, the requeue, the early start, and the requested turn.
+"""Cover the maturity decision, the requeue, the early start, the turn, and the ticket.
 
-The web process reads almost everything and writes five things. The answer path belongs to
-:class:`~sodbreak.jira.feedback.FeedbackChannel`, so this module covers the other four.
+The web process reads almost everything and writes six things. The answer path belongs to
+:class:`~sodbreak.jira.feedback.FeedbackChannel`, so this module covers the other five.
 :mod:`tests.test_loop_continuations` covers the turn queue itself, so :class:`TestSay` covers
-only the delegation.
+only the delegation. :mod:`tests.test_jira_groom` covers the filing, so
+:class:`TestRequestTicket` covers only the record and the refusals.
 
 Each refusal gets its own test, because each one shows a person a different sentence and a
 form has nowhere else to say why.
@@ -11,15 +12,19 @@ form has nowhere else to say why.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 import pytest
 
+from sodbreak.jira.groom import GroomChannel
 from sodbreak.loop.continuations import ContinuationError
 from sodbreak.loop.engine import project_record
 from sodbreak.models.score import MaturityMove, ProjectState
-from sodbreak.models.work import WorkItem, WorkItemStatus
+from sodbreak.models.work import FrameworkTicket, TicketState, WorkItem, WorkItemStatus
 from sodbreak.storage.base import Record, RecordKind
 from sodbreak.storage.keys import project_key, work_key
 from sodbreak.storage.memory import MemoryRecordStore
+from sodbreak.targets.registry import TargetRegistry
 from sodbreak.web.writer import (
     MAX_TOKEN_MULTIPLIER,
     REJECTED,
@@ -28,6 +33,20 @@ from sodbreak.web.writer import (
     RequeueError,
     StartNowError,
     StoreWriter,
+    TicketError,
+)
+from test_jira_groom import (
+    TARGET_ID as TICKET_TARGET_ID,
+)
+from test_jira_groom import (
+    make_settings,
+    seed_failing,
+)
+from test_jira_groom import (
+    make_target as make_ticket_target,
+)
+from test_jira_groom import (
+    make_verdict as make_ticket_verdict,
 )
 from test_web_reader import (
     CYCLE_ID,
@@ -40,6 +59,9 @@ from test_web_reader import (
     put_cycle,
     put_work,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.fixture
@@ -869,3 +891,171 @@ class TestSay:
         asked = writer.say(CYCLE_ID, "fix the lint error")
         other = StoreWriter(records=records, project_id=PROJECT_ID)
         assert [one.id for one in other.said(CYCLE_ID)] == [asked.id]
+
+
+class TestRequestTicket:
+    """Cover the one write that reaches outside this project.
+
+    The channel this process holds carries no queue, so every test here writes a record and
+    reaches no Jira board. :mod:`tests.test_jira_groom` covers the filing itself.
+    """
+
+    def ticket_writer(
+        self,
+        records: MemoryRecordStore,
+        no_config_file: Path,
+        **jira: Any,
+    ) -> StoreWriter:
+        """Return a writer carrying a web safe groom channel.
+
+        :param records: The record store.
+        :param no_config_file: Keeps a developer's own config file out of the test.
+        :param jira: Values that replace the defaults in the ``[jira]`` section.
+        :returns: The writer.
+        """
+        channel = GroomChannel.from_settings(
+            make_settings(no_config_file, **jira),
+            records=records,
+            targets=TargetRegistry([make_ticket_target()]),
+        )
+        return StoreWriter(records=records, project_id=PROJECT_ID, groom=channel)
+
+    def test_a_failing_target_records_a_request(
+        self,
+        records: MemoryRecordStore,
+        no_config_file: Path,
+    ) -> None:
+        """This is the whole route from the button to the worker."""
+        seed_failing(records, make_ticket_verdict(level=2))
+        writer = self.ticket_writer(records, no_config_file)
+        ticket = writer.request_ticket(TICKET_TARGET_ID, by="a person")
+        assert ticket.state is TicketState.REQUESTED
+        assert ticket.requested_by == "a person"
+        assert ticket.target_id == TICKET_TARGET_ID
+
+    def test_the_request_reaches_the_store(
+        self,
+        records: MemoryRecordStore,
+        no_config_file: Path,
+    ) -> None:
+        """The worker reads the record, so an unwritten request files nothing."""
+        seed_failing(records, make_ticket_verdict(level=2))
+        writer = self.ticket_writer(records, no_config_file)
+        writer.request_ticket(TICKET_TARGET_ID)
+        assert writer.groom is not None
+        held = writer.groom.get(TICKET_TARGET_ID)
+        assert held is not None
+        assert held.state is TicketState.REQUESTED
+        assert held.requested_by == "web"
+
+    def test_a_repeat_request_is_safe(
+        self,
+        records: MemoryRecordStore,
+        no_config_file: Path,
+    ) -> None:
+        """A person who presses twice must not get two issues."""
+        seed_failing(records, make_ticket_verdict(level=2))
+        writer = self.ticket_writer(records, no_config_file)
+        first = writer.request_ticket(TICKET_TARGET_ID)
+        second = writer.request_ticket(TICKET_TARGET_ID)
+        assert second.state is TicketState.REQUESTED
+        assert second.created_at == first.created_at
+        assert writer.groom is not None
+        assert len(writer.groom.tickets()) == 1
+
+    def test_no_channel_refuses(self, writer: StoreWriter) -> None:
+        """A process built with no channel must say so rather than raise an attribute error."""
+        with pytest.raises(TicketError, match="cannot request"):
+            writer.request_ticket(TICKET_TARGET_ID)
+
+    def test_an_unknown_target_refuses(
+        self,
+        records: MemoryRecordStore,
+        no_config_file: Path,
+    ) -> None:
+        """An id nobody loaded names no policy, so there is nothing to write about."""
+        writer = self.ticket_writer(records, no_config_file)
+        with pytest.raises(TicketError, match="no target 'nope' is loaded"):
+            writer.request_ticket("nope")
+
+    def test_a_passing_target_refuses(
+        self,
+        records: MemoryRecordStore,
+        no_config_file: Path,
+    ) -> None:
+        """A stale page shows the button after a cycle raised the target."""
+        seed_failing(records, make_ticket_verdict(level=4))
+        writer = self.ticket_writer(records, no_config_file)
+        with pytest.raises(TicketError, match="does not fail right now"):
+            writer.request_ticket(TICKET_TARGET_ID)
+
+    def test_an_unscored_target_refuses_and_says_why(
+        self,
+        records: MemoryRecordStore,
+        no_config_file: Path,
+    ) -> None:
+        """A target with no verdict counts as passing, and that reading needs stating."""
+        writer = self.ticket_writer(records, no_config_file)
+        with pytest.raises(TicketError, match="counts as passing until a cycle scores it"):
+            writer.request_ticket(TICKET_TARGET_ID)
+
+    def test_an_open_issue_refuses(
+        self,
+        records: MemoryRecordStore,
+        no_config_file: Path,
+    ) -> None:
+        """A second issue for one target is a duplicate rather than a decision."""
+        seed_failing(records, make_ticket_verdict(level=2))
+        writer = self.ticket_writer(records, no_config_file)
+        assert writer.groom is not None
+        writer.groom.save(
+            FrameworkTicket(
+                project_id=PROJECT_ID,
+                target_id=TICKET_TARGET_ID,
+                state=TicketState.FILED,
+                issue_key="ABC-401",
+            )
+        )
+        with pytest.raises(TicketError, match="ABC-401 is already open"):
+            writer.request_ticket(TICKET_TARGET_ID)
+
+    def test_a_closed_issue_still_records(
+        self,
+        records: MemoryRecordStore,
+        no_config_file: Path,
+    ) -> None:
+        """A person is informed of the refile window and never blocked by it."""
+        seed_failing(records, make_ticket_verdict(level=2))
+        writer = self.ticket_writer(records, no_config_file)
+        assert writer.groom is not None
+        writer.groom.save(
+            FrameworkTicket(
+                project_id=PROJECT_ID,
+                target_id=TICKET_TARGET_ID,
+                state=TicketState.CLOSED,
+                issue_key="ABC-401",
+                closed_at=SEEDED_NOW,
+            )
+        )
+        assert writer.request_ticket(TICKET_TARGET_ID).state is TicketState.REQUESTED
+
+    def test_a_failed_create_can_be_asked_again(
+        self,
+        records: MemoryRecordStore,
+        no_config_file: Path,
+    ) -> None:
+        """A person who fixed the board needs the button back, and the old body has to go."""
+        seed_failing(records, make_ticket_verdict(level=2))
+        writer = self.ticket_writer(records, no_config_file)
+        assert writer.groom is not None
+        writer.groom.save(
+            FrameworkTicket(
+                project_id=PROJECT_ID,
+                target_id=TICKET_TARGET_ID,
+                state=TicketState.FAILED,
+                error="the project refused the issue type",
+            )
+        )
+        ticket = writer.request_ticket(TICKET_TARGET_ID)
+        assert ticket.state is TicketState.REQUESTED
+        assert ticket.error == ""

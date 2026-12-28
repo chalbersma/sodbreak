@@ -32,6 +32,7 @@ instead. :class:`JiraApi` makes that injection a contract rather than a trick.
 from __future__ import annotations
 
 import io
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -50,6 +51,10 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
 
     from sodbreak.config import Settings
 
+    # The draft is composed in :mod:`sodbreak.jira.groom`, which imports this module. So the
+    # type arrives here for the checker alone, and no import cycle exists at run time.
+    from sodbreak.jira.groom import TicketDraft
+
 __all__ = [
     "CLOUD_HOSTS",
     "FIELDS",
@@ -63,6 +68,8 @@ __all__ = [
     "plain_text",
     "raise_for_status",
 ]
+
+LOGGER = logging.getLogger(__name__)
 
 #: The issue fields one work item needs.
 FIELDS = (
@@ -138,13 +145,18 @@ def raise_for_status(status: int, body: str, *, what: str, hint: str = "") -> No
 class JiraApi(Protocol):
     """The part of ``atlassian.Jira`` that sodbreak calls.
 
-    Eight methods out of several hundred. Naming them makes the test double small, and it
+    Nine methods out of several hundred. Naming them makes the test double small, and it
     makes the upgrade surface obvious when the library moves.
 
-    Three of the eight carry a signature this project did not choose. ``issue_edit_comment``
+    Three of the nine carry a signature this project did not choose. ``issue_edit_comment``
     and ``add_attachment_object`` both take a keyword the library spells its own way, and
     ``remove_attachment`` takes an id rather than an issue key. A Protocol that tidied any of
     them would stop matching the call site.
+
+    ``get_issue_types`` is deliberately absent. :meth:`JiraClient.create_issue` reads it off
+    the API object when it is there, as a diagnostic for a rejected issue type, and it skips
+    the diagnostic when it is not. A Protocol method would force every test double to carry
+    a call that only ever logs.
     """
 
     def jql(self, jql: str, fields: Any = "*all", start: int = 0, limit: int | None = None) -> Any:
@@ -167,6 +179,15 @@ class JiraApi(Protocol):
 
     def issue(self, key: str, fields: Any = "*all") -> Any:
         """Read one issue."""
+        ...
+
+    def issue_create(self, fields: dict) -> Any:
+        """Create one issue from a field mapping.
+
+        The argument is the whole ``fields`` object the REST route takes, so the caller
+        names the project, the issue type, and the parent itself. The library declares the
+        bare ``dict``, and this Protocol has to match the call site.
+        """
         ...
 
     def issue_add_comment(self, issue_key: str, comment: str) -> Any:
@@ -282,6 +303,24 @@ def _keyed(value: Any) -> str:
     if isinstance(value, dict):
         return str(value.get("key", ""))
     return ""
+
+
+def _category(value: Any) -> str:
+    """Read the status category key out of a Jira status object.
+
+    Jira nests the category inside the status, and ``FIELDS`` already asks for the status,
+    so this costs no extra field. The key is one of ``new``, ``indeterminate``, and
+    ``done``, and no board owner can rename it.
+
+    :param value: The status sub-object, such as ``{"statusCategory": {"key": "done"}}``.
+    :returns: The category key, or an empty string.
+    """
+    if not isinstance(value, dict):
+        return ""
+    category = value.get("statusCategory")
+    if not isinstance(category, dict):
+        return ""
+    return str(category.get("key", ""))
 
 
 def _timestamp(value: Any) -> datetime | None:
@@ -596,6 +635,7 @@ class JiraClient:
             labels=[str(label) for label in fields.get("labels") or []],
             url=self.browse_url(str(key)),
             jira_status=_named(fields.get("status")),
+            status_category=_category(fields.get("status")),
             parent_key=_keyed(fields.get("parent")),
             jira_created_at=_timestamp(fields.get("created")),
             jira_updated_at=_timestamp(fields.get("updated")),
@@ -612,6 +652,97 @@ class JiraClient:
         :returns: The work items, in the order Jira returned them.
         """
         return [self.work_item(issue) for issue in self.search(jql, max_issues=max_issues)]
+
+    def create_issue(self, draft: TicketDraft) -> WorkItem:
+        """File one drafted issue, and read it back as a work item.
+
+        The create is the one irreversible step in the groom pass, so it carries two rules
+        the other calls do not.
+
+        **A rejection is reported whole.** :func:`raise_for_status` truncates a body to
+        :data:`MAX_DETAIL` characters, because a Jira error page can run to a whole HTML
+        document. A create rejection is the exception. A project with mandatory fields names
+        every one of them in the body, and that list is exactly what a person has to read.
+        So this reads the body itself and raises a :class:`JiraError` holding all of it.
+
+        **A rejection also logs the issue types.** The commonest cause is an issue type the
+        project does not offer, and the error names what sodbreak sent rather than what the
+        board allows. So the log line names both.
+
+        The issue is read back rather than assembled from the draft. Jira fills the status,
+        the create time, and the status category, and the queue reads all three.
+
+        :param draft: The composed issue.
+        :raises JiraError: The draft names no project, epic, or issue type, or Jira refused
+            the create, or the answer carries no key.
+        :returns: The filed issue, as a work item.
+        """
+        missing = draft.missing()
+        if missing:
+            raise JiraError(f"sodbreak can file no framework issue: {missing}")
+        api = self.ensure_api()
+        try:
+            answer = api.issue_create(draft.fields())
+        except HTTPError as exc:
+            raise JiraError(self._create_failed(exc, draft)) from exc
+        except RequestException as exc:
+            raise JiraError(f"Creating a Jira issue failed to reach {self.url}: {exc}") from exc
+        key = answer.get("key") if isinstance(answer, dict) else None
+        if not key:
+            raise JiraError(
+                "Jira accepted the create and returned no key, so sodbreak cannot tell "
+                f"which issue it filed. Search the epic for the label {draft.labels[0]!r} "
+                "before filing again."
+            )
+        return self.work_item(self.get_issue(str(key)))
+
+    def _create_failed(self, exc: HTTPError, draft: TicketDraft) -> str:
+        """Compose the message one refused create reports.
+
+        :param exc: What ``atlassian-python-api`` raised.
+        :param draft: The issue Jira refused.
+        :returns: The message, holding the whole response body.
+        """
+        response = getattr(exc, "response", None)
+        status = int(getattr(response, "status_code", 0) or 0)
+        body = str(getattr(response, "text", "") or exc).strip()
+        LOGGER.warning(
+            "Jira refused a %r issue in project %s under %s with HTTP %s. The project offers: %s",
+            draft.issue_type,
+            draft.project_key,
+            draft.parent,
+            status,
+            self.issue_type_names(),
+        )
+        return (
+            f"Creating a {draft.issue_type!r} issue in project {draft.project_key} failed "
+            f"with HTTP {status}: {body}"
+        )
+
+    def issue_type_names(self) -> str:
+        """List the issue types this site offers, for an error message alone.
+
+        A refused create names what sodbreak sent and not what the board allows, and
+        ``jira.framework_type`` is the field a person then has to correct. So the rejection
+        carries this list.
+
+        The call is best effort. It is absent from :class:`JiraApi` on purpose, it runs only
+        after a failure, and a second failure here would hide the first one. So every fault
+        returns a sentence rather than raising.
+
+        :returns: The type names, comma separated, or one sentence saying why not.
+        """
+        read = getattr(self.api, "get_issue_types", None)
+        if read is None:
+            return "unknown, because this Jira object offers no get_issue_types"
+        try:
+            found = read()
+        except Exception as exc:  # a diagnostic must never raise over the fault it explains
+            return f"unknown, because reading the issue types also failed: {exc}"
+        if not isinstance(found, list):
+            return "unknown, because Jira returned no list of issue types"
+        names = sorted({_named(entry) for entry in found if _named(entry)})
+        return ", ".join(names) if names else "unknown, because Jira named no issue type"
 
     def add_comment(self, issue_key: str, body: str) -> str:
         """Add one comment to an issue.

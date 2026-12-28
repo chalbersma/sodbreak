@@ -138,9 +138,9 @@ and Jinja escapes the result as ordinary text. No template on the transcript pag
 
 The API serves no twin of this page. `possible_todo.md` records it.
 
-## Five writes a person makes
+## Six writes a person makes
 
-The loop and the worker own almost every write to the store. Five decisions belong to a
+The loop and the worker own almost every write to the store. Six decisions belong to a
 person, and the loop cannot make any of them.
 
 A maturity change
@@ -167,17 +167,22 @@ An early start
   then keeps editing it. The work detail page carries a button that says the writing is
   finished. See [the start delay](loop.md) for the clock and the fail open rule.
 
-Three of the five arrive as a form post alone. A form carries a CSRF token, a token belongs
+A requested Jira issue
+: A failing maturity target gets a drafted issue, and `/targets/<target-id>` carries a button
+  that asks for it. This is the one write that reaches outside the project. See the section
+  below.
+
+Three of the six arrive as a form post alone. A form carries a CSRF token, a token belongs
 to a session, and a session belongs to a browser. The API has no way to carry one. A `POST`
 to any read endpoint answers 405.
 
-## The requeue, and the two open writes
+## The requeue, and the three open writes
 
 A requeue is the third write, and the API accepts it. The reason is the shape of the decision
 rather than convenience. A promotion has no undo that matters. A requeue has one, because a
 second failure returns the item to the same place. The early start is the second route the
 API accepts, for the same reason: starting an issue sooner changes a wait rather than a
-record.
+record. The requested Jira issue is the third, and it is the widest of the three.
 
 ```console
 $ curl -X POST http://127.0.0.1:8080/api/v1/work/SOD-412/requeue
@@ -369,6 +374,32 @@ The route tells four failures apart, because the right answer differs for each o
 The second and third both fail one `validate_on_submit` call, so the route reads
 `form.message.errors` to pick the sentence. A person told to reload a page whose message was
 simply too long reloads for nothing.
+
+## The requested Jira issue, and why the page files nothing
+
+The target page is the widest write in the UI. Every other one changes a record this project
+owns. This one makes the worker create an issue on a Jira board other people read.
+
+The web process holds no Jira credential, and `tests/test_compose.py` enforces that. So the
+button cannot file the issue even if it wanted to. It writes one record reading `requested`,
+and the worker files the issue on its next idle poll. The page then shows the issue key.
+
+```console
+$ curl http://127.0.0.1:8080/api/v1/targets/demo-logging/ticket
+$ curl -X POST http://127.0.0.1:8080/api/v1/targets/demo-logging/ticket
+```
+
+The `GET` returns the composed draft and the stored record together, because both answer one
+question. The draft is composed on every read rather than stored, so the preview and the filed
+issue are the same bytes.
+
+The `POST` refuses three things. An unknown target answers 404. A target that passes answers
+409, and so does a target that already carries an open issue. The refile window never
+answers 409, because a person is informed of it and never blocked by it.
+
+A `failed` record renders the whole Jira rejection body as an error block at the bottom of the
+page. Nothing truncates it. A board refuses a create for reasons that are specific to that
+board, and the body names which.
 
 ## The settings page answers one question
 
