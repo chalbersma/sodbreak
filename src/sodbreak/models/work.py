@@ -14,20 +14,29 @@ separate question from :meth:`WorkItem.is_claimable`, which answers about the le
 A question is how the loop reaches a person. Two things raise one. The loop may need an
 answer it cannot derive, and the Act stage may hit an approval gate. Both land in one queue,
 so a human reads one list rather than two.
+
+A summary is how the loop reports back. One :class:`IssueSummary` covers one ISO week of
+delivered work on one issue, and it holds one :class:`CycleNote` per successful cycle. The
+record is the whole input to the Jira comment, so the comment never reads a cycle again.
 """
 
 from __future__ import annotations
 
 import enum
-from datetime import UTC, datetime, timedelta
+from collections import defaultdict
+from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
 __all__ = [
+    "CycleNote",
+    "IssueSummary",
     "Lease",
     "Question",
     "QuestionKind",
     "QuestionStatus",
+    "StageBar",
     "WorkItem",
     "WorkItemStatus",
 ]
@@ -311,3 +320,109 @@ class Question(BaseModel):
                 "answered_at": at,
             }
         )
+
+
+class StageBar(BaseModel):
+    """One bar on the Gantt chart, copied out of a stage record.
+
+    The bar is a copy rather than a reference. A comment that reads a cycle again would
+    need every cycle of the week in hand, and a pruned cycle would then drop a bar. The
+    numbers here are small and they never change, so the summary keeps its own.
+
+    :ivar minutes: How long the stage ran, rounded to a whole minute. A fast stage rounds
+        to zero. The chart floors a zero, because Mermaid draws nothing from no duration.
+    """
+
+    stage: str = Field(min_length=1)
+    started_at: datetime
+    minutes: int = Field(ge=0)
+
+
+class CycleNote(BaseModel):
+    """What one successful cycle delivered, in prose a person can read.
+
+    One note is written once and never rewritten. A cycle that runs on Friday must not pay
+    a model to restate Monday's work, so the comment assembles the stored notes instead.
+
+    :ivar finished_at: When the cycle finished, in UTC. :meth:`IssueSummary.days` converts
+        it, and nothing else reads a zone.
+    :ivar headline: The commit subject the cycle already wrote.
+    :ivar body: The paragraph the summarizer wrote, or the headline when no model ran.
+    """
+
+    cycle_id: str = Field(min_length=1)
+    finished_at: datetime
+    headline: str = Field(default="")
+    body: str = Field(default="")
+    pull_request_url: str | None = None
+    stage_bars: list[StageBar] = Field(default_factory=list)
+    usd: float = Field(default=0.0, ge=0.0)
+    tokens: int = Field(default=0, ge=0)
+
+
+class IssueSummary(BaseModel):
+    """One ISO week of delivered work on one issue, and the comment that carries it.
+
+    One comment covers one week. A long lived issue runs many cycles, and one comment per
+    cycle would bury the issue. So a cycle inside the week edits the existing comment, and
+    a cycle in a new week starts a new one.
+
+    :ivar week: The ISO week, such as ``2026-W52``. The sort key carries the same value.
+    :ivar timezone: The IANA zone that named the week and that names each day. The record
+        keeps it, so a later change to ``jira.summary_timezone`` cannot regroup a week that
+        is already written.
+    :ivar issue_cycles: How many cycles have run on the issue to date, across every week.
+        The header states it, and storing it keeps the comment a pure function of this
+        record.
+    :ivar revision: How many times the comment has been written. The chart file name
+        carries it, because Jira keeps two attachments of the same name.
+    """
+
+    issue_key: str = Field(min_length=1)
+    week: str = Field(min_length=1)
+    timezone: str = Field(
+        default="UTC",
+        description="The zone that grouped this week. The channel always sets it.",
+    )
+    comment_id: str = Field(default="")
+    attachment_id: str = Field(default="")
+    revision: int = Field(default=0, ge=0)
+    issue_cycles: int = Field(default=0, ge=0)
+    notes: list[CycleNote] = Field(default_factory=list)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def zone(self) -> ZoneInfo:
+        """Return the zone that names the day.
+
+        :raises ZoneInfoNotFoundError: The stored name is not an IANA zone.
+        :returns: The zone.
+        """
+        return ZoneInfo(self.timezone)
+
+    def holds(self, cycle_id: str) -> bool:
+        """Report whether this week already covers one cycle.
+
+        A report may replay, and a second note for one cycle would double the day entry.
+
+        :param cycle_id: The cycle to look for.
+        :returns: True when a note for that cycle exists.
+        """
+        return any(note.cycle_id == cycle_id for note in self.notes)
+
+    def days(self) -> list[tuple[date, list[CycleNote]]]:
+        """Group the notes by calendar day, oldest first.
+
+        The comment body and the chart both read this one method, so the two cannot
+        disagree about which day a cycle belongs to.
+
+        :returns: One pair per day. Each pair holds the date and its notes, oldest first.
+        """
+        zone = self.zone()
+        grouped: dict[date, list[CycleNote]] = defaultdict(list)
+        for note in sorted(self.notes, key=lambda held: held.finished_at):
+            moment = note.finished_at
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=UTC)
+            grouped[moment.astimezone(zone).date()].append(note)
+        return [(day, grouped[day]) for day in sorted(grouped)]

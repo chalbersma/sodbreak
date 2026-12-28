@@ -34,7 +34,7 @@ turn before it started. That is the one case a person most wants to continue, so
 reads ``budget.turn_tokens`` instead.
 
 :func:`repair_limits` is the third exception, and it reads no cycle remainder at all. Its
-own docstring says why.
+own docstring says why. :func:`summary_limits` is the fourth, for the same reason.
 """
 
 from __future__ import annotations
@@ -54,6 +54,7 @@ __all__ = [
     "act_limits",
     "council_limits",
     "repair_limits",
+    "summary_limits",
     "turn_limits",
 ]
 
@@ -119,6 +120,31 @@ def repair_limits(settings: Settings, *, test_models: bool = False) -> UsageLimi
         request_limit=limits.request_limit,
         tool_calls_limit=limits.tool_calls_limit,
         cost_limit=Decimal(str(budget.repair_run_usd)),
+    )
+
+
+def summary_limits(settings: Settings, *, test_models: bool = False) -> UsageLimits | None:
+    """Build the limits one summary paragraph carries, or refuse the call outright.
+
+    This reads the ``summary_*`` ceilings alone, for the same reason
+    :func:`repair_limits` does. The call runs after the work shipped, so a cycle that spent
+    its whole ceiling is still a cycle worth reporting.
+
+    No tool call limit appears here. The summarizer runs with no tools at all, so the
+    request limit is the only shape a runaway could take.
+
+    :param settings: The resolved settings.
+    :param test_models: The run answers with ``TestModel`` rather than a provider.
+    :returns: The limits, or ``None`` when ``summary_run_usd`` is zero and the call is off.
+    """
+    budget = settings.budget
+    if budget.summary_run_usd <= 0.0:
+        return None
+    if test_models:
+        return UsageLimits(request_limit=budget.summary_request_limit)
+    return UsageLimits(
+        request_limit=budget.summary_request_limit,
+        cost_limit=Decimal(str(budget.summary_run_usd)),
     )
 
 

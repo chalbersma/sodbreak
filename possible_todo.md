@@ -413,6 +413,21 @@ Work worth doing, then notes from the phase 6 build.
 - Note that `@respx.mock` as a class decorator skips the class without a word. A test class
   that needs a route must take the `respx_mock: respx.MockRouter` fixture parameter instead.
   A silently skipped test reads as a passing test, so this one is worth remembering.
+- Show the weekly summary in the dashboard. `SummaryChannel.weeks` already reads every week
+  of one issue, oldest first, and the work detail page shows the cycle list beside it. A
+  reader of the dashboard currently has to open Jira to read the prose a cycle wrote about
+  itself. The page would render `IssueSummary.days()` the same way the comment does, and it
+  could render the chart inline through the Mermaid directive rather than through a PNG.
+- Print one summary from the command line, as `sodbreak work summary SOD-412`. It reads the
+  stored record and needs no Jira token, so it is the cheapest way to check what a comment
+  will say before it goes out. A `--week` flag would pick an older one.
+- Declare the summary in the web API. The API exposes no summary field today, so no adapter
+  and no drift test moves. A `GET /api/v1/work/<key>/summaries` would serve the same records
+  the dashboard view wants, and the two should land together.
+- Give the Act agent `merman-cli` in `act.allowed_commands`. The sandbox image already carries
+  the binary, because `mise.toml` installs it for every image. So an agent asked to add a
+  diagram to a target repository could render one and check that it parses. That is a separate
+  feature from the summary chart, which the worker renders outside the sandbox.
 
 ## Platform
 

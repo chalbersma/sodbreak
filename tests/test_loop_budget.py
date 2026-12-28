@@ -28,6 +28,7 @@ from sodbreak.loop.budget import (
     act_limits,
     council_limits,
     repair_limits,
+    summary_limits,
     turn_limits,
 )
 from sodbreak.models.cycle import CONTINUE_LABEL, Cycle, Stage, StageRecord
@@ -169,6 +170,37 @@ class TestTheRepairLimits:
         assert limits.total_tokens_limit is None
 
 
+class TestTheSummaryLimits:
+    """The weekly summary paragraph is the smallest model call in the project."""
+
+    def test_both_ceilings_come_from_the_summary_values(self, settings: Settings) -> None:
+        limits = summary_limits(settings)
+        assert limits is not None
+        assert limits.request_limit == settings.budget.summary_request_limit
+        assert limits.cost_limit == Decimal(str(settings.budget.summary_run_usd))
+
+    def test_the_paragraph_is_cheaper_than_one_repair_pass(self, settings: Settings) -> None:
+        """The job is smaller again, so the defaults say so. This guards an edit to either one."""
+        assert settings.budget.summary_run_usd < settings.budget.repair_run_usd
+        assert settings.budget.summary_request_limit < settings.budget.repair_request_limit
+
+    def test_zero_dollars_turns_the_model_call_off(self, settings: Settings) -> None:
+        """The documented off switch. The comment still goes out with the commit subject."""
+        settings.budget.summary_run_usd = 0.0
+        assert summary_limits(settings) is None
+
+    def test_a_negative_value_turns_it_off_too(self, settings: Settings) -> None:
+        """Nothing should produce one, and a negative cost limit would read as unlimited."""
+        settings.budget.summary_run_usd = -1.0
+        assert summary_limits(settings) is None
+
+    def test_no_tool_ceiling_is_set(self, settings: Settings) -> None:
+        """The summarizer gets no tool, so it cannot run away through one."""
+        limits = summary_limits(settings)
+        assert limits is not None
+        assert limits.tool_calls_limit is None
+
+
 class TestTheTestPath:
     """A ceiling pydantic-ai cannot enforce is noise, not a guard."""
 
@@ -183,6 +215,12 @@ class TestTheTestPath:
         assert limits is not None
         assert limits.cost_limit is None
         assert limits.request_limit == settings.budget.repair_request_limit
+
+    def test_a_test_summary_carries_no_cost_ceiling(self, settings: Settings) -> None:
+        limits = summary_limits(settings, test_models=True)
+        assert limits is not None
+        assert limits.cost_limit is None
+        assert limits.request_limit == settings.budget.summary_request_limit
 
     def test_a_test_act_run_keeps_every_other_ceiling(self, settings: Settings) -> None:
         """Only the price lookup is missing. The loop guard still has to work."""

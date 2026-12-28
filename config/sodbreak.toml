@@ -78,6 +78,10 @@ model_mix = ["planner.deep", "planner.deep", "planner.contrarian"]
 # key and the pass runs on "actor" instead. Point it at a different model when a cheaper or
 # a more careful one fixes a lint error better than the model that wrote the change.
 "repairer" = "fireworks:auto"
+# Writes one paragraph per successful cycle, for the weekly Jira summary comment. It reads
+# what the cycle already wrote and uses no tool, so a small model suits it. Remove this key
+# and the paragraph runs on "actor" instead.
+"summarizer" = "fireworks:nemotron-lightning-3p5-30b-a3b"
 "evidence" = "fireworks:nemotron-lightning-3p5-30b-a3b"
 # A self hosted LiteLLM gateway works through the litellm prefix. It talks HTTP to the
 # gateway and needs no Python package.
@@ -135,6 +139,19 @@ comment_on_question = true
 # Set 0 to start work on the next poll. To start one issue early, press the button on its
 # work page, post to /api/v1/work/<key>/start, or run `sodbreak work start <key>`.
 start_delay_seconds = 21600
+
+# Comment one executive summary per ISO week of delivered work. A cycle inside the week edits
+# the existing comment, so a long lived issue gets one comment per week rather than one per
+# cycle. A failed cycle writes nothing. See docs/jira.md.
+comment_summary = true
+
+# The zone that names a day in that comment. This is the only display zone in the project.
+# Every stored time is UTC and stays UTC.
+#
+# A cycle that finishes at 18:30 Pacific is already the next day in UTC, so a UTC heading
+# would file half a week's work under the wrong date. Any IANA name works, such as "UTC",
+# "Europe/Berlin", or "Asia/Kolkata". A name the system cannot resolve fails at startup.
+summary_timezone = "America/Los_Angeles"
 
 # The coordinates below are private too, for the same reason. Set them in
 # config/sodbreak.local.toml, or export SODBREAK_FORGE_ORG and SODBREAK_FORGE_REPO.
@@ -260,6 +277,14 @@ council_run_usd = 2.0
 repair_run_usd = 1.0
 repair_request_limit = 40
 repair_tool_calls_limit = 60
+# The summary paragraph bounds, which are smaller again. The summarizer reads what the cycle
+# already wrote, uses no tool, and answers with under 80 words. No tool call limit appears
+# here, because a model with no tools cannot run away through one.
+#
+# Set summary_run_usd to 0.0 to turn the model call off. The comment still goes out, with the
+# commit subject in place of the paragraph.
+summary_run_usd = 0.10
+summary_request_limit = 4
 
 [storage]
 # dynamo | memory

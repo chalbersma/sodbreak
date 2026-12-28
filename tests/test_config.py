@@ -28,12 +28,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from sodbreak.config import (
     DEFAULT_CONFIG_PATHS,
+    DEFAULT_TIMEZONE,
     SECRET_FIELD_NAMES,
     ActSettings,
     Aggregator,
+    BudgetSettings,
     CouncilShape,
     ElectionStrategy,
     ForgeSettings,
+    JiraSettings,
     ProviderKind,
     ProviderSettings,
     Sandbox,
@@ -486,6 +489,58 @@ class TestWorkerSettings:
         settings = load_settings(None, worker={"max_cycles": 4, "remove_workspace": False})
         assert settings.worker.max_cycles == 4
         assert settings.worker.remove_workspace is False
+
+
+class TestTheSummarySettings:
+    """The weekly comment is the one feature that reads a display zone.
+
+    Every stored time in the project is UTC and stays UTC. A day heading is a reading aid
+    though, so it reads one setting. A typo in that setting has to fail at startup, because
+    the alternative is a cycle that runs for an hour and then cannot file its own work.
+    """
+
+    def test_the_comment_goes_out_by_default(self) -> None:
+        """A person who files a ticket wants an answer on the ticket."""
+        assert JiraSettings().comment_summary is True
+
+    def test_the_default_zone_is_the_one_constant(self) -> None:
+        assert JiraSettings().summary_timezone == DEFAULT_TIMEZONE
+
+    @pytest.mark.parametrize("zone", ["UTC", "Europe/Berlin", "Asia/Kolkata"])
+    def test_any_iana_name_is_accepted(self, zone: str) -> None:
+        assert JiraSettings(summary_timezone=zone).summary_timezone == zone
+
+    def test_an_unknown_zone_names_itself(self) -> None:
+        """A validation error that hides the bad value costs a person a grep."""
+        with pytest.raises(ValidationError, match="Mars/Olympus"):
+            JiraSettings(summary_timezone="Mars/Olympus")
+
+    def test_an_unknown_zone_stops_the_whole_load(self) -> None:
+        """The field sits under [jira], so a bad value has to fail ``Settings()`` as well."""
+        with pytest.raises(ValidationError, match="Mars/Olympus"):
+            Settings(jira={"summary_timezone": "Mars/Olympus"})  # type: ignore[arg-type]
+
+    def test_the_paragraph_has_a_cheap_default(self) -> None:
+        budget = BudgetSettings()
+        assert budget.summary_run_usd == pytest.approx(0.10)
+        assert budget.summary_request_limit == 4
+
+    def test_zero_dollars_is_accepted(self) -> None:
+        """Zero is the documented off switch, so validation must not reject it."""
+        assert BudgetSettings(summary_run_usd=0.0).summary_run_usd == pytest.approx(0.0)
+
+    def test_a_negative_price_is_rejected(self) -> None:
+        with pytest.raises(ValidationError):
+            BudgetSettings(summary_run_usd=-1.0)
+
+    def test_a_request_ceiling_of_zero_is_rejected(self) -> None:
+        """No request means no paragraph, and ``summary_run_usd`` is the off switch."""
+        with pytest.raises(ValidationError):
+            BudgetSettings(summary_request_limit=0)
+
+    def test_the_file_can_change_the_zone(self, no_config_file: Path) -> None:
+        settings = load_settings(None, jira={"summary_timezone": "UTC"})
+        assert settings.jira.summary_timezone == "UTC"
 
 
 class TestForgeSettings:

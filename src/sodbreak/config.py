@@ -28,6 +28,7 @@ import itertools
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import (
@@ -47,6 +48,7 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
 # build. So this list is load bearing, not decoration.
 __all__ = [
     "DEFAULT_CONFIG_PATHS",
+    "DEFAULT_TIMEZONE",
     "SECRET_FIELD_NAMES",
     "ActSettings",
     "Aggregator",
@@ -83,6 +85,10 @@ DEFAULT_CONFIG_PATHS: tuple[Path, ...] = (
     Path("config/sodbreak.local.toml"),
     Path("sodbreak.local.toml"),
 )
+
+#: The zone that names a day in a Jira summary comment. This is the one display zone in the
+#: project. Every stored time is UTC and stays UTC, so nothing else reads it.
+DEFAULT_TIMEZONE = "America/Los_Angeles"
 
 #: Field names that a TOML file must never supply. See :class:`SecretDeniedTomlSource`.
 SECRET_FIELD_NAMES: frozenset[str] = frozenset(
@@ -306,6 +312,11 @@ class JiraSettings(BaseModel):
     runs from the time Jira created the issue, so an edit does not move it. A person who
     wants the work sooner starts one issue early from the web UI, the API, or
     ``sodbreak work start``.
+
+    :attr:`summary_timezone` is the only display zone in the project. Every stored time is
+    UTC and stays UTC. A day heading in a summary comment is a reading aid though, and a
+    person reads it in their own day. A cycle that finishes at 18:30 Pacific is already the
+    next day in UTC, so a UTC heading would file half a week's work under the wrong date.
     """
 
     url: str = ""
@@ -326,6 +337,32 @@ class JiraSettings(BaseModel):
         default=True,
         description="Post a Jira comment when the loop needs a human answer.",
     )
+    comment_summary: bool = Field(
+        default=True,
+        description="Comment one executive summary per ISO week of delivered work.",
+    )
+    summary_timezone: str = Field(
+        default=DEFAULT_TIMEZONE,
+        description="The IANA zone that names the day in a summary comment. Stored times stay UTC.",
+    )
+
+    @field_validator("summary_timezone")
+    @classmethod
+    def _known_zone(cls, value: str) -> str:
+        """Refuse a zone name the system cannot resolve.
+
+        A typo here would otherwise pass startup and fail on the first finished cycle,
+        which is hours later and far from the cause.
+
+        :param value: The configured zone name.
+        :raises ValueError: The name is not an IANA zone on this system.
+        :returns: The name unchanged.
+        """
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"jira.summary_timezone {value!r} is not an IANA zone") from exc
+        return value
 
 
 class WorkerSettings(BaseModel):
@@ -464,6 +501,11 @@ class BudgetSettings(BaseModel):
     different. The repair agent reads a short prompt and fixes one check, where the Act
     agent reads a repository and runs a plan. :attr:`repair_run_usd` at ``0.0`` turns the
     pass off, which is why that one field allows zero where :attr:`act_run_usd` does not.
+
+    The ``summary_*`` values bound the paragraph a summarizer writes after a cycle
+    succeeds. That call reads one short prompt and uses no tool, so it needs far less than
+    a repair pass. :attr:`summary_run_usd` at ``0.0`` turns the call off, and the comment
+    then carries the commit subject alone.
     """
 
     max_cycle_tokens: int = Field(default=6_000_000, gt=0)
@@ -487,6 +529,12 @@ class BudgetSettings(BaseModel):
     )
     repair_request_limit: int = Field(default=40, gt=0)
     repair_tool_calls_limit: int = Field(default=60, gt=0)
+    summary_run_usd: float = Field(
+        default=0.10,
+        ge=0.0,
+        description="Dollars one summary paragraph may spend. 0.0 turns the model call off.",
+    )
+    summary_request_limit: int = Field(default=4, gt=0)
     council_run_usd: float = Field(default=2.0, gt=0.0)
 
 

@@ -359,11 +359,12 @@ denial, so a worker never blocks forever on a question nobody read.
 
 ## The worker
 
-The worker holds three jobs. It claims one issue, it runs one cycle against that issue, and
-it reports the outcome back to the queue. Every collaborator arrives already built, so the
-loop holds no construction logic and no stage logic.
+The worker holds five jobs. It claims one issue, it runs one cycle against that issue, it
+reports the outcome back to the queue, it tells the issue what the cycle delivered, and it
+runs the Act turns people ask for. Every collaborator arrives already built, so the loop
+holds no construction logic and no stage logic.
 
-Six behaviours are decisions rather than details.
+Seven behaviours are decisions rather than details.
 
 1. **A requested turn runs before a new issue.** A person who asked a cycle to fix something
    is waiting, and a new issue is not. So each poll checks `ContinuationQueue` first and
@@ -380,7 +381,12 @@ Six behaviours are decisions rather than details.
 5. **One bad cycle does not stop the worker.** The engine catches a failing stage. It does
    not catch a failure before the first stage, such as git refusing to create the worktree.
    The loop catches that, marks the item failed, and polls again.
-6. **The worker says whether it runs.** See the next section.
+6. **A failed summary never fails a cycle.** A delivered cycle adds itself to the weekly
+   comment on its issue. That comment reports work that already shipped, so a model that
+   refuses, a Jira that rejects the edit, and a chart that does not render are each a
+   cosmetic loss. The worker catches all of them and returns the cycle result anyway. See
+   [the weekly executive summary](jira.md#the-weekly-executive-summary).
+7. **The worker says whether it runs.** See the next section.
 
 ## The worker heartbeat
 

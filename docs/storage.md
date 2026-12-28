@@ -34,6 +34,7 @@ every ballot of one council, with no join and no second call.
 | `COUNCIL#<id>` | `BALLOT#<round>#<member>` | One ballot |
 | `WORK#<issue_key>` | `META` | The Jira issue, its lease, and its branch |
 | `WORK#<issue_key>` | `QUESTION#<id>` | One question for a human |
+| `WORK#<issue_key>` | `SUMMARY#<iso_week>` | One week of delivered work, and its comment |
 | `WORKER` | `WORKER#<worker_id>` | One worker's own heartbeat |
 
 The worker partition carries no id of its own. Every worker writes into that one partition,

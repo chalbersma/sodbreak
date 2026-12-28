@@ -15,3 +15,4 @@ Submodules
    sodbreak.jira.client
    sodbreak.jira.feedback
    sodbreak.jira.queue
+   sodbreak.jira.summary

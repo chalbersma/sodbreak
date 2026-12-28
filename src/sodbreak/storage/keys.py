@@ -19,6 +19,7 @@ Partition key          Sort key                       Holds
 ``COUNCIL#<id>``       ``BALLOT#<round>#<member>``    One ballot
 ``WORK#<issue_key>``   ``META``                       The Jira issue, its lease and branch
 ``WORK#<issue_key>``   ``QUESTION#<id>``              One question for a human
+``WORK#<issue_key>``   ``SUMMARY#<iso_week>``         One week of delivered work
 ``WORKER``             ``WORKER#<worker_id>``         One worker's own heartbeat
 ====================== ============================== ===================================
 
@@ -62,6 +63,8 @@ __all__ = [
     "scorecard_blob_key",
     "stage_key",
     "stage_prefix",
+    "summary_key",
+    "summary_prefix",
     "target_state_key",
     "transcript_blob_key",
     "verdict_key",
@@ -282,6 +285,30 @@ def question_prefix() -> str:
     :returns: The prefix a query passes as ``sk_prefix``.
     """
     return f"QUESTION{SEPARATOR}"
+
+
+def summary_key(issue_key: str, week: str) -> tuple[str, str]:
+    """Return the key of one week of delivered work.
+
+    A summary sits in the work partition, so one query returns an issue, its questions,
+    and every weekly summary together. The week sorts as it reads, because an ISO week
+    carries the year first and a zero padded number second.
+
+    :param issue_key: The Jira issue key.
+    :param week: The ISO week, such as ``2026-W52``.
+    :returns: The partition key and the sort key.
+    """
+    return f"WORK{SEPARATOR}{issue_key}", f"SUMMARY{SEPARATOR}{week}"
+
+
+def summary_prefix() -> str:
+    """Return the sort key prefix that selects weekly summaries.
+
+    One query with this prefix returns every week of work on one issue, oldest first.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"SUMMARY{SEPARATOR}"
 
 
 def worker_key(worker_id: str) -> tuple[str, str]:

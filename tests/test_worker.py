@@ -3,21 +3,24 @@
 Every collaborator arrives already built, so this module hands the worker a fake queue and
 a fake engine. The loop then runs with no Jira, no git, no model, and no clock to wait on.
 
-Six behaviours carry a decision rather than an implementation detail, and each one has its
+Seven behaviours carry a decision rather than an implementation detail, and each one has its
 own class below. A requested turn runs before a new issue. A blocked issue keeps its lease. A
-failed cycle releases it. A long run renews it. One bad cycle does not stop the loop. And the
-worker writes down whether it runs, because nothing else can see it.
+failed cycle releases it. A long run renews it. One bad cycle does not stop the loop. A
+delivered cycle reports itself to its issue, and a failure to report never fails the cycle.
+And the worker writes down whether it runs, because nothing else can see it.
 """
 
 from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import logging
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from sodbreak.config import Settings, load_settings
+from sodbreak.jira.summary import SummaryChannel
 from sodbreak.llm.registry import ModelRegistry
 from sodbreak.loop.continuations import ContinuationQueue
 from sodbreak.loop.engine import CycleResult
@@ -31,6 +34,7 @@ from sodbreak.models.cycle import (
     StageRecord,
     StageStatus,
 )
+from sodbreak.models.plan import Plan, PlanStep
 from sodbreak.models.score import ProjectState
 from sodbreak.models.usage import Usage
 from sodbreak.models.work import Lease, WorkItem, WorkItemStatus
@@ -174,6 +178,9 @@ class FakeQueue:
         """
         self.owner = "box-123"
         self.records = records if records is not None else MemoryRecordStore()
+        # The real queue holds a Jira client, and `Worker.from_settings` reads it to build
+        # the summary channel. None builds a channel that stores a week and posts nothing.
+        self.client = None
         self.items = list(items or [])
         self.statuses: list[tuple[str, WorkItemStatus, bool, str | None]] = []
         self.renewals: list[str] = []
@@ -323,6 +330,24 @@ class FakeEngine:
         return answer
 
 
+class RaisingSummary:
+    """Stand in for a summary channel that cannot reach Jira.
+
+    One refusal covers every way the weekly comment fails. The model declines, Jira rejects
+    the edit, and the chart does not render. The worker treats all three the same way.
+    """
+
+    async def record(self, *args: Any, **kwargs: Any) -> None:
+        """Refuse the cycle.
+
+        :param args: What the worker passed.
+        :param kwargs: What the worker passed.
+        :raises RuntimeError: Always.
+        """
+        msg = "jira refused the comment"
+        raise RuntimeError(msg)
+
+
 def make_worker(
     queue: FakeQueue,
     engine: FakeEngine,
@@ -443,6 +468,128 @@ class TestRunningOneItem:
         queue, engine = FakeQueue(), FakeEngine([make_result(cycle_id="cy-42")])
         await make_worker(queue, engine).run_item(make_item())
         assert queue.final("SOD-1")[3] == "cy-42"
+
+
+class TestTheWeeklySummary:
+    """One delivered cycle joins the weekly Jira comment on its own issue.
+
+    The comment reports work that already shipped, so nothing on this path may fail a
+    cycle. Five properties carry the weight. A delivered cycle writes a week. A dry run and
+    an unfinished cycle write nothing. The running count reads the item the queue holds
+    rather than the stale one in hand. The headline is the line the cycle already wrote.
+    And a channel that raises still returns the result.
+
+    The channel these tests build holds a record store and no Jira client, so it stores a
+    week and posts nothing. :mod:`tests.test_jira_summary` covers what it posts.
+    """
+
+    @staticmethod
+    def build(**overrides: Any) -> tuple[FakeQueue, FakeEngine, SummaryChannel]:
+        """Build the two fakes and one channel over the store they share.
+
+        :param overrides: Anything a test replaces on the cycle, such as ``status``.
+        :returns: The queue, the engine, and the channel.
+        """
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        engine = FakeEngine([make_result(**overrides)])
+        return queue, engine, SummaryChannel(records=records)
+
+    async def test_a_delivered_cycle_writes_its_week(self) -> None:
+        queue, engine, channel = self.build()
+        await make_worker(queue, engine, summary=channel).run_item(make_item())
+        assert [week.issue_key for week in channel.weeks("SOD-1")] == ["SOD-1"]
+
+    async def test_the_week_holds_the_cycle_that_ran(self) -> None:
+        queue, engine, channel = self.build(cycle_id="cy-42")
+        await make_worker(queue, engine, summary=channel).run_item(make_item())
+        assert channel.weeks("SOD-1")[0].holds("cy-42")
+
+    async def test_a_dry_run_writes_nothing(self) -> None:
+        """A dry run changes no repository, so it has nothing to report to anyone."""
+        queue, engine, channel = self.build()
+        await make_worker(queue, engine, summary=channel, dry_run=True).run_item(make_item())
+        assert channel.weeks("SOD-1") == []
+
+    async def test_a_failed_cycle_writes_nothing(self) -> None:
+        """The comment reports delivered work, and a failed cycle delivered none."""
+        queue, engine, channel = self.build(status=CycleStatus.FAILED)
+        await make_worker(queue, engine, summary=channel).run_item(make_item())
+        assert channel.weeks("SOD-1") == []
+
+    async def test_a_blocked_cycle_writes_nothing(self) -> None:
+        """A blocked cycle asked a question, and the question has its own comment."""
+        queue, engine, channel = self.build(status=CycleStatus.BLOCKED)
+        await make_worker(queue, engine, summary=channel).run_item(make_item())
+        assert channel.weeks("SOD-1") == []
+
+    async def test_an_absent_channel_runs_the_cycle_anyway(self) -> None:
+        """A process that reaches no Jira builds no channel, and it still runs cycles."""
+        queue, engine = FakeQueue(), FakeEngine()
+        result = await make_worker(queue, engine).run_item(make_item())
+        assert result is not None
+
+    async def test_the_running_count_reads_the_item_the_queue_holds(self) -> None:
+        """The report appends the cycle id, so the item in hand is short by one cycle."""
+        queue, engine, channel = self.build()
+        queue.held["SOD-1"] = make_item().model_copy(update={"cycle_ids": ["cy-0", "cy-1"]})
+        await make_worker(queue, engine, summary=channel).run_item(make_item())
+        assert channel.weeks("SOD-1")[0].issue_cycles == 2
+
+    async def test_an_empty_store_falls_back_to_the_item_in_hand(self) -> None:
+        """The queue holds nothing for a brand new issue, and the week still counts one."""
+        queue, engine, channel = self.build()
+        await make_worker(queue, engine, summary=channel).run_item(make_item())
+        assert channel.weeks("SOD-1")[0].issue_cycles == 1
+
+    async def test_the_headline_is_the_commit_subject(self) -> None:
+        """A reader of the issue gets the line the reader of the git log already gets."""
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        engine = FakeEngine(
+            [
+                CycleResult(
+                    cycle=make_cycle(),
+                    state=CycleState(
+                        plan=Plan(
+                            cycle_id="cy-1",
+                            steps=[PlanStep(id="step-1", intent="Write the logger")],
+                        )
+                    ),
+                    project=ProjectState(project_id="sodbreak", maturity=1),
+                )
+            ]
+        )
+        channel = SummaryChannel(records=records)
+        await make_worker(queue, engine, summary=channel).run_item(make_item())
+        # A person wrote the issue title, so it wins over the plan step intent.
+        assert channel.weeks("SOD-1")[0].notes[0].headline == "feat(cycle): Add the missing logger"
+
+    async def test_a_cycle_with_no_plan_reports_the_issue_title(self) -> None:
+        """A cycle can finish with no stored plan, and the week still names the work."""
+        queue, engine, channel = self.build()
+        await make_worker(queue, engine, summary=channel).run_item(make_item())
+        assert channel.weeks("SOD-1")[0].notes[0].headline == "Add the missing logger"
+
+    async def test_a_raising_channel_still_returns_the_result(self) -> None:
+        """The work shipped. A comment that never posts is a cosmetic loss."""
+        queue, engine, _ = self.build()
+        result = await make_worker(queue, engine, summary=RaisingSummary()).run_item(make_item())
+        assert result is not None
+
+    async def test_a_raising_channel_leaves_the_item_done(self) -> None:
+        queue, engine, _ = self.build()
+        await make_worker(queue, engine, summary=RaisingSummary()).run_item(make_item())
+        assert queue.final("SOD-1")[1] is WorkItemStatus.DONE
+
+    async def test_a_raising_channel_says_what_broke(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Nothing else can see the failure, because the cycle reports success."""
+        queue, engine, _ = self.build()
+        with caplog.at_level(logging.ERROR):
+            await make_worker(queue, engine, summary=RaisingSummary()).run_item(make_item())
+        assert "SOD-1" in caplog.text
 
 
 class TestARequestedTurn:
@@ -962,3 +1109,33 @@ class TestBuildingFromSettings:
         assert worker.engine.root == tmp_path
         assert worker.engine.targets is targets
         assert worker.dry_run is True
+
+    def test_the_summary_channel_reads_the_queue(self, settings: Settings, tmp_path: Path) -> None:
+        """The queue already holds the store and the client, so no caller passes either one."""
+        queue = FakeQueue()
+        settings.jira.summary_timezone = "Europe/Berlin"
+        worker = Worker.from_settings(
+            settings,
+            queue=queue,  # type: ignore[arg-type]
+            registry=ModelRegistry(test_models={}),
+            targets=TargetRegistry([]),
+            root=tmp_path,
+        )
+        assert worker.summary is not None
+        assert worker.summary.records is queue.records
+        assert worker.summary.timezone == "Europe/Berlin"
+
+    def test_the_summary_switch_reaches_the_channel(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        """``jira.comment_summary = false`` is the off switch, and it rides on the channel."""
+        settings.jira.comment_summary = False
+        worker = Worker.from_settings(
+            settings,
+            queue=FakeQueue(),  # type: ignore[arg-type]
+            registry=ModelRegistry(test_models={}),
+            targets=TargetRegistry([]),
+            root=tmp_path,
+        )
+        assert worker.summary is not None
+        assert worker.summary.enabled is False

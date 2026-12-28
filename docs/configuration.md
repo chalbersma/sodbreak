@@ -399,13 +399,19 @@ swaps the whole mix. This is what makes a sweep cheap to run.
 "planner.deep" = "anthropic:claude-opus-5-5"
 "actor" = "anthropic:claude-opus-5-5"
 "repairer" = "anthropic:claude-sonnet-5"
+"summarizer" = "fireworks:llama-v3p3-70b-instruct"
 ```
 
-`repairer` is the one optional role. It runs the [repair
-pass](act.md#a-failed-check-gets-one-repair-pass), which fixes a check the Act run broke.
-Remove the key and the pass runs on `actor`, so a deployment that never configured it still
-gets the pass. Point it at a different model when a cheaper or a more careful one fixes a
-lint error better than the model that wrote the change.
+`repairer` and `summarizer` are the two optional roles. Remove either key and the work runs
+on `actor`, so a deployment that never configured them still gets both features.
+
+`repairer` runs the [repair pass](act.md#a-failed-check-gets-one-repair-pass), which fixes a
+check the Act run broke. Point it at a different model when a cheaper or a more careful one
+fixes a lint error better than the model that wrote the change.
+
+`summarizer` writes one paragraph per delivered cycle, for [the weekly Jira
+comment](jira.md#the-weekly-executive-summary). It reads what the cycle already wrote and it
+runs no tool, so a small model suits it.
 
 pydantic-ai resolves the prefix itself. `anthropic:` reaches Claude. `fireworks:` reaches
 Fireworks AI. `litellm:` reaches a self hosted LiteLLM gateway over HTTP, and it needs no
@@ -586,6 +592,8 @@ act_run_usd = 5.0            # one Act run, dollars
 repair_run_usd = 1.0         # one repair pass, dollars. 0.0 turns the pass off
 repair_request_limit = 40    # one repair pass, model requests
 repair_tool_calls_limit = 60 # one repair pass, tool calls
+summary_run_usd = 0.10       # one summary paragraph, dollars. 0.0 turns the call off
+summary_request_limit = 4    # one summary paragraph, model requests
 ```
 
 `max_cycle_tokens` is the value to watch. Act reads files and runs commands, and every
@@ -622,6 +630,39 @@ two limits cap the requests and the tool calls, and the pass runs once per Act r
 `repair_run_usd = 0.0` turns the pass off. That is why this one field accepts zero where
 `act_run_usd` does not. A non-positive `act_run_usd` is a stopped cycle rather than a cheap
 run, so the loader refuses it.
+
+## The weekly summary
+
+A delivered cycle adds itself to one comment per ISO week on its Jira issue. Four settings
+bound it, and [the Jira page](jira.md#the-weekly-executive-summary) says what it writes.
+
+```toml
+[jira]
+comment_summary = true
+summary_timezone = "America/Los_Angeles"
+
+[budget]
+summary_run_usd = 0.10
+summary_request_limit = 4
+```
+
+`comment_summary = false` is the off switch for the whole feature. Nothing is stored and
+nothing is posted.
+
+`summary_timezone` names the zone that groups the days inside one comment, and that picks
+the ISO week a cycle lands in. **This is the only display zone in the project.** Every stored
+time is UTC and stays UTC. A cycle that finishes at 18:30 Pacific is already the next day in
+UTC, so a UTC heading would file half a week's work under the wrong date. Any IANA name
+works, such as `UTC`, `Europe/Berlin`, or `Asia/Kolkata`. A name this system cannot resolve
+fails at startup rather than on the first finished cycle.
+
+The two `[budget]` values bound one paragraph. They are the smallest ceilings in the project,
+because the summarizer reads a short prompt, runs no tool, and answers with under 80 words.
+No tool call limit appears here, because a model with no tools cannot run away through one.
+
+`summary_run_usd = 0.0` turns the model call off. The comment still goes out, with the commit
+subject in place of the paragraph. That matches `repair_run_usd`, and for the same reason.
+The feature degrades rather than stopping.
 
 ## AWS endpoints
 

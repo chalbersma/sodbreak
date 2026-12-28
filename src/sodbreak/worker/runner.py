@@ -1,11 +1,11 @@
 """The polling loop.
 
-The worker holds four jobs. It claims one issue from the queue, it runs one cycle against
-that issue, it reports the outcome back to the queue, and it runs the Act turns people ask
-for. Everything else arrives already built, so this module holds no construction logic and
-no stage logic.
+The worker holds five jobs. It claims one issue from the queue, it runs one cycle against
+that issue, it reports the outcome back to the queue, it tells the issue what the cycle
+delivered, and it runs the Act turns people ask for. Everything else arrives already built,
+so this module holds no construction logic and no stage logic.
 
-Six behaviours in here need stating, because each one is a decision rather than an
+Seven behaviours in here need stating, because each one is a decision rather than an
 implementation detail.
 
 A requested turn runs before a new issue
@@ -39,6 +39,13 @@ The worker says whether it runs
     process or a port. The worker writes one :class:`~sodbreak.models.worker.WorkerHeartbeat`
     record on a timer, and the page header reads it. A worker that dies writes nothing, and
     the record then goes stale. See :meth:`Worker._pulse`.
+
+A failed summary never fails a cycle
+    The weekly Jira comment reports work that already shipped. A model that refuses, a Jira
+    that rejects the edit, and a chart that does not render are each a cosmetic loss. So
+    :meth:`Worker._summarize` catches everything and the cycle result still reaches the
+    caller. The worker is also the process that posts it, because it is the one that holds
+    both the Jira client and the renderer.
 """
 
 from __future__ import annotations
@@ -50,9 +57,10 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from sodbreak.jira.summary import SummaryChannel
 from sodbreak.loop.continuations import ContinuationError, ContinuationQueue
 from sodbreak.loop.engine import CycleEngine
-from sodbreak.loop.stages import next_turn
+from sodbreak.loop.stages import commit_subject, next_turn
 from sodbreak.models.cycle import CycleStatus, StageStatus
 from sodbreak.models.work import WorkItemStatus
 from sodbreak.models.worker import WorkerHeartbeat, WorkerState
@@ -180,6 +188,7 @@ class Worker:
     :ivar pulse_seconds: How often to write this worker's own heartbeat record. ``0.0``
         writes nothing, which keeps every direct construction and every test quiet.
     :ivar dry_run: Push nothing and open no pull request.
+    :ivar summary: The weekly Jira comment channel, or ``None`` to write no comment.
     :ivar state: What the worker does right now.
     :ivar cycle_id: The cycle running now, when a requested turn names one.
     :ivar issue_key: The issue running now, when a claim holds one.
@@ -191,6 +200,7 @@ class Worker:
     heartbeat_seconds: float = 0.0
     pulse_seconds: float = 0.0
     dry_run: bool = False
+    summary: SummaryChannel | None = None
 
     # The loop writes these three, and :meth:`_pulse` reads them. Keeping them here puts
     # every heartbeat write on one timer rather than scattering writes through the loop.
@@ -250,6 +260,15 @@ class Worker:
             test_models=test_models,
             remove_workspace=settings.worker.remove_workspace,
         )
+        # The queue already holds both collaborators the channel needs, so building it here
+        # adds no argument to every caller.
+        summary = SummaryChannel.from_settings(
+            settings,
+            records=queue.records,
+            client=queue.client,
+            registry=registry,
+            test_models=test_models,
+        )
         return cls(
             queue=queue,
             engine=engine,
@@ -257,6 +276,7 @@ class Worker:
             heartbeat_seconds=heartbeat_interval(settings),
             pulse_seconds=pulse_interval(settings),
             dry_run=dry_run,
+            summary=summary,
         )
 
     # --- one issue -----------------------------------------------------------------------
@@ -283,7 +303,34 @@ class Worker:
             await _stop(beat)
             self._state_is(WorkerState.IDLE)
         self._report(item, result)
+        await self._summarize(item, result)
         return result
+
+    async def _summarize(self, item: WorkItem, result: CycleResult) -> None:
+        """Add one delivered cycle to its weekly Jira comment.
+
+        This runs after :meth:`_report`, so it reads the work item back from the queue. The
+        report appends the cycle id, and the item in hand is stale by one cycle, so the
+        running count the comment states would be short by one.
+
+        Nothing in here may raise. The work already shipped, and a missing comment is a
+        cosmetic loss, so a failure logs and the cycle result still reaches the caller.
+
+        :param item: The work item the cycle ran for.
+        :param result: What the cycle produced.
+        """
+        if self.summary is None or self.dry_run:
+            return
+        if result.cycle.status is not CycleStatus.DONE:
+            return
+        try:
+            fresh = self.queue.stored(item.key)
+            work_item = fresh[0] if fresh is not None else item
+            plan = result.state.plan
+            headline = "" if plan is None else commit_subject(plan, work_item)
+            await self.summary.record(result.cycle, work_item, plan, headline=headline)
+        except Exception:
+            LOGGER.exception("the weekly summary for %s failed, so the comment is stale", item.key)
 
     def _report(self, item: WorkItem, result: CycleResult) -> None:
         """Write the cycle outcome back onto the work item.

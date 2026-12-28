@@ -270,9 +270,9 @@ Mermaid renders through merman, a Rust renderer that needs no browser and no Nod
 `mermaid_cmd` holds one command path and merman installs no `mmdc` alias.
 
 merman is pinned in `mise.toml` rather than in `mise.docs.toml`, and that placement is
-deliberate. The worker renders a Gantt chart for the Jira summary comment, through
-`sodbreak.mermaid`. The worker image installs `mise.toml` alone, so a docs-only pin would
-leave the worker with no renderer. Both callers find the binary through
+deliberate. The worker renders a Gantt chart for [the Jira summary comment](jira.md#the-chart),
+through `sodbreak.mermaid`. The worker image installs `mise.toml` alone, so a docs-only pin
+would leave the worker with no renderer. Both callers find the binary through
 `sodbreak.mermaid.find_merman`.
 
 PlantUML renders through the jar that `mise.docs.toml` installs. A PlantUML class or component
