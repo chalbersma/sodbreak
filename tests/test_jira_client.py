@@ -40,6 +40,7 @@ from sodbreak.jira.client import (
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import BinaryIO
 
 CLOUD_URL = "https://acme.atlassian.net"
 DC_URL = "https://jira.example.invalid"
@@ -81,8 +82,12 @@ class FakeApi:
         self.issues: dict[str, Any] = {}
         self.comments: dict[str, list[dict[str, Any]]] = {}
         self.added: list[tuple[str, str]] = []
+        self.edited: list[tuple[str, str, str, bool]] = []
+        self.attached: list[tuple[str, str, bytes]] = []
+        self.removed: list[str] = []
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.next_comment_id = 100
+        self.next_attachment_id = 900
 
     def _page(self) -> Any:
         """Return the next scripted search answer.
@@ -148,6 +153,29 @@ class FakeApi:
         self.comments.setdefault(issue_key, []).append(made)
         return made
 
+    def issue_edit_comment(
+        self,
+        issue_key: str,
+        comment_id: str,
+        comment: str,
+        visibility: dict[str, Any] | None = None,
+        notify_users: bool = True,  # a positional boolean, because the library declares one
+    ) -> Any:
+        """Record a replaced comment.
+
+        :param issue_key: The issue key.
+        :param comment_id: The comment to replace.
+        :param comment: The new comment text.
+        :param visibility: The visibility block, which this project never sends.
+        :param notify_users: Whether to email the watchers.
+        :returns: The comment object.
+        """
+        self.edited.append((issue_key, comment_id, comment, notify_users))
+        for held in self.comments.get(issue_key, []):
+            if held.get("id") == comment_id:
+                held["body"] = comment
+        return {"id": comment_id, "body": comment}
+
     def issue_get_comments(self, issue_id: str) -> Any:
         """Answer a comment read.
 
@@ -156,6 +184,29 @@ class FakeApi:
         """
         self.calls.append(("issue_get_comments", {"key": issue_id}))
         return {"comments": self.comments.get(issue_id, [])}
+
+    def add_attachment_object(
+        self, issue_key: str, attachment: BinaryIO, filename: str | None = None
+    ) -> Any:
+        """Record an uploaded file, and read the handle the way Jira would.
+
+        :param issue_key: The issue key.
+        :param attachment: The open handle.
+        :param filename: The name Jira shows.
+        :returns: A one item list, which is the shape Jira answers with.
+        """
+        self.attached.append((issue_key, filename or "", attachment.read()))
+        self.next_attachment_id += 1
+        return [{"id": str(self.next_attachment_id), "filename": filename}]
+
+    def remove_attachment(self, attachment_id: str) -> Any:
+        """Record a deleted file.
+
+        :param attachment_id: The attachment to delete.
+        :returns: Nothing, which is what Jira answers with.
+        """
+        self.removed.append(attachment_id)
+        return None
 
 
 class RecordingAdapter(BaseAdapter):
@@ -546,6 +597,33 @@ class TestComments:
 
         assert a_client(Odd()).add_comment("SOD-1", "a question") == ""
 
+    def test_an_edit_replaces_the_body(self) -> None:
+        api = FakeApi()
+        posted = a_client(api).add_comment("SOD-1", "first draft")
+        assert a_client(api).edit_comment("SOD-1", posted, "second draft") is True
+        assert api.comments["SOD-1"][0]["body"] == "second draft"
+
+    def test_an_edit_stays_quiet_by_default(self) -> None:
+        """The weekly summary comment gets edited once per cycle.
+
+        A notifying edit would email every watcher each time, which turns a useful comment
+        into a reason to mute the issue.
+        """
+        api = FakeApi()
+        a_client(api).edit_comment("SOD-1", "101", "a summary")
+        assert api.edited[0][3] is False
+
+    def test_an_edit_can_notify_when_asked(self) -> None:
+        api = FakeApi()
+        a_client(api).edit_comment("SOD-1", "101", "a summary", notify=True)
+        assert api.edited[0][3] is True
+
+    def test_an_empty_edit_is_refused(self) -> None:
+        api = FakeApi()
+        with pytest.raises(JiraError, match="needs a body"):
+            a_client(api).edit_comment("SOD-1", "101", "   ")
+        assert api.edited == []
+
     def test_the_comments_come_back(self) -> None:
         api = FakeApi()
         api.comments["SOD-1"] = [{"id": "5", "body": "first"}, {"id": "9", "body": "second"}]
@@ -587,6 +665,54 @@ class TestComments:
 
     def test_an_absent_author_is_empty(self) -> None:
         assert JiraClient.comment_author({"body": "x"}) == ""
+
+
+class TestAttachments:
+    """The summary comment embeds a chart by name, so the upload has to control the name."""
+
+    def test_a_file_uploads_and_returns_its_id(self) -> None:
+        api = FakeApi()
+        assert a_client(api).attach("SOD-1", "chart.png", b"png-bytes") == "901"
+        assert api.attached == [("SOD-1", "chart.png", b"png-bytes")]
+
+    def test_the_name_reaches_jira(self) -> None:
+        """A path based upload would name the file after the scratch file instead.
+
+        The comment embeds the image by name, so a scratch name breaks the image.
+        """
+        api = FakeApi()
+        a_client(api).attach("SOD-1", "sodbreak-SOD-1-2026-W52-3.png", b"x")
+        assert api.attached[0][1] == "sodbreak-SOD-1-2026-W52-3.png"
+
+    def test_an_empty_file_is_refused(self) -> None:
+        """A zero byte attachment renders as a broken image in the comment."""
+        api = FakeApi()
+        with pytest.raises(JiraError, match="needs content"):
+            a_client(api).attach("SOD-1", "chart.png", b"")
+        assert api.attached == []
+
+    def test_an_unreadable_answer_still_counts_as_uploaded(self) -> None:
+        class Odd(FakeApi):
+            def add_attachment_object(
+                self, issue_key: str, attachment: BinaryIO, filename: str | None = None
+            ) -> Any:
+                return "created"
+
+        assert a_client(Odd()).attach("SOD-1", "chart.png", b"x") == ""
+
+    def test_an_empty_list_answer_reads_as_no_id(self) -> None:
+        class Odd(FakeApi):
+            def add_attachment_object(
+                self, issue_key: str, attachment: BinaryIO, filename: str | None = None
+            ) -> Any:
+                return []
+
+        assert a_client(Odd()).attach("SOD-1", "chart.png", b"x") == ""
+
+    def test_a_removal_reaches_jira(self) -> None:
+        api = FakeApi()
+        a_client(api).remove_attachment("901")
+        assert api.removed == ["901"]
 
 
 class TestBuildingTheApiObject:
@@ -822,6 +948,34 @@ class TestAFailingTransport:
         with pytest.raises(JiraAuthError):
             client.comments("SOD-1")
 
+    def test_a_deleted_comment_reads_as_false(self) -> None:
+        """A person may delete the weekly summary comment at any time.
+
+        The caller then posts a new one, so this one failure returns rather than raises.
+        """
+        client = self._client(404, {"errorMessages": ["Comment does not exist"]})
+        assert client.edit_comment("SOD-1", "101", "a summary") is False
+
+    def test_a_refused_edit_still_raises(self) -> None:
+        client = self._client(401, {"message": "Unauthorized"})
+        with pytest.raises(JiraAuthError):
+            client.edit_comment("SOD-1", "101", "a summary")
+
+    def test_a_refused_upload_raises(self) -> None:
+        client = self._client(403, {"message": "Attachments are disabled"})
+        with pytest.raises(JiraAuthError):
+            client.attach("SOD-1", "chart.png", b"png-bytes")
+
+    def test_a_missing_attachment_removes_quietly(self) -> None:
+        """A file already gone is the wanted state, so the removal reports success."""
+        client = self._client(404, {"errorMessages": ["Attachment does not exist"]})
+        assert client.remove_attachment("901") is None
+
+    def test_a_refused_removal_raises(self) -> None:
+        client = self._client(401, {"message": "Unauthorized"})
+        with pytest.raises(JiraAuthError):
+            client.remove_attachment("901")
+
     def test_a_server_failure_stays_the_base_error(self) -> None:
         client = self._client(500, {"message": "boom"})
         with pytest.raises(JiraError) as caught:
@@ -839,5 +993,14 @@ class TestTheProtocol:
         """An upgrade that renames a method must fail here rather than inside a cycle."""
         from atlassian import Jira
 
-        for name in ("jql", "enhanced_jql", "issue", "issue_add_comment", "issue_get_comments"):
+        for name in (
+            "jql",
+            "enhanced_jql",
+            "issue",
+            "issue_add_comment",
+            "issue_edit_comment",
+            "issue_get_comments",
+            "add_attachment_object",
+            "remove_attachment",
+        ):
             assert callable(getattr(Jira, name, None)), name

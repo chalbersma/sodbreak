@@ -31,6 +31,7 @@ instead. :class:`JiraApi` makes that injection a contract rather than a trick.
 
 from __future__ import annotations
 
+import io
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -41,6 +42,7 @@ from sodbreak.models.work import WorkItem
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from collections.abc import Callable, Iterator
+    from typing import BinaryIO
 
     import requests
     from pydantic import SecretStr
@@ -133,8 +135,13 @@ def raise_for_status(status: int, body: str, *, what: str, hint: str = "") -> No
 class JiraApi(Protocol):
     """The part of ``atlassian.Jira`` that sodbreak calls.
 
-    Four methods out of several hundred. Naming them makes the test double small, and it
+    Eight methods out of several hundred. Naming them makes the test double small, and it
     makes the upgrade surface obvious when the library moves.
+
+    Three of the eight carry a signature this project did not choose. ``issue_edit_comment``
+    and ``add_attachment_object`` both take a keyword the library spells its own way, and
+    ``remove_attachment`` takes an id rather than an issue key. A Protocol that tidied any of
+    them would stop matching the call site.
     """
 
     def jql(self, jql: str, fields: Any = "*all", start: int = 0, limit: int | None = None) -> Any:
@@ -165,6 +172,36 @@ class JiraApi(Protocol):
 
     def issue_get_comments(self, issue_id: str) -> Any:
         """Read every comment on an issue."""
+        ...
+
+    def issue_edit_comment(
+        self,
+        issue_key: str,
+        comment_id: str,
+        comment: str,
+        visibility: dict[str, Any] | None = None,
+        notify_users: bool = True,  # a positional boolean, because the library declares one
+    ) -> Any:
+        """Replace the body of one comment.
+
+        ``notify_users`` is a positional boolean, which this project would not write. The
+        library declares it that way and the call site has to match.
+        """
+        ...
+
+    def add_attachment_object(
+        self, issue_key: str, attachment: BinaryIO, filename: str | None = None
+    ) -> Any:
+        """Upload one file to an issue, from an open handle.
+
+        This takes a handle rather than a path, which is why it is here and
+        ``add_attachment`` is not. A path would name the file in Jira after whatever
+        temporary file held the bytes, and a comment has to name the attachment.
+        """
+        ...
+
+    def remove_attachment(self, attachment_id: str) -> Any:
+        """Delete one attachment, by its own id rather than by an issue key."""
         ...
 
 
@@ -562,6 +599,38 @@ class JiraClient:
             return str(answer.get("id", ""))
         return ""
 
+    def edit_comment(
+        self, issue_key: str, comment_id: str, body: str, *, notify: bool = False
+    ) -> bool:
+        """Replace the body of one comment this project already posted.
+
+        The default is quiet. A weekly summary comment gets edited once per cycle, and
+        ``notify_users=True`` would email every watcher each time. A caller that wants the
+        mail asks for it.
+
+        A missing comment returns ``False`` rather than raising. A person may delete a
+        comment at any time, and the caller's repair is to post a new one. Every other
+        failure raises, exactly as :meth:`add_comment` does.
+
+        :param issue_key: The Jira issue key.
+        :param comment_id: The comment to replace.
+        :param body: The new comment text.
+        :param notify: Email the watchers.
+        :raises JiraError: The comment body is empty, or Jira refused the write.
+        :returns: True when Jira replaced the comment. False when no such comment exists.
+        """
+        if not body.strip():
+            raise JiraError("A Jira comment needs a body")
+        api = self.ensure_api()
+        try:
+            self._call(
+                f"Editing comment {comment_id} on Jira issue {issue_key}",
+                lambda: api.issue_edit_comment(issue_key, comment_id, body, notify_users=notify),
+            )
+        except JiraNotFoundError:
+            return False
+        return True
+
     def comments(self, issue_key: str, *, since_id: str | None = None) -> list[dict[str, Any]]:
         """Read the comments on one issue.
 
@@ -591,6 +660,52 @@ class JiraClient:
             if number > floor:
                 later.append(comment)
         return later
+
+    def attach(self, issue_key: str, name: str, data: bytes) -> str:
+        """Upload one file to an issue, under a name this project chooses.
+
+        The name matters. A wiki markup comment embeds an image by name, so the caller
+        has to know what Jira called the file. ``add_attachment`` takes a path and sends
+        no name, which leaves Jira naming the file after the scratch file that held the
+        bytes. So this wraps the bytes in a handle and names them.
+
+        :param issue_key: The Jira issue key.
+        :param name: The file name Jira shows, such as ``chart.png``.
+        :param data: The file content.
+        :raises JiraError: The file is empty, or Jira refused the upload.
+        :returns: The attachment id, or an empty string when the answer is unreadable.
+        """
+        if not data:
+            raise JiraError("A Jira attachment needs content")
+        api = self.ensure_api()
+        answer = self._call(
+            f"Attaching {name} to Jira issue {issue_key}",
+            lambda: api.add_attachment_object(issue_key, io.BytesIO(data), filename=name),
+        )
+        if isinstance(answer, list) and answer:
+            answer = answer[0]
+        if isinstance(answer, dict):
+            return str(answer.get("id", ""))
+        return ""
+
+    def remove_attachment(self, attachment_id: str) -> None:
+        """Delete one attachment.
+
+        A missing attachment is the wanted state, so this swallows
+        :class:`JiraNotFoundError`. The caller removes a chart it replaced, and a chart a
+        person already deleted needs no second removal.
+
+        :param attachment_id: The attachment to delete.
+        :raises JiraError: Jira refused the delete for any other reason.
+        """
+        api = self.ensure_api()
+        try:
+            self._call(
+                f"Removing Jira attachment {attachment_id}",
+                lambda: api.remove_attachment(attachment_id),
+            )
+        except JiraNotFoundError:
+            return
 
     @staticmethod
     def comment_text(comment: dict[str, Any]) -> str:
