@@ -177,6 +177,7 @@ class FakeGit:
         self.root = root
         self.added: list[tuple[str, str]] = []
         self.removed: list[Workspace] = []
+        self.refreshed: list[Workspace] = []
 
     def add(self, name: str, branch: str) -> Workspace:
         """Record the call and return a workspace.
@@ -187,6 +188,15 @@ class FakeGit:
         """
         self.added.append((name, branch))
         return Workspace(path=self.root, branch=branch, name=name)
+
+    def refresh_branch(self, workspace: Workspace) -> str | None:
+        """Record the refresh and report a new commit.
+
+        :param workspace: The workspace to refresh.
+        :returns: A short sha, because the fake always finds the branch on origin.
+        """
+        self.refreshed.append(workspace)
+        return "abc1234"
 
     def remove(self, workspace: Workspace) -> None:
         """Record the removal.
@@ -1482,6 +1492,45 @@ class TestTheWorkspace:
         cycle = engine.new_cycle(work_item=item)
         engine.workspace_for(cycle, item)
         assert git.added == [("SOD-412", "sodbreak/sod-412")]
+
+    async def test_a_plain_cycle_refreshes_nothing(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The reset discards work, so nothing but an explicit request may trigger it."""
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412")
+        engine.workspace_for(engine.new_cycle(work_item=item), item)
+        assert git.refreshed == []
+
+    async def test_a_cycle_with_no_issue_refreshes_nothing(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """No issue means no flag to read, and the flag lives on the issue."""
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        engine.workspace_for(engine.new_cycle(cycle_id="cy-1"), None)
+        assert git.refreshed == []
+
+    async def test_an_item_that_asked_gets_its_branch_reset(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412", refresh_from_origin=True)
+        workspace = engine.workspace_for(engine.new_cycle(work_item=item), item)
+        assert git.refreshed == [workspace]
+
+    async def test_the_worktree_comes_first(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """``git reset --hard`` runs inside a worktree, so one must exist before it."""
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412", refresh_from_origin=True)
+        engine.workspace_for(engine.new_cycle(work_item=item), item)
+        assert git.added == [("SOD-412", "sodbreak/sod-412")]
+        assert git.refreshed[0].branch == "sodbreak/sod-412"
 
     async def test_the_stages_read_the_worktree_rather_than_the_root(
         self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path

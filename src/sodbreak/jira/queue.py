@@ -294,8 +294,13 @@ class WorkQueue:
         set would raise the ceiling for every later cycle, which is a standing spend rise
         that nobody asked for.
 
-        A blocked item keeps the multiplier, because it keeps its lease. The same cycle
-        resumes after a person answers, and it needs the ceiling it started with.
+        A released item loses its origin refresh for the same reason. That flag discards
+        the worktree and resets the branch to the commit origin holds. A person asked for
+        that once, for one attempt. Leaving it set would discard every later cycle's work
+        at the moment it started.
+
+        A blocked item keeps both, because it keeps its lease. The same cycle resumes after
+        a person answers, and it needs the ceiling it started with.
 
         :param issue_key: The Jira issue key.
         :param status: The new status.
@@ -312,6 +317,7 @@ class WorkQueue:
         if release:
             changes["lease"] = None
             changes["token_multiplier"] = None
+            changes["refresh_from_origin"] = False
         if cycle_id is not None and cycle_id not in item.cycle_ids:
             changes["cycle_ids"] = [*item.cycle_ids, cycle_id]
         updated = item.model_copy(update=changes)

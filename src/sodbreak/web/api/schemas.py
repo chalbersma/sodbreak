@@ -514,6 +514,14 @@ class WorkItemSchema(_Base):
         load_default=False,
         metadata={"description": "A person asked to start this issue before the delay elapsed."},
     )
+    refresh_from_origin = ma.fields.Boolean(
+        load_default=False,
+        metadata={
+            "description": (
+                "Pull the work branch forward from origin before the next cycle starts."
+            )
+        },
+    )
     updated_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
 
 

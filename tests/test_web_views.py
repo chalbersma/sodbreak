@@ -1158,6 +1158,113 @@ class TestTheTokenCeilingField:
         assert "as configured" in page(client, f"/work/{ISSUE_KEY}")
 
 
+class TestTheOriginRefreshField:
+    """The retry form can start the next cycle from the commit origin holds.
+
+    A person who fixed the branch by hand and pushed gets nothing from a plain retry,
+    because nothing moves the work branch onto the pushed commit.
+    """
+
+    @staticmethod
+    def fail(records: MemoryRecordStore) -> None:
+        """Make the seeded issue read failed, with no lease.
+
+        :param records: The record store.
+        """
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+
+    def test_the_failed_item_page_offers_the_box(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        assert "refresh_from_origin" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_the_failed_cycle_page_offers_it_too(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Both pages carry the retry form, so a field on one alone would surprise a reader."""
+        self.fail(records)
+        put_cycle(records, make_cycle(status=CycleStatus.FAILED))
+        assert "refresh_from_origin" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_the_page_says_what_the_box_discards(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person must read the cost before the post, not find it after."""
+        self.fail(records)
+        assert "discards" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_an_unchecked_box_asks_for_nothing(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """An unchecked box sends no value at all, so the default carries this case."""
+        self.fail(records)
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.refresh_from_origin is False
+
+    def test_a_checked_box_reaches_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "refresh_from_origin": "y"},
+        )
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.refresh_from_origin is True
+
+    def test_the_flash_names_the_refresh(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Discarding work is a decision, so the message confirms it took."""
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "refresh_from_origin": "y"},
+        )
+        assert "starts from the commit origin holds" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_plain_retry_flashes_no_refresh(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        assert "starts from the commit origin holds" not in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_pending_refresh_reads_on_the_item_page(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A second person must see that the next cycle already discards the worktree."""
+        put_work(records, make_work_item().model_copy(update={"refresh_from_origin": True}))
+        assert "asked for" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_an_item_with_no_refresh_says_so(self, client: FlaskClient) -> None:
+        assert "none asked for" in page(client, f"/work/{ISSUE_KEY}")
+
+
 class TestAnotherTurn:
     """Cover the form that asks one cycle for another Act turn.
 

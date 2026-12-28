@@ -693,6 +693,58 @@ class TestTheRequeueTokenMultiplier:
         field = schemas["RequeueArgs"]["properties"]["token_multiplier"]
         assert field["maximum"] == MAX_TOKEN_MULTIPLIER
 
+    def test_an_absent_body_asks_for_no_refresh(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The refresh discards work, so no caller gets it by accident."""
+        self.fail(records)
+        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        assert response.get_json()["refresh_from_origin"] is False
+
+    def test_the_refresh_lands_on_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"refresh_from_origin": True},
+        )
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["refresh_from_origin"] is True
+
+    def test_the_refresh_survives_a_read(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The worker reads the stored item, so the write has to reach the record."""
+        self.fail(records)
+        client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue", json={"refresh_from_origin": True})
+        assert get(client, f"/work/{ISSUE_KEY}")["refresh_from_origin"] is True
+
+    def test_both_options_travel_together(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"token_multiplier": 2.0, "refresh_from_origin": True},
+        )
+        body = response.get_json()
+        assert body["token_multiplier"] == 2.0
+        assert body["refresh_from_origin"] is True
+
+    def test_the_refresh_appears_in_the_document(self, client: FlaskClient) -> None:
+        """A caller finds the option by reading the document, not by guessing a name."""
+        schemas = get(client, "/openapi.json")["components"]["schemas"]
+        assert "refresh_from_origin" in schemas["RequeueArgs"]["properties"]
+
 
 class TestWorkStart:
     """A caller says the writing is finished, and the issue stops waiting.

@@ -376,6 +376,127 @@ class TestTheScratchExclusion:
         assert not (workspace.path / ".gitignore").exists()
 
 
+def push_to_origin(upstream: Path, branch: str, name: str, text: str, message: str) -> str:
+    """Commit one file on a work branch inside the stand-in forge repository.
+
+    This plays the part of a person who cloned the repository, fixed what the agent could
+    not, and pushed. The stand-in forge is a normal repository with ``main`` checked out,
+    so the helper moves off ``main`` and back again. ``switch -c`` creates the branch, and
+    plain ``switch`` reuses one a push already put there.
+
+    :param upstream: The stand-in forge repository root.
+    :param branch: The work branch.
+    :param name: The file name.
+    :param text: The file content.
+    :param message: The commit message.
+    :returns: The short sha of the new commit.
+    """
+    try:
+        git("switch", "--quiet", branch, cwd=upstream)
+    except GitError:
+        git("switch", "--quiet", "-c", branch, cwd=upstream)
+    commit_file(upstream, name, text, message)
+    sha = git("rev-parse", "--short", "HEAD", cwd=upstream)
+    git("switch", "--quiet", "main", cwd=upstream)
+    return sha
+
+
+@requires_git
+class TestRefreshingFromOrigin:
+    """A person who fixed the branch by hand and pushed may ask a retry to start there.
+
+    The whole feature exists because nothing else in this module moves a work branch. The
+    mirror fetches a pushed commit into ``refs/remotes/origin/``, and ``refs/heads/`` stays
+    where sodbreak left it.
+    """
+
+    def test_the_branch_moves_to_the_pushed_commit(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        sha = push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        assert manager.refresh_branch(workspace) == sha
+
+    def test_the_pushed_file_lands_in_the_working_tree(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        manager.refresh_branch(workspace)
+        assert (workspace.path / "fix.txt").read_text(encoding="utf-8") == "by hand\n"
+
+    def test_a_commit_the_agent_wrote_is_discarded(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """The reset is hard, so the pushed commit wins outright."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "agent.txt", "broken\n", "feat: broken")
+        push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        manager.refresh_branch(workspace)
+        assert [commit.subject for commit in manager.commits(workspace)] == ["fix: by hand"]
+        assert not (workspace.path / "agent.txt").exists()
+
+    def test_an_uncommitted_edit_is_discarded(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """A failed Act run leaves edits behind, and the caller asked for origin's commit."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        (workspace.path / "README.md").write_text("# edited\n", encoding="utf-8")
+        push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        manager.refresh_branch(workspace)
+        assert (workspace.path / "README.md").read_text(encoding="utf-8") == "# upstream\n"
+
+    def test_an_untracked_file_is_discarded(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        (workspace.path / "scratch.txt").write_text("left over\n", encoding="utf-8")
+        push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        manager.refresh_branch(workspace)
+        assert not (workspace.path / "scratch.txt").exists()
+
+    def test_the_harness_scratch_directory_survives(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """The clean drops the ``-x``, so an excluded path stays. This is the reason why."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        scratch = workspace.path / SCRATCH_DIR.rstrip("/")
+        scratch.mkdir()
+        (scratch / "state.json").write_text("{}\n", encoding="utf-8")
+        push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        manager.refresh_branch(workspace)
+        assert (scratch / "state.json").exists()
+
+    def test_an_unpushed_branch_is_not_an_error(self, manager: WorkspaceManager) -> None:
+        """Nobody pushed, so there is nothing to move to. The cycle keeps what it has."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "agent.txt", "progress\n", "feat: progress")
+        assert manager.refresh_branch(workspace) is None
+        assert [commit.subject for commit in manager.commits(workspace)] == ["feat: progress"]
+
+    def test_the_default_branch_is_refused(self, manager: WorkspaceManager) -> None:
+        """A hard reset onto the default branch is exactly what the gate exists to stop."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        with pytest.raises(ProtectedBranchError, match="default branch"):
+            manager.refresh_branch(Workspace(path=workspace.path, branch="main", name="SOD-1"))
+
+    def test_a_branch_without_the_prefix_is_refused(self, manager: WorkspaceManager) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        with pytest.raises(ProtectedBranchError, match="prefix"):
+            manager.refresh_branch(
+                Workspace(path=workspace.path, branch="feature/whatever", name="SOD-1")
+            )
+
+    def test_a_branch_the_agent_pushed_refreshes_to_itself(self, manager: WorkspaceManager) -> None:
+        """No person pushed, so the refresh is a no-op rather than a loss."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "agent.txt", "progress\n", "feat: progress")
+        manager.push(workspace)
+        before = git("rev-parse", "HEAD", cwd=workspace.path)
+        manager.refresh_branch(workspace)
+        assert git("rev-parse", "HEAD", cwd=workspace.path) == before
+
+
 @requires_git
 class TestReadingTheWork:
     """The cycle record needs the commits, the diff, and the changed files."""

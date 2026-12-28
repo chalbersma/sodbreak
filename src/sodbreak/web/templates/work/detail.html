@@ -58,6 +58,17 @@
         as configured
       {% endif %}
     </dd>
+    <dt>Origin refresh</dt>
+    <dd>
+      {% if item.refresh_from_origin %}
+        <span class="tag warn">asked for</span>
+        The next cycle resets this branch onto the commit origin holds, and it discards
+        whatever the worktree holds uncommitted. The queue clears the request when that
+        cycle releases the lease.
+      {% else %}
+        none asked for
+      {% endif %}
+    </dd>
   </dl>
 
   {% if item.is_held(now, start_delay) %}
@@ -95,12 +106,25 @@
         retry under the same ceiling stops in the same place. The queue clears the raise once
         the next cycle releases its lease.
       </p>
+      <p class="note">
+        Check the origin box when you fixed this branch by hand and pushed. Without it the
+        next cycle starts from the commit sodbreak last wrote, because the mirror keeps a
+        pushed commit under its remote refs and nothing moves the work branch onto it. With
+        it the branch and the worktree both reset onto the pushed commit. That discards
+        whatever the failed run left uncommitted. Origin holding no such branch is not an
+        error, and the cycle then starts from what it has.
+      </p>
       <form method="post" action="{{ url_for('work.requeue', issue_key=item.key) }}">
         {{ form.hidden_tag() }}
         <p class="field">
           {{ form.token_multiplier.label }}
           {{ form.token_multiplier() }}
           <span class="meta">{{ form.token_multiplier.description }}</span>
+        </p>
+        <p class="field">
+          {{ form.refresh_from_origin() }}
+          {{ form.refresh_from_origin.label }}
+          <span class="meta">{{ form.refresh_from_origin.description }}</span>
         </p>
         {{ form.requeue(class="button primary") }}
       </form>

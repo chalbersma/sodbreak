@@ -47,12 +47,23 @@
           attempt stops in the same place.
         </p>
       {% endif %}
+      <p class="note">
+        Check the origin box when you fixed this branch by hand and pushed. Without it the
+        next cycle starts from the commit sodbreak last wrote. With it the branch and the
+        worktree both reset onto the pushed commit, which discards whatever this run left
+        uncommitted.
+      </p>
       <form method="post" action="{{ url_for('work.requeue', issue_key=cycle.work_item_key) }}">
         {{ form.hidden_tag() }}
         <p class="field">
           {{ form.token_multiplier.label }}
           {{ form.token_multiplier() }}
           <span class="meta">{{ form.token_multiplier.description }}</span>
+        </p>
+        <p class="field">
+          {{ form.refresh_from_origin() }}
+          {{ form.refresh_from_origin.label }}
+          <span class="meta">{{ form.refresh_from_origin.description }}</span>
         </p>
         {{ form.requeue(class="button primary") }}
       </form>

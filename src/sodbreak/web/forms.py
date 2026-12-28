@@ -16,7 +16,7 @@ not be. ``possible_todo.md`` records the authentication work that exemption stil
 from __future__ import annotations
 
 from flask_wtf import FlaskForm
-from wtforms import SelectField, StringField, SubmitField, TextAreaField
+from wtforms import BooleanField, SelectField, StringField, SubmitField, TextAreaField
 from wtforms.fields.choices import SelectChoice
 from wtforms.validators import DataRequired, Length
 
@@ -91,13 +91,21 @@ class RequeueForm(FlaskForm):
     is harmless, because :meth:`~sodbreak.web.writer.StoreWriter.requeue` refuses an item
     that is not failed.
 
-    One field a person edits: the token multiplier. A run that reached the cycle token
-    ceiling stops mid plan, so a retry under the same ceiling reaches the same place. The
-    stage table marks that case, which is how a person knows to raise it.
+    Two fields a person edits.
 
-    The choices come from :data:`~sodbreak.web.writer.TOKEN_MULTIPLIERS`, and ``coerce``
-    makes the submitted value a float. A value outside the list fails validation, so the
-    writer's own range check covers the API route alone.
+    The token multiplier
+        A run that reached the cycle token ceiling stops mid plan, so a retry under the
+        same ceiling reaches the same place. The stage table marks that case, which is how
+        a person knows to raise it.
+
+        The choices come from :data:`~sodbreak.web.writer.TOKEN_MULTIPLIERS`, and
+        ``coerce`` makes the submitted value a float. A value outside the list fails
+        validation, so the writer's own range check covers the API route alone.
+
+    The origin refresh
+        A person who fixed the branch by hand and pushed needs the next cycle to start
+        from that commit. This box asks for it. It defaults to false, because it discards
+        whatever the failed run left uncommitted in the worktree.
 
     ``SelectChoice`` rather than a plain tuple. wtforms 3.3 deprecated the tuple form, and
     it removes it in 3.4.
@@ -109,6 +117,12 @@ class RequeueForm(FlaskForm):
         coerce=float,
         default=1.0,
         description="Raise the cycle token ceiling for this attempt alone.",
+    )
+    refresh_from_origin = BooleanField(
+        "Grab fresh commits from origin",
+        default=False,
+        description="Reset the work branch onto the commit origin holds. This discards "
+        "uncommitted work in the worktree.",
     )
     requeue = SubmitField("Try this issue again")
 

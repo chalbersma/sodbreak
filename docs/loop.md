@@ -211,6 +211,35 @@ The multiplier applies to one cycle. `WorkQueue.set_status` clears it when the l
 so a later cycle runs under the configured ceiling again. A `BLOCKED` item keeps its lease,
 so it keeps the multiplier, because the same cycle resumes.
 
+### A retry may also start from the commit origin holds
+
+A person who reads a failed cycle may fix the branch by hand. They clone the repository,
+check out `sodbreak/<ticket>`, make the change, and push.
+
+A plain retry gets nothing from that push. The mirror fetches the commit into
+`refs/remotes/origin/`, and nothing moves `refs/heads/<branch>` onto it. So the next cycle
+starts from the commit sodbreak last wrote, and the pushed fix stays invisible. A later
+push then fails as a non fast forward, because `WorkspaceManager.push` carries no `--force`.
+
+`WorkItem.refresh_from_origin` carries the request to fix that. The requeue form offers a
+checkbox, and `StoreWriter.requeue` stores the answer on the item. `CycleEngine.workspace_for`
+then calls `WorkspaceManager.refresh_branch` right after the worktree appears. That method
+fetches, resets the branch hard onto `refs/remotes/origin/<branch>`, and runs `git clean -fd`.
+
+Three facts about that reset are worth stating plainly.
+
+1. **It discards uncommitted work in the worktree.** That is the promise rather than a side
+   effect. The caller asked for the commit origin holds, and a half written tree is not that
+   commit. The form says so, and so does the work detail page.
+2. **The harness scratch directory survives.** The clean drops the `-x`, and
+   `exclude_scratch` already wrote `.pydantic-ai-harness/` into `info/exclude`.
+3. **Origin holding no such branch is not an error.** `refresh_branch` returns `None`, logs
+   one line, and the cycle starts from what it has.
+
+The flag applies to one cycle, the same way the multiplier does. `WorkQueue.set_status`
+clears it when the lease drops, so no later cycle discards its own work at the moment it
+starts.
+
 ## One bare mirror, one worktree per issue
 
 Every issue needs its own working tree, its own index, and its own branch. A full clone per
@@ -234,6 +263,9 @@ Four details carry that design.
    in `ps` output.
 4. **The agent never pushes.** `WorkspaceManager.push` is platform code, and it calls
    `guard_branch` first. The default branch is refused by name.
+
+Nothing here merges a work branch or pulls one. `refresh_branch` is the one method that
+moves a work branch, and only a retry that asks for it calls that method.
 
 The harness writes scratch files to `.pydantic-ai-harness/` inside the working directory.
 `exclude_scratch` appends that path to `.git/info/exclude` right after the worktree appears.

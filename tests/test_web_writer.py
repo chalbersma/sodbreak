@@ -579,6 +579,97 @@ class TestTheTokenMultiplier:
         assert TOKEN_MULTIPLIERS[0][0] == 1.0
 
 
+class TestTheOriginRefresh:
+    """A retry may ask to start from the commit origin holds.
+
+    The engine reads this field and resets the work branch. A requeue that dropped it would
+    leave a person's hand written fix invisible, which is the whole defect the flag fixes.
+    """
+
+    def test_a_plain_requeue_asks_for_nothing(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The default has to be off. The refresh discards work."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        assert writer.requeue(ISSUE_KEY).refresh_from_origin is False
+
+    def test_the_flag_lands_on_the_item(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        assert writer.requeue(ISSUE_KEY, refresh_from_origin=True).refresh_from_origin is True
+
+    def test_the_record_carries_it(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The worker reads the record rather than the return value."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        writer.requeue(ISSUE_KEY, refresh_from_origin=True)
+        pk, sk = work_key(ISSUE_KEY)
+        found = records.get(pk, sk)
+        assert found is not None
+        assert found.data["refresh_from_origin"] is True
+
+    def test_a_set_flag_clears_on_a_plain_retry(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A second retry with the box unchecked must not inherit the first one's answer."""
+        put_work(
+            records,
+            make_work_item(status=WorkItemStatus.FAILED, leased=False).model_copy(
+                update={"refresh_from_origin": True}
+            ),
+        )
+        assert writer.requeue(ISSUE_KEY).refresh_from_origin is False
+
+    def test_the_flag_reaches_the_log(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Discarding work is a decision, so the log line records who asked."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        with caplog.at_level("INFO"):
+            writer.requeue(ISSUE_KEY, refresh_from_origin=True)
+        assert any(
+            record.refresh_from_origin is True
+            for record in caplog.records
+            if hasattr(record, "refresh_from_origin")
+        )
+
+    def test_both_options_travel_together(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A retry may want more tokens and a fresh branch at once."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        queued = writer.requeue(ISSUE_KEY, token_multiplier=2.0, refresh_from_origin=True)
+        assert queued.token_multiplier == 2.0
+        assert queued.refresh_from_origin is True
+
+    def test_a_refused_requeue_writes_nothing(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A refusal must not leave the flag set on a still failed item."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        before = read_work(records)
+        with pytest.raises(RequeueError):
+            writer.requeue(ISSUE_KEY, token_multiplier=99.0, refresh_from_origin=True)
+        assert read_work(records) == before
+
+
 class TestStartNow:
     """A person says the writing is finished, and the issue stops waiting.
 

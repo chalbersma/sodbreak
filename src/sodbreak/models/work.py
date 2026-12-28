@@ -153,6 +153,10 @@ class WorkItem(BaseModel):
         default=False,
         description="A person asked to start this issue before the delay elapsed.",
     )
+    refresh_from_origin: bool = Field(
+        default=False,
+        description="Pull the work branch forward from origin before the next cycle starts.",
+    )
     updated_at: datetime | None = None
 
     def is_claimable(self, now: datetime) -> bool:

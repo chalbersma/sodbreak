@@ -215,6 +215,31 @@ its token allowance carries a `token limit` tag, and the Tokens column shows the
 mark is the signal to raise the ceiling. A stage above the line had no room to continue,
 whatever its report says.
 
+### A retry may also grab fresh commits from origin
+
+A person who reads a failed cycle may fix the branch by hand, then push. A plain retry gets
+nothing from that push, because nothing moves the work branch onto the pushed commit. So the
+retry form carries a `Grab fresh commits from origin` checkbox, and the API carries a second
+body value.
+
+```console
+$ curl -X POST http://127.0.0.1:8080/api/v1/work/SOD-412/requeue \
+    -H 'Content-Type: application/json' \
+    -d '{"refresh_from_origin": true}'
+```
+
+The flag resets the work branch and the worktree onto `refs/remotes/origin/<branch>` before
+the next cycle starts. **It discards uncommitted work in the worktree.** The failed run's
+edits are the usual casualty, which is the point: a person who pushed a fix does not want
+them. The checkbox description and the page both say this before the post.
+
+Origin holding no such branch is not an error. The refresh logs one line and the cycle
+starts from what it has.
+
+The flag applies to the next cycle alone, the same way the multiplier does. The work detail
+page carries an `Origin refresh` row, so a person can see a pending request before it runs.
+See [the retry](loop.md) for what `refresh_branch` does, step by step.
+
 ### Starting a held issue early
 
 A new issue waits `jira.start_delay_seconds` before a worker claims it, and the default is

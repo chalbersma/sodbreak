@@ -96,6 +96,12 @@ class WorkRequeue(MethodView):
         multiplier applies to the next cycle alone, and the queue clears it when that cycle
         releases the lease.
 
+        The body may also carry ``refresh_from_origin``. A person who fixed the branch by
+        hand and pushed needs the next cycle to start from that commit, and nothing moves
+        the work branch onto it today. This flag resets the branch and the worktree onto
+        the pushed commit, which discards whatever the failed run left uncommitted. It
+        applies to the next cycle alone, the same way the multiplier does.
+
         A missing item answers 404. An item that is not failed answers 409, because the
         request names a real item and asks for a change the item cannot take. A lost race
         answers 409 too, for the same reason.
@@ -112,6 +118,7 @@ class WorkRequeue(MethodView):
                 issue_key,
                 by="api",
                 token_multiplier=args.get("token_multiplier"),
+                refresh_from_origin=bool(args.get("refresh_from_origin", False)),
             )
         except RequeueError as exc:
             abort(409, message=str(exc))

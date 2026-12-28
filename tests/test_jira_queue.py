@@ -220,6 +220,20 @@ class TestRefreshingTheQueue:
         queue.refresh("key = SOD-9")
         assert api.calls[0][1]["jql"] == "key = SOD-9"
 
+    def test_a_refresh_keeps_the_origin_refresh(self, queue: WorkQueue, api: FakeApi) -> None:
+        """The merge list carries Jira state. This flag is sodbreak state.
+
+        A poll that dropped it would leave a person's request unanswered, and the next
+        cycle would start from the stale commit again.
+        """
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"refresh_from_origin": True}), expected_version=version)
+        api.pages.append({"issues": [an_issue("SOD-1")], "total": 1})
+        assert queue.refresh()[0].refresh_from_origin is True
+
 
 class TestClaimingAnIssue:
     """One lease, one winner."""
@@ -480,6 +494,30 @@ class TestMovingAnIssueAlong:
         blocked = queue.set_status("SOD-1", WorkItemStatus.BLOCKED)
         assert blocked is not None
         assert blocked.token_multiplier == 2.0
+
+    def test_a_release_clears_the_origin_refresh(self, queue: WorkQueue) -> None:
+        """A standing refresh would discard every later cycle's work as it started."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"refresh_from_origin": True}), expected_version=version)
+        queue.claim("SOD-1")
+        done = queue.set_status("SOD-1", WorkItemStatus.FAILED, release=True)
+        assert done is not None
+        assert done.refresh_from_origin is False
+
+    def test_a_blocked_issue_keeps_the_origin_refresh(self, queue: WorkQueue) -> None:
+        """The same cycle resumes, and its workspace step has not run yet."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"refresh_from_origin": True}), expected_version=version)
+        queue.claim("SOD-1")
+        blocked = queue.set_status("SOD-1", WorkItemStatus.BLOCKED)
+        assert blocked is not None
+        assert blocked.refresh_from_origin is True
 
     def test_reading_by_status(self, queue: WorkQueue) -> None:
         queue.refresh()

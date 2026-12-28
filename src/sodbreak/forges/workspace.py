@@ -50,6 +50,7 @@ Platform code commits, so the trailers are guaranteed
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
@@ -90,6 +91,8 @@ __all__ = [
     "repo_url_for",
     "run_git",
 ]
+
+LOGGER = logging.getLogger(__name__)
 
 #: The harness writes its scratch files here, inside the working directory. The manager
 #: excludes it, so the agent cannot commit platform scratch by accident.
@@ -523,17 +526,25 @@ class WorkspaceManager:
         """
         return self.worktree_root / self.ref.mirror_name().removesuffix(".git") / name
 
+    def _ref_exists(self, ref: str) -> bool:
+        """Report whether the mirror holds one ref.
+
+        :param ref: The full ref name, such as ``refs/heads/sodbreak/SOD-412``.
+        :returns: True when the ref exists.
+        """
+        try:
+            self._git("show-ref", "--verify", "--quiet", ref)
+        except GitError:
+            return False
+        return True
+
     def _branch_exists(self, branch: str) -> bool:
         """Report whether the mirror already holds one local branch.
 
         :param branch: The branch name.
         :returns: True when the ref exists.
         """
-        try:
-            self._git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
-        except GitError:
-            return False
-        return True
+        return self._ref_exists(f"refs/heads/{branch}")
 
     def add(self, name: str, branch: str) -> Workspace:
         """Create the working tree for one issue, on its work branch.
@@ -606,6 +617,46 @@ class WorkspaceManager:
             lines.append(SCRATCH_DIR)
             exclude.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return exclude
+
+    def refresh_branch(self, workspace: Workspace) -> str | None:
+        """Move the work branch forward to the commit origin holds.
+
+        This exists for one case. A person clones the repository, checks the work branch
+        out, fixes what the agent could not, and pushes. The mirror fetches that commit
+        into ``refs/remotes/origin/``, and nothing moves ``refs/heads/`` onto it. So the
+        next cycle starts from the old commit and the pushed fix stays invisible. A later
+        push then fails as a non fast forward, because :meth:`push` carries no ``--force``.
+
+        The reset is hard, so it discards every uncommitted edit in the working tree. That
+        is the promise rather than a side effect. The caller asked for the commit origin
+        holds, and a half merged tree is not that commit. So
+        :func:`~sodbreak.forges.base.guard_branch` runs first, exactly as it does in
+        :meth:`commit` and :meth:`push`.
+
+        The clean drops the ``-x`` on purpose. :meth:`exclude_scratch` wrote
+        :data:`SCRATCH_DIR` into ``info/exclude``, and a plain ``clean -fd`` leaves an
+        ignored path alone. So the harness scratch directory survives the refresh.
+
+        :param workspace: The workspace holding the branch.
+        :raises ProtectedBranchError: The branch is the default branch or misses the prefix.
+        :raises GitError: git refused the reset or the clean.
+        :returns: The new short sha, or ``None`` when origin holds no such branch.
+        """
+        branch = guard_branch(workspace.branch, self.ref)
+        self.ensure_mirror()
+        ref = f"refs/remotes/origin/{branch}"
+        if not self._ref_exists(ref):
+            LOGGER.info(
+                "origin holds no branch %s, so the worktree at %s keeps what it has",
+                branch,
+                workspace.path,
+            )
+            return None
+        run_git(["reset", "--hard", ref], cwd=workspace.path)
+        run_git(["clean", "-fd"], cwd=workspace.path)
+        sha = run_git(["rev-parse", "--short", "HEAD"], cwd=workspace.path)
+        LOGGER.info("the branch %s now reads %s, which is what origin holds", branch, sha)
+        return sha
 
     def remove(self, workspace: Workspace) -> None:
         """Remove one working tree and leave the branch alone.

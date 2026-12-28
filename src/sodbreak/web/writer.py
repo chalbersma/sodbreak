@@ -212,6 +212,7 @@ class StoreWriter:
         *,
         by: str = "web",
         token_multiplier: float | None = None,
+        refresh_from_origin: bool = False,
     ) -> WorkItem:
         """Return one failed issue to the queue.
 
@@ -233,10 +234,19 @@ class StoreWriter:
         under the same ceiling reaches the same place. :attr:`token_multiplier` scales the
         ceiling for the next cycle alone.
 
+        A retry may also ask for the commit origin holds. A person who fixed the branch by
+        hand and pushed gets nothing from a retry today, because the mirror fetches that
+        commit into ``refs/remotes/origin/`` and nothing moves the work branch onto it.
+        :attr:`refresh_from_origin` resets the branch and the worktree onto the pushed
+        commit before the next cycle starts. It discards whatever the failed run left
+        uncommitted, which is the point rather than a side effect.
+
         :param issue_key: The Jira issue key.
         :param by: Who asked. It goes into the log line.
         :param token_multiplier: Scale ``budget.max_cycle_tokens`` for the next cycle.
             ``None`` and ``1.0`` both leave the configured ceiling alone.
+        :param refresh_from_origin: Reset the work branch onto the commit origin holds
+            before the next cycle starts. This discards uncommitted work in the worktree.
         :raises RequeueError: The store holds no such item, the status is not ``failed``,
             the multiplier is out of range, or another writer changed the item first.
         :returns: The queued item.
@@ -254,6 +264,7 @@ class StoreWriter:
                 "status": WorkItemStatus.QUEUED,
                 "lease": None,
                 "token_multiplier": multiplier,
+                "refresh_from_origin": refresh_from_origin,
                 "updated_at": dt.datetime.now(tz=dt.UTC),
             }
         )
@@ -269,6 +280,7 @@ class StoreWriter:
                 "issue": issue_key,
                 "by": by,
                 "token_multiplier": multiplier,
+                "refresh_from_origin": refresh_from_origin,
             },
         )
         return queued

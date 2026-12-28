@@ -111,6 +111,15 @@ class RequeueArgs(_Args):
             )
         },
     )
+    refresh_from_origin = ma.fields.Boolean(
+        load_default=False,
+        metadata={
+            "description": (
+                "Reset the work branch onto the commit origin holds before the next cycle "
+                "starts. This discards uncommitted work in the worktree."
+            )
+        },
+    )
 
 
 class StageArgs(_Args):

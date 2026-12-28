@@ -570,6 +570,15 @@ class CycleEngine:
     def workspace_for(self, cycle: Cycle, work_item: WorkItem | None) -> Workspace | None:
         """Create or adopt the worktree this cycle works in.
 
+        A person who fixed the branch by hand and pushed may ask this cycle to start from
+        that commit, and ``WorkItem.refresh_from_origin`` carries the request. The order
+        here matters. The worktree comes first, then the reset runs inside it, because
+        ``git reset --hard`` moves the checked out branch. One path then covers both a
+        fresh worktree and an adopted one.
+
+        The refresh applies to one cycle. :meth:`sodbreak.jira.queue.WorkQueue.set_status`
+        clears the flag when the lease drops, the same way it clears the multiplier.
+
         :param cycle: The cycle being run.
         :param work_item: The Jira issue, when one supplied the work.
         :raises GitError: git refused, or a directory is in the way.
@@ -580,7 +589,11 @@ class CycleEngine:
             return None
         name = cycle.id if work_item is None else work_item.key
         branch = cycle.branch or f"{self.settings.forge.branch_prefix}{cycle.id}"
-        return self.git.add(name, branch)
+        workspace = self.git.add(name, branch)
+        if work_item is not None and work_item.refresh_from_origin:
+            LOGGER.info("work item %s asked for the commit origin holds on %s", name, branch)
+            self.git.refresh_branch(workspace)
+        return workspace
 
     def rehydrate(self, ctx: StageContext) -> None:
         """Fill the shared state from the records of an interrupted cycle.
