@@ -12,6 +12,8 @@ which is a cost a query string should not be able to choose.
 
 from __future__ import annotations
 
+from typing import Any
+
 import marshmallow as ma
 
 from sodbreak.models.cycle import CycleStatus, Stage
@@ -98,6 +100,10 @@ class RequeueArgs(_Args):
 
     The body is optional, and an empty body means a plain retry under the configured
     ceiling. That keeps the route the same shape it had before the field existed.
+
+    The two reset flags are refused together, because they ask for opposite moves. The
+    refusal sits here as well as in the writer, so an API client reads one 422 naming both
+    fields rather than a 409 naming neither.
     """
 
     token_multiplier = ma.fields.Float(
@@ -120,6 +126,31 @@ class RequeueArgs(_Args):
             )
         },
     )
+    discard_commits = ma.fields.Boolean(
+        load_default=False,
+        metadata={
+            "description": (
+                "Reset the work branch onto the default branch before the next cycle "
+                "starts. This discards every commit the branch holds, and the next push "
+                "forces with a lease."
+            )
+        },
+    )
+
+    @ma.validates_schema
+    def check_one_reset(self, data: dict[str, Any], **_kwargs: Any) -> None:
+        """Refuse both reset flags in one request.
+
+        :param data: The loaded body.
+        :param _kwargs: What marshmallow passes through, such as ``many`` and ``partial``.
+        :raises ValidationError: Both flags are set.
+        """
+        if data.get("refresh_from_origin") and data.get("discard_commits"):
+            raise ma.ValidationError(
+                "Pick one. The refresh takes what origin holds for this branch, and the "
+                "discard throws the branch away and starts from the default branch.",
+                field_name="discard_commits",
+            )
 
 
 class StageArgs(_Args):

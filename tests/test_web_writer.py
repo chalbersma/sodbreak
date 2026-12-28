@@ -692,6 +692,96 @@ class TestTheOriginRefresh:
         assert read_work(records) == before
 
 
+class TestTheCommitDiscard:
+    """The opposite move. The refresh takes what origin holds, and this throws it away.
+
+    A cycle can leave a branch worse than it found it. A half applied plan step, or three
+    commits that solve the wrong problem, sit on the branch and every later cycle builds on
+    them. So a person asks for the default branch instead.
+    """
+
+    def test_a_plain_requeue_asks_for_nothing(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The default has to be off. The discard throws every commit away."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        assert writer.requeue(ISSUE_KEY).discard_commits is False
+
+    def test_the_flag_lands_on_the_item(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        assert writer.requeue(ISSUE_KEY, discard_commits=True).discard_commits is True
+
+    def test_the_record_carries_it(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The worker reads the record rather than the return value."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        writer.requeue(ISSUE_KEY, discard_commits=True)
+        pk, sk = work_key(ISSUE_KEY)
+        found = records.get(pk, sk)
+        assert found is not None
+        assert found.data["discard_commits"] is True
+
+    def test_a_set_flag_clears_on_a_plain_retry(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A second retry with the box unchecked must not inherit the first one's answer."""
+        put_work(
+            records,
+            make_work_item(status=WorkItemStatus.FAILED, leased=False).model_copy(
+                update={"discard_commits": True}
+            ),
+        )
+        assert writer.requeue(ISSUE_KEY).discard_commits is False
+
+    def test_the_flag_reaches_the_log(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """This discards more work than any other web write, so the log records it."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        with caplog.at_level("INFO"):
+            writer.requeue(ISSUE_KEY, discard_commits=True)
+        assert any(
+            record.discard_commits is True
+            for record in caplog.records
+            if hasattr(record, "discard_commits")
+        )
+
+    def test_both_resets_together_are_refused(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        """They ask for opposite moves, so a person who ticked both has not decided."""
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        with pytest.raises(RequeueError, match="Pick one"):
+            writer.requeue(ISSUE_KEY, refresh_from_origin=True, discard_commits=True)
+
+    def test_the_refusal_writes_nothing(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+    ) -> None:
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        before = read_work(records)
+        with pytest.raises(RequeueError):
+            writer.requeue(ISSUE_KEY, refresh_from_origin=True, discard_commits=True)
+        assert read_work(records) == before
+
+
 class TestStartNow:
     """A person says the writing is finished, and the issue stops waiting.
 

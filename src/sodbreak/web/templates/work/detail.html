@@ -63,8 +63,20 @@
       {% if item.refresh_from_origin %}
         <span class="tag warn">asked for</span>
         The next cycle resets this branch onto the commit origin holds, and it discards
-        whatever the worktree holds uncommitted. The queue clears the request when that
-        cycle releases the lease.
+        whatever the worktree holds uncommitted. sodbreak clears the request as soon as the
+        reset runs.
+      {% else %}
+        none asked for
+      {% endif %}
+    </dd>
+    <dt>Commit discard</dt>
+    <dd>
+      {% if item.discard_commits %}
+        <span class="tag warn">asked for</span>
+        The next cycle resets this branch onto the default branch, so every commit the
+        branch holds goes away. That cycle then pushes with a lease, and the open pull
+        request shows the new work alone. sodbreak clears the request as soon as the reset
+        runs.
       {% else %}
         none asked for
       {% endif %}
@@ -114,6 +126,19 @@
         whatever the failed run left uncommitted. Origin holding no such branch is not an
         error, and the cycle then starts from what it has.
       </p>
+      <p class="note warn">
+        Check the discard box when this branch holds commits that are worse than nothing. A
+        half applied plan step, an abandoned refactor, or three commits that solve the wrong
+        problem all stay on the branch, and every later cycle builds on them. The discard
+        resets the branch onto the default branch, so every commit on it goes away. The next
+        push then forces, and the open pull request shows the new work alone. The force
+        carries a lease, so a commit you pushed to this branch yourself stops the push rather
+        than disappearing.
+      </p>
+      <p class="note">
+        Check one box or neither. The two ask for opposite moves, so sodbreak refuses the
+        pair rather than guessing which one you meant.
+      </p>
       <form method="post" action="{{ url_for('work.requeue', issue_key=item.key) }}">
         {{ form.hidden_tag() }}
         <p class="field">
@@ -125,6 +150,11 @@
           {{ form.refresh_from_origin() }}
           {{ form.refresh_from_origin.label }}
           <span class="meta">{{ form.refresh_from_origin.description }}</span>
+        </p>
+        <p class="field">
+          {{ form.discard_commits() }}
+          {{ form.discard_commits.label }}
+          <span class="meta">{{ form.discard_commits.description }}</span>
         </p>
         {{ form.requeue(class="button primary") }}
       </form>

@@ -36,6 +36,11 @@ The agent never pushes
     :func:`~sodbreak.forges.base.guard_branch` first. The default branch is refused by
     name. An approval prompt is a prompt. This is a boundary.
 
+    A push carries no force unless the caller asks for one, and only
+    :meth:`WorkspaceManager.discard_branch` gives a caller a reason to ask. A forced push
+    sends ``--force-with-lease`` rather than ``--force``, so a commit a person pushed after
+    the last fetch stops the push rather than disappearing.
+
 Platform code commits, so the trailers are guaranteed
     :func:`commit_message` builds the message, and :meth:`WorkspaceManager.commit` writes
     it. A model that wrote its own message would get the format right most of the time,
@@ -625,7 +630,9 @@ class WorkspaceManager:
         out, fixes what the agent could not, and pushes. The mirror fetches that commit
         into ``refs/remotes/origin/``, and nothing moves ``refs/heads/`` onto it. So the
         next cycle starts from the old commit and the pushed fix stays invisible. A later
-        push then fails as a non fast forward, because :meth:`push` carries no ``--force``.
+        push then fails as a non fast forward, because an ordinary push carries no force.
+
+        This moves the branch forward. :meth:`discard_branch` throws it away instead.
 
         The reset is hard, so it discards every uncommitted edit in the working tree. That
         is the promise rather than a side effect. The caller asked for the commit origin
@@ -656,6 +663,49 @@ class WorkspaceManager:
         run_git(["clean", "-fd"], cwd=workspace.path)
         sha = run_git(["rev-parse", "--short", "HEAD"], cwd=workspace.path)
         LOGGER.info("the branch %s now reads %s, which is what origin holds", branch, sha)
+        return sha
+
+    def discard_branch(self, workspace: Workspace) -> str:
+        """Throw the work branch away and start it again from the default branch.
+
+        This is the opposite of :meth:`refresh_branch`, and it exists for the opposite
+        case. A cycle can leave a branch worse than it found it. A half applied plan step,
+        an abandoned refactor, or three commits that solve the wrong problem all land on
+        the work branch, and every later cycle builds on them. The refresh cannot help,
+        because it moves the branch forward onto what origin holds for that same branch.
+        A person needs the branch thrown away instead.
+
+        So this resets onto :meth:`base_ref`, which is the most recent commit of the origin
+        default branch. :meth:`commits` reads ``base_ref()..HEAD``, so the branch then
+        correctly reports no commits and the next cycle starts clean.
+
+        The reset is hard, so it discards every commit on the branch and every uncommitted
+        edit in the working tree. That is the promise rather than a side effect.
+        :func:`~sodbreak.forges.base.guard_branch` runs first, so the default branch is
+        still refused by name.
+
+        The clean drops the ``-x`` for the same reason :meth:`refresh_branch` does, so the
+        harness scratch directory survives.
+
+        The next push rewinds the branch behind the commit origin holds, so it is a non
+        fast forward. See :meth:`push` and its lease.
+
+        :param workspace: The workspace holding the branch.
+        :raises ProtectedBranchError: The branch is the default branch or misses the prefix.
+        :raises GitError: git refused the reset or the clean.
+        :returns: The new short sha, which is the default branch tip.
+        """
+        branch = guard_branch(workspace.branch, self.ref)
+        self.ensure_mirror()
+        run_git(["reset", "--hard", self.base_ref()], cwd=workspace.path)
+        run_git(["clean", "-fd"], cwd=workspace.path)
+        sha = run_git(["rev-parse", "--short", "HEAD"], cwd=workspace.path)
+        LOGGER.info(
+            "the branch %s now reads %s, which is the tip of %s",
+            branch,
+            sha,
+            self.ref.default_branch,
+        )
         return sha
 
     def remove(self, workspace: Workspace) -> None:
@@ -747,24 +797,57 @@ class WorkspaceManager:
             raise GitError(f"the branch {workspace.branch} holds no commit")
         return Commit(sha=sha, subject=subject, body=body.strip("\n"))
 
-    def push(self, workspace: Workspace) -> str:
+    def _origin_sha(self, branch: str) -> str | None:
+        """Read the commit origin held for one branch when the mirror last fetched.
+
+        :param branch: The branch name.
+        :returns: The full sha, or ``None`` when origin holds no such branch.
+        """
+        ref = f"refs/remotes/origin/{branch}"
+        if not self._ref_exists(ref):
+            return None
+        return self._git("rev-parse", ref)
+
+    def push(self, workspace: Workspace, *, force: bool = False) -> str:
         """Push the work branch.
 
         This runs in platform code, not in the agent's shell, and that is the point. The
         harness lists ``git push`` among the commands it asks about, and an ask is a
         prompt rather than a boundary.
 
+        A normal push carries no force, so git refuses a non fast forward. That is the
+        right default, and every cycle except one uses it.
+
+        :meth:`discard_branch` rewinds the branch behind the commit origin holds, so the
+        push after a discard is a non fast forward and git refuses it. ``force`` covers
+        that one case, and it sends a lease rather than a bare force::
+
+            --force-with-lease=refs/heads/<branch>:<the sha origin held at the last fetch>
+
+        So the push lands only while origin still holds the commit the operator chose to
+        discard. A person who pushed a fix to that branch meanwhile wins the race, the push
+        fails, and the cycle reports the refusal rather than destroying their work.
+
+        A branch origin does not hold yet needs no lease, because the push creates it. So
+        ``force`` falls back to a plain push in that case rather than inventing a sha.
+
         :param workspace: The workspace holding the branch.
+        :param force: Send the lease, because the branch was discarded.
         :raises ProtectedBranchError: The branch is the default branch.
+        :raises GitError: git refused the push, which includes a lost lease.
         :returns: The branch that was pushed.
         """
         branch = guard_branch(workspace.branch, self.ref)
-        self._git(
-            "push",
-            "origin",
-            f"refs/heads/{branch}:refs/heads/{branch}",
-            cwd=workspace.path,
-        )
+        arguments = ["push"]
+        if force:
+            held = self._origin_sha(branch)
+            if held is None:
+                LOGGER.info("origin holds no branch %s, so this push needs no lease", branch)
+            else:
+                arguments.append(f"--force-with-lease=refs/heads/{branch}:{held}")
+                LOGGER.info("the push of %s carries a lease on %s", branch, held)
+        arguments += ["origin", f"refs/heads/{branch}:refs/heads/{branch}"]
+        self._git(*arguments, cwd=workspace.path)
         return branch
 
     def commits(self, workspace: Workspace) -> list[Commit]:

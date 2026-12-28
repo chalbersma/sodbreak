@@ -31,6 +31,7 @@ from pydantic_ai.models.test import TestModel
 
 from sodbreak.config import Settings, load_settings
 from sodbreak.forges.workspace import Workspace
+from sodbreak.jira.queue import work_record
 from sodbreak.llm.registry import ModelRegistry
 from sodbreak.loop.budget import CycleBudget
 from sodbreak.loop.engine import (
@@ -65,7 +66,14 @@ from sodbreak.models.score import (
 from sodbreak.models.usage import Usage
 from sodbreak.models.work import WorkItem
 from sodbreak.storage.base import Record, RecordKind
-from sodbreak.storage.keys import cycle_key, plan_key, project_key, stage_prefix, verdict_key
+from sodbreak.storage.keys import (
+    cycle_key,
+    plan_key,
+    project_key,
+    stage_prefix,
+    verdict_key,
+    work_key,
+)
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
 from sodbreak.targets.registry import TargetRegistry
 from test_loop_stages import FAST, PLANNER, SHAPES, make_target, make_verdict
@@ -178,6 +186,7 @@ class FakeGit:
         self.added: list[tuple[str, str]] = []
         self.removed: list[Workspace] = []
         self.refreshed: list[Workspace] = []
+        self.discarded: list[Workspace] = []
 
     def add(self, name: str, branch: str) -> Workspace:
         """Record the call and return a workspace.
@@ -197,6 +206,15 @@ class FakeGit:
         """
         self.refreshed.append(workspace)
         return "abc1234"
+
+    def discard_branch(self, workspace: Workspace) -> str:
+        """Record the discard and report the default branch tip.
+
+        :param workspace: The workspace to reset.
+        :returns: A short sha.
+        """
+        self.discarded.append(workspace)
+        return "def5678"
 
     def remove(self, workspace: Workspace) -> None:
         """Record the removal.
@@ -1531,6 +1549,90 @@ class TestTheWorkspace:
         engine.workspace_for(engine.new_cycle(work_item=item), item)
         assert git.added == [("SOD-412", "sodbreak/sod-412")]
         assert git.refreshed[0].branch == "sodbreak/sod-412"
+
+    async def test_a_plain_cycle_discards_nothing(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The discard throws every commit away, so it waits for an explicit request."""
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412")
+        cycle = engine.new_cycle(work_item=item)
+        engine.workspace_for(cycle, item)
+        assert git.discarded == []
+        assert cycle.discarded_commits is False
+
+    async def test_an_item_that_asked_gets_its_branch_discarded(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412", discard_commits=True)
+        cycle = engine.new_cycle(work_item=item)
+        workspace = engine.workspace_for(cycle, item)
+        assert git.discarded == [workspace]
+        assert git.refreshed == []
+
+    async def test_the_cycle_records_the_discard(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The push needs a lease, and the cycle is what carries that fact to the Act stage."""
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412", discard_commits=True)
+        cycle = engine.new_cycle(work_item=item)
+        engine.workspace_for(cycle, item)
+        assert cycle.discarded_commits is True
+
+    async def test_the_reset_clears_the_request(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A request that outlived its cycle would reset the branch again mid cycle."""
+        git = FakeGit(tmp_path)
+        records = MemoryRecordStore()
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412", discard_commits=True)
+        records.put(work_record(item, version=0))
+        engine = make_engine(
+            settings, registry, targets, tmp_path, git=git, records=records, runner=Script()
+        )
+        engine.workspace_for(engine.new_cycle(work_item=item), item)
+        found = records.get(*work_key("SOD-412"))
+        assert found is not None
+        assert found.data["discard_commits"] is False
+
+    async def test_a_cycle_with_no_record_store_still_resets(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """``sodbreak cycle run`` builds an engine with no store, and the reset still has to run."""
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412", discard_commits=True)
+        engine.workspace_for(engine.new_cycle(work_item=item), item)
+        assert len(git.discarded) == 1
+
+    async def test_a_resumed_turn_does_not_reset_again(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The regression test for the double reset. It covers the origin refresh too.
+
+        A blocked item keeps its lease, so the same cycle resumes and re-enters
+        :meth:`CycleEngine.workspace_for`. A second discard there would throw away the work
+        the cycle just did.
+        """
+        git = FakeGit(tmp_path)
+        records = MemoryRecordStore()
+        item = WorkItem(key="SOD-412", branch="sodbreak/sod-412", discard_commits=True)
+        records.put(work_record(item, version=0))
+        engine = make_engine(
+            settings, registry, targets, tmp_path, git=git, records=records, runner=Script()
+        )
+        cycle = (await engine.run(work_item=item)).cycle
+        assert len(git.discarded) == 1
+        found = records.get(*work_key("SOD-412"))
+        assert found is not None
+        fresh = WorkItem.model_validate(found.data)
+        await engine.continue_act(cycle, instruction="fix the lint error", work_item=fresh)
+        assert len(git.discarded) == 1
 
     async def test_the_stages_read_the_worktree_rather_than_the_root(
         self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path

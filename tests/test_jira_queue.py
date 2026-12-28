@@ -26,7 +26,7 @@ from sodbreak.config import load_settings
 from sodbreak.jira.client import JiraClient
 from sodbreak.jira.feedback import DENIAL, FeedbackChannel, answer_pattern, marker_for
 from sodbreak.jira.queries import epic_queue
-from sodbreak.jira.queue import WorkQueue, work_record, worker_id
+from sodbreak.jira.queue import WorkQueue, clear_reset_flags, work_record, worker_id
 from sodbreak.models.work import QuestionKind, QuestionStatus, WorkItemStatus
 from sodbreak.storage.base import Record, RecordKind
 from sodbreak.storage.keys import question_key, work_key
@@ -508,6 +508,18 @@ class TestMovingAnIssueAlong:
         assert done is not None
         assert done.refresh_from_origin is False
 
+    def test_a_release_clears_the_commit_discard(self, queue: WorkQueue) -> None:
+        """A standing discard would throw every later cycle's branch away as it started."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"discard_commits": True}), expected_version=version)
+        queue.claim("SOD-1")
+        done = queue.set_status("SOD-1", WorkItemStatus.FAILED, release=True)
+        assert done is not None
+        assert done.discard_commits is False
+
     def test_a_blocked_issue_keeps_the_origin_refresh(self, queue: WorkQueue) -> None:
         """The same cycle resumes, and its workspace step has not run yet."""
         queue.refresh()
@@ -558,6 +570,70 @@ class TestMovingAnIssueAlong:
         queue = WorkQueue.from_settings(settings, client=client, records=records)
         assert queue.start_delay_seconds == DELAY
         assert WorkQueue(client=client, records=records).start_delay_seconds == 0
+
+
+class TestClearingTheResetFlags:
+    """A branch reset applies to one cycle, so the flag clears the moment it runs.
+
+    The engine holds a record store and no queue, so this is a module function. It is the
+    first line of defence. :meth:`WorkQueue.set_status` clears the same two fields when the
+    lease drops, which covers a cycle that failed before it built a workspace.
+    """
+
+    def test_both_flags_clear(self, queue: WorkQueue, records: MemoryRecordStore) -> None:
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(
+            item.model_copy(update={"refresh_from_origin": True, "discard_commits": True}),
+            expected_version=version,
+        )
+        cleared = clear_reset_flags(records, "SOD-1")
+        assert cleared is not None
+        assert cleared.refresh_from_origin is False
+        assert cleared.discard_commits is False
+
+    def test_the_stored_item_carries_the_change(
+        self, queue: WorkQueue, records: MemoryRecordStore
+    ) -> None:
+        """A later read has to see it, because the resumed turn is what this guards."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"discard_commits": True}), expected_version=version)
+        clear_reset_flags(records, "SOD-1")
+        again = queue.stored("SOD-1")
+        assert again is not None
+        assert again[0].discard_commits is False
+
+    def test_an_item_with_no_flag_set_is_left_alone(
+        self, queue: WorkQueue, records: MemoryRecordStore
+    ) -> None:
+        """Writing anyway would burn a version on every cycle for nothing."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        assert clear_reset_flags(records, "SOD-1") is None
+        again = queue.stored("SOD-1")
+        assert again is not None
+        assert again[1] == held[1]
+
+    def test_an_absent_item_answers_none(self, records: MemoryRecordStore) -> None:
+        assert clear_reset_flags(records, "SOD-404") is None
+
+    def test_a_write_that_loses_answers_none(self, client: JiraClient) -> None:
+        """A lost race leaves the stored item alone, and the caller carries on."""
+        store = LosingStore()
+        queue = WorkQueue(client=client, records=store, lease_seconds=600, owner="worker-a")
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"discard_commits": True}), expected_version=version)
+        store.lose = True
+        assert clear_reset_flags(store, "SOD-1") is None
 
 
 class TestTheStartDelay:

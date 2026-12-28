@@ -315,6 +315,9 @@ class StageContext:
     :ivar concurrency: How many councils run at once.
     :ivar instruction: What a person told the Act run to do. An empty value runs the plan.
     :ivar turn: Which conversational turn this is. Zero is the ordinary cycle run.
+    :ivar force_push: Push the branch with a lease, because this cycle discarded what the
+        branch held. Every other cycle leaves this false. See
+        :meth:`~sodbreak.forges.workspace.WorkspaceManager.push`.
     """
 
     settings: Settings
@@ -337,6 +340,7 @@ class StageContext:
     concurrency: int = 4
     instruction: str = ""
     turn: int = 0
+    force_push: bool = False
 
     @property
     def dry_run(self) -> bool:
@@ -947,6 +951,11 @@ class ActStage:
         Each step needs the one before it. A run that changed nothing commits nothing and
         opens nothing, and that is a result rather than an error.
 
+        The push carries a lease when this cycle discarded what the branch held, because
+        the branch then sits behind the commit origin holds and an ordinary push is a non
+        fast forward. A lost lease raises, so a commit a person pushed meanwhile stops the
+        cycle rather than disappearing. No other cycle forces anything.
+
         :param ctx: The stage context.
         :param plan: The plan the run carried out.
         :param result: What the executor produced.
@@ -971,7 +980,7 @@ class ActStage:
         if ctx.dry_run:
             LOGGER.info("this is a dry run, so the branch stays local and no review opens")
             return {label: key for label, key in keys.items() if key}
-        ctx.git.push(ctx.workspace)
+        ctx.git.push(ctx.workspace, force=ctx.force_push)
         if ctx.forge is not None:
             ctx.state.pull_request_url = await self.pull_request_url(ctx, plan, commit.subject)
         return {label: key for label, key in keys.items() if key}

@@ -245,6 +245,37 @@ The flag applies to the next cycle alone, the same way the multiplier does. The 
 page carries an `Origin refresh` row, so a person can see a pending request before it runs.
 See [the retry](loop.md) for what `refresh_branch` does, step by step.
 
+### A retry may instead discard every commit on the branch
+
+Sometimes the branch is the problem. A half applied plan step, or three commits that solve
+the wrong problem, sit on the work branch and every later cycle builds on them. Fetching
+cannot help, because those commits are what origin holds.
+
+So the retry form carries a second checkbox, `Discard every commit on this branch`, and the
+API carries a third body value.
+
+```console
+$ curl -X POST http://127.0.0.1:8080/api/v1/work/SOD-412/requeue \
+    -H 'Content-Type: application/json' \
+    -d '{"discard_commits": true}'
+```
+
+The flag resets the work branch onto the default branch before the next cycle starts. **It
+discards every commit the branch holds, and it discards uncommitted work too.** The next push
+then forces, so the open pull request shows the new work alone. The force carries a lease, so
+a commit a person pushed to that branch stops the push rather than disappearing.
+
+The page says all of that before the post. The checkbox description names the force, and a
+warning paragraph above the form names the commits. The work detail page also carries a
+`Commit discard` row, so a second person reads a pending request before it runs.
+
+**The two reset boxes are refused together.** They ask for opposite moves. The form shows the
+refusal on both boxes and writes nothing. The API answers 422 and names `discard_commits`.
+Check one box or neither.
+
+See [the retry that throws the branch away](loop.md#a-retry-may-also-throw-the-branch-away)
+for what `discard_branch` does, step by step.
+
 ### Starting a held issue early
 
 A new issue waits `jira.start_delay_seconds` before a worker claims it, and the default is

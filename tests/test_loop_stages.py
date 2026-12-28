@@ -271,6 +271,7 @@ class FakeGit:
         self.raises = raises
         self.messages: list[str] = []
         self.pushed: list[str] = []
+        self.forced: list[bool] = []
         self.removed: list[Workspace] = []
 
     def commit(self, workspace: Workspace, message: str) -> Commit | None:
@@ -294,13 +295,15 @@ class FakeGit:
         """
         return "diff --git a/src/app.py b/src/app.py\n"
 
-    def push(self, workspace: Workspace) -> str:
-        """Record the push.
+    def push(self, workspace: Workspace, *, force: bool = False) -> str:
+        """Record the push and whether it forced.
 
         :param workspace: The workspace holding the branch.
+        :param force: Send a lease, because the cycle discarded the branch.
         :returns: The branch that was pushed.
         """
         self.pushed.append(workspace.branch)
+        self.forced.append(force)
         return workspace.branch
 
     def remove(self, workspace: Workspace) -> None:
@@ -1762,6 +1765,24 @@ class TestTheActDelivery:
         assert git.pushed == ["sodbreak/cy-1"]
         assert ctx.state.pull_request_url == "https://forge.invalid/pull/7"
         assert "https://forge.invalid/pull/7" in outcome.summary
+
+    async def test_an_ordinary_cycle_pushes_with_no_force(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """A force rewrites what origin holds, so a cycle has to earn it."""
+        git = FakeGit(self.commit())
+        await self.run(settings, registry, targets, tmp_path, git=git, forge=FakeForge())
+        assert git.forced == [False]
+
+    async def test_a_discarded_branch_pushes_with_a_lease(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """The branch now sits behind origin, so an ordinary push would be refused."""
+        git = FakeGit(self.commit())
+        await self.run(
+            settings, registry, targets, tmp_path, git=git, forge=FakeForge(), force_push=True
+        )
+        assert git.forced == [True]
 
     async def test_the_pull_request_targets_the_default_branch(
         self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path

@@ -233,6 +233,7 @@ class StoreWriter:
         by: str = "web",
         token_multiplier: float | None = None,
         refresh_from_origin: bool = False,
+        discard_commits: bool = False,
     ) -> WorkItem:
         """Return one failed issue to the queue.
 
@@ -261,16 +262,34 @@ class StoreWriter:
         commit before the next cycle starts. It discards whatever the failed run left
         uncommitted, which is the point rather than a side effect.
 
+        A retry may instead ask for the branch to go away. A cycle can leave a branch worse
+        than it found it, and every later cycle then builds on what it left.
+        :attr:`discard_commits` resets the branch onto the default branch, so the next
+        cycle starts from a clean base and its push forces with a lease.
+
+        The two flags are refused together. They ask for opposite moves, so a person who
+        set both has not decided which they want. The project holds a ``zen-refuse-ambiguity``
+        target, and this is that rule.
+
         :param issue_key: The Jira issue key.
         :param by: Who asked. It goes into the log line.
         :param token_multiplier: Scale ``budget.max_cycle_tokens`` for the next cycle.
             ``None`` and ``1.0`` both leave the configured ceiling alone.
         :param refresh_from_origin: Reset the work branch onto the commit origin holds
             before the next cycle starts. This discards uncommitted work in the worktree.
+        :param discard_commits: Reset the work branch onto the default branch before the
+            next cycle starts. This discards every commit the branch holds.
         :raises RequeueError: The store holds no such item, the status is not ``failed``,
-            the multiplier is out of range, or another writer changed the item first.
+            both reset flags are set, the multiplier is out of range, or another writer
+            changed the item first.
         :returns: The queued item.
         """
+        if refresh_from_origin and discard_commits:
+            raise RequeueError(
+                "refresh_from_origin and discard_commits ask for opposite moves. "
+                "Pick one. The refresh takes what origin holds for this branch, and the "
+                "discard throws the branch away and starts from the default branch."
+            )
         multiplier = _checked_multiplier(token_multiplier)
         pk, sk = work_key(issue_key)
         found = self.records.get(pk, sk)
@@ -285,6 +304,7 @@ class StoreWriter:
                 "lease": None,
                 "token_multiplier": multiplier,
                 "refresh_from_origin": refresh_from_origin,
+                "discard_commits": discard_commits,
                 "updated_at": dt.datetime.now(tz=dt.UTC),
             }
         )
@@ -301,6 +321,7 @@ class StoreWriter:
                 "by": by,
                 "token_multiplier": multiplier,
                 "refresh_from_origin": refresh_from_origin,
+                "discard_commits": discard_commits,
             },
         )
         return queued

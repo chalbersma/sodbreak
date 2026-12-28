@@ -829,6 +829,68 @@ class TestTheRequeueTokenMultiplier:
         schemas = get(client, "/openapi.json")["components"]["schemas"]
         assert "refresh_from_origin" in schemas["RequeueArgs"]["properties"]
 
+    def test_an_absent_body_asks_for_no_discard(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The discard throws every commit away, so no caller gets it by accident."""
+        self.fail(records)
+        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        assert response.get_json()["discard_commits"] is False
+
+    def test_the_discard_lands_on_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"discard_commits": True},
+        )
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["discard_commits"] is True
+
+    def test_the_discard_survives_a_read(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue", json={"discard_commits": True})
+        assert get(client, f"/work/{ISSUE_KEY}")["discard_commits"] is True
+
+    def test_both_resets_together_answer_422(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """They ask for opposite moves. A 422 names the field, and a 409 would not."""
+        self.fail(records)
+        response = client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"refresh_from_origin": True, "discard_commits": True},
+        )
+        assert response.status_code == 422
+        assert "Pick one" in str(response.get_json())
+
+    def test_a_refused_pair_writes_nothing(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        client.post(
+            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            json={"refresh_from_origin": True, "discard_commits": True},
+        )
+        assert get(client, f"/work/{ISSUE_KEY}")["status"] == WorkItemStatus.FAILED.value
+
+    def test_the_discard_appears_in_the_document(self, client: FlaskClient) -> None:
+        schemas = get(client, "/openapi.json")["components"]["schemas"]
+        assert "discard_commits" in schemas["RequeueArgs"]["properties"]
+
 
 class TestWorkStart:
     """A caller says the writing is finished, and the issue stops waiting.

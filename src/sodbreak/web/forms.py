@@ -92,7 +92,7 @@ class RequeueForm(FlaskForm):
     is harmless, because :meth:`~sodbreak.web.writer.StoreWriter.requeue` refuses an item
     that is not failed.
 
-    Two fields a person edits.
+    Three fields a person edits.
 
     The token multiplier
         A run that reached the cycle token ceiling stops mid plan, so a retry under the
@@ -107,6 +107,16 @@ class RequeueForm(FlaskForm):
         A person who fixed the branch by hand and pushed needs the next cycle to start
         from that commit. This box asks for it. It defaults to false, because it discards
         whatever the failed run left uncommitted in the worktree.
+
+    The commit discard
+        A cycle can leave a branch worse than it found it, and every later cycle then
+        builds on what it left. This box throws the branch away and starts the next cycle
+        from the default branch. It defaults to false, and its label warns, because it
+        discards every commit the branch holds.
+
+    :meth:`validate` refuses the two boxes together. They ask for opposite moves, so a
+    person who ticked both has not decided which they want. The writer refuses the pair
+    too, which covers the API route.
 
     ``SelectChoice`` rather than a plain tuple. wtforms 3.3 deprecated the tuple form, and
     it removes it in 3.4.
@@ -125,7 +135,31 @@ class RequeueForm(FlaskForm):
         description="Reset the work branch onto the commit origin holds. This discards "
         "uncommitted work in the worktree.",
     )
+    discard_commits = BooleanField(
+        "Discard every commit on this branch",
+        default=False,
+        description="Reset the work branch onto the default branch. The push then forces, "
+        "and the open pull request shows the new work alone.",
+    )
     requeue = SubmitField("Try this issue again")
+
+    def validate(self, extra_validators: dict[str, list[object]] | None = None) -> bool:
+        """Check the fields, then refuse the two reset boxes together.
+
+        :param extra_validators: Validators the caller added, which wtforms passes through.
+        :returns: True when the form is valid.
+        """
+        if not super().validate(extra_validators):
+            return False
+        if self.refresh_from_origin.data and self.discard_commits.data:
+            message = (
+                "Pick one. The refresh takes what origin holds for this branch, and the "
+                "discard throws the branch away and starts from the default branch."
+            )
+            self.refresh_from_origin.errors = [*self.refresh_from_origin.errors, message]
+            self.discard_commits.errors = [*self.discard_commits.errors, message]
+            return False
+        return True
 
 
 class StartNowForm(FlaskForm):

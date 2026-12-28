@@ -520,6 +520,14 @@ class CycleSchema(_Base):
     stages = ma.fields.List(ma.fields.Nested(StageRecordSchema), load_default=list)
     dry_run = ma.fields.Boolean(load_default=False)
     branch = ma.fields.String(allow_none=True, load_default=None)
+    discarded_commits = ma.fields.Boolean(
+        load_default=False,
+        metadata={
+            "description": (
+                "This cycle threw the branch away, so every push it makes needs a lease."
+            )
+        },
+    )
     pull_request_url = ma.fields.String(allow_none=True, load_default=None)
     created_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
     finished_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
@@ -614,6 +622,14 @@ class WorkItemSchema(_Base):
         metadata={
             "description": (
                 "Pull the work branch forward from origin before the next cycle starts."
+            )
+        },
+    )
+    discard_commits = ma.fields.Boolean(
+        load_default=False,
+        metadata={
+            "description": (
+                "Throw the work branch away and start the next cycle from the default branch."
             )
         },
     )

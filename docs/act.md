@@ -667,6 +667,43 @@ The gate sits outside the agent, so no prompt can talk its way past it.
 Step three is the one that matters. `git push` sits on the harness ask list, and an ask is a
 prompt rather than a boundary. Taking the push out of the agent's hands makes the gate real.
 
+### One cycle in the whole design pushes with a force
+
+`WorkspaceManager.push` carries no force by default, and almost every cycle pushes that way.
+A cycle that discarded its branch is the one exception.
+
+A discard resets the work branch onto the default branch, so the branch then sits behind the
+commit origin holds for it. An ordinary push is a non fast forward, and git refuses it. See
+[the retry that throws the branch away](loop.md#a-retry-may-also-throw-the-branch-away) for
+why a person asks for that reset.
+
+So `push` takes a `force` keyword, and the forced form sends a lease rather than a bare
+force:
+
+```
+--force-with-lease=refs/heads/<branch>:<the sha origin held when the mirror last fetched>
+```
+
+The lease is the whole safety property. The push lands only while origin still holds the
+commit the person chose to discard. A person who pushed a fix to that branch after the last
+fetch wins the race. Their push stays, this push fails, and the cycle reports the refusal.
+A bare `--force` would take their commit away with no warning.
+
+Three more facts about the force are worth stating plainly.
+
+1. **`guard_branch` still runs first.** A force cannot reach the default branch, because the
+   gate refuses the branch by name before the push builds its arguments.
+2. **Origin holding no such branch needs no lease.** `push` logs one line and sends a plain
+   push. A lease naming a ref that does not exist would refuse every first push.
+3. **The cycle carries the request, not the work item.** `CycleEngine.workspace_for` sets
+   `Cycle.discarded_commits` the moment it runs the reset, and both `CycleEngine.run` and
+   `CycleEngine.continue_act` read it into `StageContext.force_push`. A cycle that discarded
+   its branch and then blocked on a question has pushed nothing yet, so its later turn still
+   needs the lease. The field never clears for that reason.
+
+A discard opens no new pull request and renames no branch. A forced push updates the open
+pull request in place, which is what a reviewer wants.
+
 ## Two more details worth knowing
 
 **No provider executed tool is enabled.** A provider executed tool, such as a native web

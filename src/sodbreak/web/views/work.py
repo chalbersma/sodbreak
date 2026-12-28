@@ -74,10 +74,14 @@ def requeue(issue_key: str) -> Response:
     because a stale page shows the button after a worker has already claimed the item.
 
     The form may also raise the cycle token ceiling for the next attempt, and it may ask
-    for the commit origin holds. See :class:`~sodbreak.web.forms.RequeueForm` for why both
-    fields exist.
+    for one of the two branch resets. See :class:`~sodbreak.web.forms.RequeueForm` for why
+    all three fields exist.
 
-    The flash names each option that is set. A person who checked the refresh box is
+    A failed form is two different faults, so the flash names the one that happened. A
+    missing token is a stale page. Both reset boxes together is a decision the person has
+    not made, and that error reads off the discard field.
+
+    The flash names each option that is set. A person who checked either reset box is
     discarding work, so the message says so rather than leaving it to be found later.
 
     :param issue_key: The Jira issue key.
@@ -85,13 +89,21 @@ def requeue(issue_key: str) -> Response:
     """
     form = RequeueForm()
     if not form.validate_on_submit():
-        flash("that form is stale. Reload the page and try again.", "error")
+        clash = form.discard_commits.errors
+        flash(
+            clash[0] if clash else "that form is stale. Reload the page and try again.",
+            "error",
+        )
         return redirect(url_for("work.detail", issue_key=issue_key))
     multiplier = form.token_multiplier.data
     refresh = bool(form.refresh_from_origin.data)
+    discard = bool(form.discard_commits.data)
     try:
         context().writer.requeue(
-            issue_key, token_multiplier=multiplier, refresh_from_origin=refresh
+            issue_key,
+            token_multiplier=multiplier,
+            refresh_from_origin=refresh,
+            discard_commits=discard,
         )
     except RequeueError as exc:
         flash(str(exc), "error")
@@ -99,6 +111,8 @@ def requeue(issue_key: str) -> Response:
         extra = "" if not multiplier or multiplier == 1.0 else f" It gets {multiplier:g}x tokens."
         if refresh:
             extra += " It starts from the commit origin holds."
+        if discard:
+            extra += " It discards every commit on the branch and starts from the default branch."
         flash(
             f"{issue_key} is back in the queue. The worker takes it on the next poll.{extra}",
             "ok",

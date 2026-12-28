@@ -260,7 +260,7 @@ check out `sodbreak/<ticket>`, make the change, and push.
 A plain retry gets nothing from that push. The mirror fetches the commit into
 `refs/remotes/origin/`, and nothing moves `refs/heads/<branch>` onto it. So the next cycle
 starts from the commit sodbreak last wrote, and the pushed fix stays invisible. A later
-push then fails as a non fast forward, because `WorkspaceManager.push` carries no `--force`.
+push then fails as a non fast forward, because an ordinary push carries no force.
 
 `WorkItem.refresh_from_origin` carries the request to fix that. The requeue form offers a
 checkbox, and `StoreWriter.requeue` stores the answer on the item. `CycleEngine.workspace_for`
@@ -277,9 +277,63 @@ Three facts about that reset are worth stating plainly.
 3. **Origin holding no such branch is not an error.** `refresh_branch` returns `None`, logs
    one line, and the cycle starts from what it has.
 
-The flag applies to one cycle, the same way the multiplier does. `WorkQueue.set_status`
-clears it when the lease drops, so no later cycle discards its own work at the moment it
-starts.
+The flag applies to one cycle, the same way the multiplier does. The clear is described
+under [when a reset request clears](#when-a-reset-request-clears).
+
+### A retry may also throw the branch away
+
+The refresh moves the branch forward onto what origin holds for the same branch. Sometimes a
+person wants the opposite.
+
+A cycle can leave a branch worse than it found it. A half applied plan step, a refactor the
+Act stage abandoned, or three commits that solve the wrong problem all land on the work
+branch, and every later cycle builds on them. No amount of fetching helps, because the bad
+commits are what origin holds.
+
+`WorkItem.discard_commits` carries the request to start again. The requeue form offers a
+second checkbox, and `CycleEngine.workspace_for` then calls `WorkspaceManager.discard_branch`
+right after the worktree appears. That method fetches, resets the branch hard onto
+`refs/remotes/origin/<default_branch>`, and runs `git clean -fd`.
+
+Four facts about that reset are worth stating plainly.
+
+1. **Every commit on the branch goes away.** `commits()` reads `base_ref()..HEAD`, so a
+   discarded branch correctly reports no commits. An uncommitted edit goes away too, for the
+   same reason the refresh discards one.
+2. **The harness scratch directory survives.** The clean drops the `-x`, exactly as the
+   refresh does.
+3. **The next push forces.** See
+   [one cycle in the whole design pushes with a force](act.md#one-cycle-in-the-whole-design-pushes-with-a-force)
+   for the lease that makes that safe.
+4. **The open pull request stays open.** A forced push updates it in place, so it shows the
+   new work alone. The Jira issue is untouched.
+
+### The two resets are refused together
+
+They ask for opposite moves. The refresh takes what origin holds for this branch, and the
+discard throws the branch away. A person who ticks both boxes has not decided which they
+want, so sodbreak refuses the pair rather than guessing.
+
+The refusal sits in three places, because three callers reach the write. `RequeueArgs`
+answers 422 and names the field. `RequeueForm.validate` writes nothing and shows the message
+on both boxes. `StoreWriter.requeue` raises `RequeueError`, which covers any later caller.
+
+### When a reset request clears
+
+Both flags clear the moment the reset runs. `clear_reset_flags` does that, and
+`CycleEngine.workspace_for` calls it right after `discard_branch` or `refresh_branch`
+returns.
+
+Clearing there rather than at the claim is deliberate. A cycle that died before it built a
+workspace carried out no reset, so it has to keep its request.
+
+`WorkQueue.set_status` clears both flags again when the lease drops. That is the second line
+of defence, and it covers a cycle that failed before it reached a workspace.
+
+A `BLOCKED` item keeps its lease, so the same cycle resumes and re-enters
+`CycleEngine.workspace_for`. Without the clear at the reset, that resumed turn would reset
+the branch a second time, in the middle of its own cycle. For the refresh that would discard
+uncommitted work. For the discard it would throw the whole cycle away.
 
 ## One bare mirror, one worktree per issue
 

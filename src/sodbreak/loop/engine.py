@@ -42,6 +42,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from sodbreak.jira.queue import clear_reset_flags
 from sodbreak.loop.budget import CycleBudget
 from sodbreak.loop.stages import (
     CycleState,
@@ -504,6 +505,7 @@ class CycleEngine:
         state: CycleState | None = None,
         instruction: str = "",
         turn: int = 0,
+        force_push: bool = False,
     ) -> StageContext:
         """Build the context every stage reads.
 
@@ -514,6 +516,8 @@ class CycleEngine:
         :param state: What the stages hand each other. ``None`` starts empty.
         :param instruction: What a person told the Act run to do. Empty runs the plan.
         :param turn: Which conversational turn this is. Zero is an ordinary cycle run.
+        :param force_push: This cycle discarded what the branch held, so its push needs a
+            lease. Every other cycle leaves this false.
         :returns: The context.
         """
         return StageContext(
@@ -537,6 +541,7 @@ class CycleEngine:
             concurrency=self.concurrency,
             instruction=instruction,
             turn=turn,
+            force_push=force_push,
         )
 
     def budget_for(self, work_item: WorkItem | None) -> BudgetSettings:
@@ -570,14 +575,33 @@ class CycleEngine:
     def workspace_for(self, cycle: Cycle, work_item: WorkItem | None) -> Workspace | None:
         """Create or adopt the worktree this cycle works in.
 
-        A person who fixed the branch by hand and pushed may ask this cycle to start from
-        that commit, and ``WorkItem.refresh_from_origin`` carries the request. The order
-        here matters. The worktree comes first, then the reset runs inside it, because
-        ``git reset --hard`` moves the checked out branch. One path then covers both a
-        fresh worktree and an adopted one.
+        A person may ask this cycle to move the work branch before it starts, and the work
+        item carries the request. Two requests exist, and they ask for opposite moves.
 
-        The refresh applies to one cycle. :meth:`sodbreak.jira.queue.WorkQueue.set_status`
-        clears the flag when the lease drops, the same way it clears the multiplier.
+        ``refresh_from_origin``
+            A person fixed the branch by hand and pushed. The branch moves forward onto
+            that commit.
+
+        ``discard_commits``
+            A cycle left the branch worse than it found it. The branch resets onto the
+            default branch, and every commit on it goes away.
+
+        The order here matters. The worktree comes first, then the reset runs inside it,
+        because ``git reset --hard`` moves the checked out branch. One path then covers
+        both a fresh worktree and an adopted one.
+
+        Each request applies to one cycle, so this clears both flags the moment the reset
+        runs. Without that, an item that blocks on a question and then gets an answer would
+        re-enter this method in the middle of its own cycle and reset a second time. For a
+        refresh that discards uncommitted work. For a discard it would throw the whole
+        cycle away and leave the branch at the default branch.
+        :meth:`sodbreak.jira.queue.WorkQueue.set_status` still clears both on release, for
+        a cycle that failed before it reached a workspace.
+
+        A discard sets ``Cycle.discarded_commits``, and that one stays set. The branch now
+        sits behind the commit origin holds, so every push this cycle makes needs a lease
+        until one of them lands. A cycle that blocks on a question before it ever pushed
+        would otherwise have its turn refused by git.
 
         :param cycle: The cycle being run.
         :param work_item: The Jira issue, when one supplied the work.
@@ -590,9 +614,18 @@ class CycleEngine:
         name = cycle.id if work_item is None else work_item.key
         branch = cycle.branch or f"{self.settings.forge.branch_prefix}{cycle.id}"
         workspace = self.git.add(name, branch)
-        if work_item is not None and work_item.refresh_from_origin:
+        if work_item is None:
+            return workspace
+        asked = work_item.discard_commits or work_item.refresh_from_origin
+        if work_item.discard_commits:
+            LOGGER.info("work item %s asked to discard every commit on %s", name, branch)
+            self.git.discard_branch(workspace)
+            cycle.discarded_commits = True
+        elif work_item.refresh_from_origin:
             LOGGER.info("work item %s asked for the commit origin holds on %s", name, branch)
             self.git.refresh_branch(workspace)
+        if asked and self.records is not None:
+            clear_reset_flags(self.records, work_item.key)
         return workspace
 
     def rehydrate(self, ctx: StageContext) -> None:
@@ -645,7 +678,13 @@ class CycleEngine:
             cycle = self.new_cycle(work_item=work_item, dry_run=dry_run)
         budget = CycleBudget.from_cycle(cycle, self.budget_for(work_item))
         workspace = self.workspace_for(cycle, work_item)
-        ctx = self.context(cycle, budget, work_item=work_item, workspace=workspace)
+        ctx = self.context(
+            cycle,
+            budget,
+            work_item=work_item,
+            workspace=workspace,
+            force_push=cycle.discarded_commits,
+        )
         self.rehydrate(ctx)
 
         cycle.status = CycleStatus.RUNNING
@@ -696,6 +735,8 @@ class CycleEngine:
         5. It leaves the worktree alone. A person who talks once usually talks twice, and a
            removed worktree would end the conversation.
         6. It does not change the cycle status. See :meth:`_finish_turn`.
+        7. It pushes with a lease when the cycle discarded the branch, because a cycle that
+           blocked before it ever pushed still sits behind the commit origin holds.
 
         The dollar ceiling still holds, and so does the turn token ceiling. A turn with
         nothing left is refused, and the stage record names the ceiling that stopped it.
@@ -717,6 +758,7 @@ class CycleEngine:
             workspace=workspace,
             instruction=instruction,
             turn=next_turn(cycle),
+            force_push=cycle.discarded_commits,
         )
         self.rehydrate(ctx)
 

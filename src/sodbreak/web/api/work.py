@@ -103,6 +103,15 @@ class WorkRequeue(MethodView):
         the pushed commit, which discards whatever the failed run left uncommitted. It
         applies to the next cycle alone, the same way the multiplier does.
 
+        The body may instead carry ``discard_commits``. A cycle can leave a branch worse
+        than it found it, and every later cycle then builds on what it left. This flag
+        throws the branch away and starts the next cycle from the default branch, and that
+        cycle pushes with a lease. **It discards every commit the branch holds.** It
+        applies to the next cycle alone as well.
+
+        The two flags are refused together, because they ask for opposite moves.
+        :class:`~sodbreak.web.api.args.RequeueArgs` answers 422 and names both.
+
         A missing item answers 404. An item that is not failed answers 409, because the
         request names a real item and asks for a change the item cannot take. A lost race
         answers 409 too, for the same reason.
@@ -120,6 +129,7 @@ class WorkRequeue(MethodView):
                 by="api",
                 token_multiplier=args.get("token_multiplier"),
                 refresh_from_origin=bool(args.get("refresh_from_origin", False)),
+                discard_commits=bool(args.get("discard_commits", False)),
             )
         except RequeueError as exc:
             abort(409, message=str(exc))

@@ -53,6 +53,12 @@
         worktree both reset onto the pushed commit, which discards whatever this run left
         uncommitted.
       </p>
+      <p class="note warn">
+        Check the discard box when this branch holds commits that are worse than nothing.
+        The branch resets onto the default branch, so every commit on it goes away. The next
+        push forces with a lease, and the open pull request shows the new work alone. Check
+        one box or neither, because the two ask for opposite moves.
+      </p>
       <form method="post" action="{{ url_for('work.requeue', issue_key=cycle.work_item_key) }}">
         {{ form.hidden_tag() }}
         <p class="field">
@@ -64,6 +70,11 @@
           {{ form.refresh_from_origin() }}
           {{ form.refresh_from_origin.label }}
           <span class="meta">{{ form.refresh_from_origin.description }}</span>
+        </p>
+        <p class="field">
+          {{ form.discard_commits() }}
+          {{ form.discard_commits.label }}
+          <span class="meta">{{ form.discard_commits.description }}</span>
         </p>
         {{ form.requeue(class="button primary") }}
       </form>

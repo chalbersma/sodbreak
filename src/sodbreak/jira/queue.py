@@ -40,7 +40,11 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.jira.client import JiraClient
     from sodbreak.storage.base import RecordStore
 
-__all__ = ["WorkQueue", "work_record", "worker_id"]
+__all__ = ["RESET_FLAGS", "WorkQueue", "clear_reset_flags", "work_record", "worker_id"]
+
+#: The fields that ask one cycle to move the work branch before it starts. Each one applies
+#: to one cycle, so each one clears as soon as the move runs.
+RESET_FLAGS = ("refresh_from_origin", "discard_commits")
 
 
 def work_record(item: WorkItem, *, version: int) -> Record:
@@ -70,6 +74,40 @@ def work_record(item: WorkItem, *, version: int) -> Record:
         status=item.status.value,
         version=version,
     )
+
+
+def clear_reset_flags(records: RecordStore, issue_key: str) -> WorkItem | None:
+    """Clear both branch reset flags on one stored work item.
+
+    The engine calls this the moment it carries out the reset, which is what keeps the
+    request to one cycle. :meth:`WorkQueue.set_status` clears the same two fields when the
+    lease drops, as a second line of defence for a cycle that never reached a workspace.
+
+    Clearing at the reset rather than at the claim is deliberate. A cycle that died before
+    it built a workspace carried out no reset, so it has to keep the request.
+
+    This is a module function rather than a method, because the engine holds a record store
+    and no queue. It is a read, a copy, and a conditional write, so a lost race leaves the
+    stored item alone and this returns ``None``.
+
+    :param records: The record store.
+    :param issue_key: The Jira issue key.
+    :returns: The item with both flags clear, or ``None`` when the store holds no such item,
+        the flags were already clear, or another writer got there first.
+    """
+    pk, sk = work_key(issue_key)
+    record = records.get(pk, sk)
+    if record is None:
+        return None
+    item = WorkItem.model_validate(record.data)
+    if not any(getattr(item, flag) for flag in RESET_FLAGS):
+        return None
+    cleared = item.model_copy(update=dict.fromkeys(RESET_FLAGS, False) | {"updated_at": _now()})
+    if not records.put_if_unchanged(
+        work_record(cleared, version=record.version + 1), record.version
+    ):
+        return None
+    return cleared
 
 
 def worker_id() -> str:
@@ -298,13 +336,19 @@ class WorkQueue:
         set would raise the ceiling for every later cycle, which is a standing spend rise
         that nobody asked for.
 
-        A released item loses its origin refresh for the same reason. That flag discards
-        the worktree and resets the branch to the commit origin holds. A person asked for
-        that once, for one attempt. Leaving it set would discard every later cycle's work
-        at the moment it started.
+        A released item loses both branch reset flags for the same reason. Each one moves
+        the work branch before the cycle starts, and the origin discard throws every commit
+        on the branch away. A person asked for that once, for one attempt. Leaving either
+        set would move the branch again at the moment a later cycle started.
 
-        A blocked item keeps both, because it keeps its lease. The same cycle resumes after
-        a person answers, and it needs the ceiling it started with.
+        This is the second line of defence rather than the first.
+        :func:`clear_reset_flags` clears both the moment the reset runs, so an item that
+        reached a workspace comes here with both already false. This covers a cycle that
+        failed before it built one.
+
+        A blocked item keeps its ceiling, because it keeps its lease. The same cycle
+        resumes after a person answers, and it needs the ceiling it started with. It keeps
+        no reset flag, because :func:`clear_reset_flags` already cleared both.
 
         :param issue_key: The Jira issue key.
         :param status: The new status.
@@ -321,7 +365,7 @@ class WorkQueue:
         if release:
             changes["lease"] = None
             changes["token_multiplier"] = None
-            changes["refresh_from_origin"] = False
+            changes.update(dict.fromkeys(RESET_FLAGS, False))
         if cycle_id is not None and cycle_id not in item.cycle_ids:
             changes["cycle_ids"] = [*item.cycle_ids, cycle_id]
         updated = item.model_copy(update=changes)

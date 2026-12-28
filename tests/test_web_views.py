@@ -1477,6 +1477,128 @@ class TestTheOriginRefreshField:
         assert "none asked for" in page(client, f"/work/{ISSUE_KEY}")
 
 
+class TestTheCommitDiscardBox:
+    """The second retry box. It throws the branch away rather than moving it forward.
+
+    A reader has to be able to tell the two apart before the post. So the page says what
+    each one does, and sodbreak refuses the pair rather than guessing.
+    """
+
+    def fail(self, records: MemoryRecordStore) -> None:
+        """Put one failed item in the store, so the retry form renders.
+
+        :param records: The record store.
+        """
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+
+    def test_the_failed_item_page_offers_the_box(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        assert "discard_commits" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_the_failed_cycle_page_offers_it_too(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        put_cycle(records, make_cycle(status=CycleStatus.FAILED))
+        assert "discard_commits" in page(client, f"/cycles/{CYCLE_ID}")
+
+    def test_the_page_warns_that_the_push_forces(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A force is a boundary rather than a detail, so a person reads it first."""
+        self.fail(records)
+        assert "push then forces" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_an_unchecked_box_asks_for_nothing(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        self.fail(records)
+        client.post(f"/work/{ISSUE_KEY}/requeue", data={"requeue": "Try again"})
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.discard_commits is False
+
+    def test_a_checked_box_reaches_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "discard_commits": "y"},
+        )
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.discard_commits is True
+
+    def test_the_flash_names_the_discard(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "discard_commits": "y"},
+        )
+        assert "discards every commit on the branch" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_both_boxes_together_are_refused(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "refresh_from_origin": "y", "discard_commits": "y"},
+        )
+        assert "Pick one" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_refused_pair_writes_nothing(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """A refusal that half applied would be worse than either box on its own."""
+        self.fail(records)
+        client.post(
+            f"/work/{ISSUE_KEY}/requeue",
+            data={"requeue": "Try again", "refresh_from_origin": "y", "discard_commits": "y"},
+        )
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.status is WorkItemStatus.FAILED
+        assert item.discard_commits is False
+        assert item.refresh_from_origin is False
+
+    def test_a_pending_discard_reads_on_the_item_page(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A second person must see that the next cycle already throws the branch away."""
+        put_work(records, make_work_item().model_copy(update={"discard_commits": True}))
+        assert "resets this branch onto the default branch" in page(client, f"/work/{ISSUE_KEY}")
+
+
 class TestAnotherTurn:
     """Cover the form that asks one cycle for another Act turn.
 

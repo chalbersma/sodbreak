@@ -285,6 +285,21 @@ later reader does not read it as an oversight.
   `make lint`, `make test`, and `make docs` still gate every change. The shape this probably
   wants: render the guidance for every passing target a step touches, as a "do not regress"
   section rather than a work list.
+- Reach the two branch resets from a terminal. The plan for the commit discard named a
+  `sodbreak work requeue --discard-commits` flag, and `sodbreak work` carries no requeue
+  action at all. `refresh_from_origin` reaches no terminal either, so both flags are web
+  only today. The shape this probably wants: a `requeue` action beside `start`, taking
+  `--tokens`, `--refresh-from-origin`, and `--discard-commits`, calling `StoreWriter.requeue`
+  so the one refusal rule covers every caller.
+- Refetch once when a forced push loses its lease. `WorkspaceManager.push` builds the lease
+  from the sha the mirror held at the last fetch. A mirror that fetched minutes ago can carry
+  a stale sha, so a push that nobody raced still fails. The refusal is the safe answer and it
+  reads as a failure a person has to diagnose. The shape this probably wants: fetch, compare
+  the sha, and fail only when it moved.
+- Note that `Cycle.discarded_commits` never clears. A cycle that discarded its branch and
+  then blocked on a question has pushed nothing yet, so its later turn still needs the lease.
+  Leaving the field set for the cycle's whole life is safe, because a lease that matches
+  behaves like an ordinary push and still refuses a genuinely lost race.
 
 ## The web UI and the API
 

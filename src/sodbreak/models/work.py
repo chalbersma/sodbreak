@@ -201,6 +201,10 @@ class WorkItem(BaseModel):
         default=False,
         description="Pull the work branch forward from origin before the next cycle starts.",
     )
+    discard_commits: bool = Field(
+        default=False,
+        description="Throw the work branch away and start the next cycle from the default branch.",
+    )
     updated_at: datetime | None = None
 
     def is_claimable(self, now: datetime) -> bool:

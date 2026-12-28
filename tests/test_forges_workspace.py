@@ -498,6 +498,76 @@ class TestRefreshingFromOrigin:
 
 
 @requires_git
+class TestDiscardingTheBranch:
+    """A cycle can leave a branch worse than it found it, and a person wants it gone.
+
+    This is the opposite move to the refresh. The refresh takes what origin holds for the
+    same branch. The discard takes the default branch, so every commit on the work branch
+    goes away.
+    """
+
+    def test_the_branch_reads_the_default_branch_tip(self, manager: WorkspaceManager) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "bad.txt", "wrong\n", "feat: the wrong thing")
+        tip = git("rev-parse", "--short", "refs/remotes/origin/main", cwd=workspace.path)
+        assert manager.discard_branch(workspace) == tip
+
+    def test_every_commit_on_the_branch_goes_away(self, manager: WorkspaceManager) -> None:
+        """``commits`` reads ``base_ref()..HEAD``, so a discarded branch reports nothing."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "one.txt", "1\n", "feat: one")
+        commit_file(workspace.path, "two.txt", "2\n", "feat: two")
+        manager.discard_branch(workspace)
+        assert manager.commits(workspace) == []
+        assert not (workspace.path / "one.txt").exists()
+        assert not (workspace.path / "two.txt").exists()
+
+    def test_an_uncommitted_edit_goes_away(self, manager: WorkspaceManager) -> None:
+        """The hard reset is the promise rather than a side effect."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        (workspace.path / "README.md").write_text("# edited\n", encoding="utf-8")
+        manager.discard_branch(workspace)
+        assert (workspace.path / "README.md").read_text(encoding="utf-8") == "# upstream\n"
+
+    def test_an_untracked_file_goes_away(self, manager: WorkspaceManager) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        (workspace.path / "scratch.txt").write_text("left over\n", encoding="utf-8")
+        manager.discard_branch(workspace)
+        assert not (workspace.path / "scratch.txt").exists()
+
+    def test_the_harness_scratch_directory_survives(self, manager: WorkspaceManager) -> None:
+        """The clean carries no ``-x``, so an excluded path stays. Same reason as the refresh."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        scratch = workspace.path / SCRATCH_DIR.rstrip("/")
+        scratch.mkdir()
+        (scratch / "state.json").write_text("{}\n", encoding="utf-8")
+        manager.discard_branch(workspace)
+        assert (scratch / "state.json").exists()
+
+    def test_a_commit_a_person_pushed_to_the_default_branch_arrives(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """The reset runs after the fetch, so the base is the most recent commit."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file(upstream, "later.txt", "later\n", "feat: later on main")
+        manager.discard_branch(workspace)
+        assert (workspace.path / "later.txt").read_text(encoding="utf-8") == "later\n"
+
+    def test_the_default_branch_is_refused(self, manager: WorkspaceManager) -> None:
+        """Resetting the default branch is exactly what the gate exists to stop."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        with pytest.raises(ProtectedBranchError, match="default branch"):
+            manager.discard_branch(Workspace(path=workspace.path, branch="main", name="SOD-1"))
+
+    def test_a_branch_without_the_prefix_is_refused(self, manager: WorkspaceManager) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        with pytest.raises(ProtectedBranchError, match="prefix"):
+            manager.discard_branch(
+                Workspace(path=workspace.path, branch="feature/whatever", name="SOD-1")
+            )
+
+
+@requires_git
 class TestReadingTheWork:
     """The cycle record needs the commits, the diff, and the changed files."""
 
@@ -867,6 +937,85 @@ class TestThePushGate:
         commit_file_in(workspace.path, "new.py", "x = 1\n", "feat: add a file")
         manager.push(workspace)
         assert git("rev-parse", "refs/heads/main", cwd=upstream) == before
+
+
+@requires_git
+class TestTheForcedPush:
+    """A discarded branch sits behind origin, so the push needs a lease.
+
+    The lease is the whole safety property. A person who pushed a fix to the work branch
+    after the mirror last fetched wins the race, and the push fails rather than taking
+    their commit away.
+    """
+
+    def test_an_ordinary_push_refuses_the_rewind(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """This is why the force exists. Without it the feature does not work."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "bad.py", "x = 1\n", "feat: the wrong thing")
+        manager.push(workspace)
+        manager.discard_branch(workspace)
+        with pytest.raises(GitError):
+            manager.push(workspace)
+        assert git("rev-parse", "--verify", "refs/heads/sodbreak/sod-1", cwd=upstream)
+
+    def test_the_forced_push_lands_the_rewind(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "bad.py", "x = 1\n", "feat: the wrong thing")
+        manager.push(workspace)
+        manager.discard_branch(workspace)
+        assert manager.push(workspace, force=True) == "sodbreak/sod-1"
+        assert git("rev-parse", "refs/heads/sodbreak/sod-1", cwd=upstream) == git(
+            "rev-parse", "refs/heads/main", cwd=upstream
+        )
+
+    def test_the_lease_names_the_commit_origin_held(
+        self, manager: WorkspaceManager, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "bad.py", "x = 1\n", "feat: the wrong thing")
+        held = git("rev-parse", "HEAD", cwd=workspace.path)
+        manager.push(workspace)
+        manager.discard_branch(workspace)
+        with caplog.at_level("INFO"):
+            manager.push(workspace, force=True)
+        assert f"carries a lease on {held}" in caplog.text
+
+    def test_a_commit_pushed_after_the_fetch_stops_the_push(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """The check that protects a person's own pushed fix."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "bad.py", "x = 1\n", "feat: the wrong thing")
+        manager.push(workspace)
+        manager.discard_branch(workspace)
+        saved = push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        with pytest.raises(GitError):
+            manager.push(workspace, force=True)
+        assert git("rev-parse", "--short", "refs/heads/sodbreak/sod-1", cwd=upstream) == saved
+
+    def test_a_branch_origin_never_saw_needs_no_lease(
+        self, manager: WorkspaceManager, upstream: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A lease on a branch that does not exist would refuse every first push."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "new.py", "x = 1\n", "feat: add a file")
+        with caplog.at_level("INFO"):
+            assert manager.push(workspace, force=True) == "sodbreak/sod-1"
+        assert "needs no lease" in caplog.text
+        assert git("rev-parse", "--verify", "refs/heads/sodbreak/sod-1", cwd=upstream)
+
+    def test_the_default_branch_is_refused_before_any_lease(
+        self, manager: WorkspaceManager
+    ) -> None:
+        """The gate runs first, so a force cannot reach the default branch."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        hijacked = Workspace(path=workspace.path, branch="main", name="SOD-1")
+        with pytest.raises(ProtectedBranchError, match="default branch"):
+            manager.push(hijacked, force=True)
 
 
 @requires_git

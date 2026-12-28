@@ -281,6 +281,10 @@ class Cycle(BaseModel):
         description="Run every stage but open no pull request and push no branch.",
     )
     branch: str | None = None
+    discarded_commits: bool = Field(
+        default=False,
+        description="This cycle threw the branch away, so every push it makes needs a lease.",
+    )
     pull_request_url: str | None = None
     created_at: datetime | None = None
     finished_at: datetime | None = None
