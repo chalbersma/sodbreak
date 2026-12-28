@@ -62,10 +62,17 @@ FROM debian:trixie-slim AS tools
 # little, and splitting the apt layer per target would cost a second base image.
 #
 # ca-certificates lets mise verify a download, and lets every later stage reach an HTTPS API.
+#
+# fonts-dejavu-core is what draws the Gantt chart. merman measures text with a real font when
+# it writes a PNG, and it discovers a system font by default. A slim Debian image holds no
+# font at all, so merman exits 3 with "selected font sources contain no usable font faces"
+# and the weekly Jira comment posts with no chart. The package weighs about 1.5 MB and needs
+# no flag in `sodbreak.mermaid.render`, because the default discovery reads /usr/share/fonts.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update \
-    && apt-get install -y --no-install-recommends git make ca-certificates \
+    && apt-get install -y --no-install-recommends \
+        git make ca-certificates fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 # `/opt/bin` holds a symlink per installed executable, and `mise/shims` stays off PATH.

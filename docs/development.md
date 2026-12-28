@@ -275,6 +275,13 @@ through `sodbreak.mermaid`. The worker image installs `mise.toml` alone, so a do
 would leave the worker with no renderer. Both callers find the binary through
 `sodbreak.mermaid.find_merman`.
 
+merman needs a font, and a slim container image holds none. merman measures text with a real
+font when it writes a PNG, and it discovers a system font by default. A laptop supplies one
+already. A `debian:trixie-slim` image holds no font at all, so merman exits 3 with `selected
+font sources contain no usable font faces`. So `docker/Dockerfile` installs
+`fonts-dejavu-core` beside git and make. Without it the worker still runs, and the weekly
+Jira comment posts its prose with no chart.
+
 PlantUML renders through the jar that `mise.docs.toml` installs. A PlantUML class or component
 diagram needs graphviz, which mise does not package. So the diagrams here are Mermaid plus
 PlantUML sequence diagrams, and the build needs no graphviz. Install graphviz with `brew` or
