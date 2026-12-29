@@ -10,6 +10,7 @@ Partition key          Sort key                       Holds
 ``PROJECT#<id>``       ``META``                       The project and its maturity
 ``PROJECT#<id>``       ``TARGET#<target_id>``         One target's state and last score
 ``PROJECT#<id>``       ``TICKET#<target_id>``         One framework issue, drafted or filed
+``PROJECT#<id>``       ``SCORE#<target_id>``          One score a person asked for
 ``CYCLE#<cycle_id>``   ``META``                       The cycle record
 ``CYCLE#<cycle_id>``   ``STAGE#<n>#<stage>``          One stage record
 ``CYCLE#<cycle_id>``   ``VERDICT#<target_id>``        One verdict
@@ -42,6 +43,7 @@ prefix query returns one round.
 from __future__ import annotations
 
 __all__ = [
+    "EVERY_TARGET",
     "META",
     "SEPARATOR",
     "WORKER_PARTITION",
@@ -61,6 +63,9 @@ __all__ = [
     "project_key",
     "question_key",
     "question_prefix",
+    "report_blob_key",
+    "score_request_key",
+    "score_request_prefix",
     "scorecard_blob_key",
     "stage_key",
     "stage_prefix",
@@ -86,6 +91,14 @@ META = "META"
 #: The one partition every worker heartbeat shares. A reader needs this by itself, because
 #: it reads every worker rather than one.
 WORKER_PARTITION = "WORKER"
+
+#: The target id that stands for the whole registry, in a score request.
+#:
+#: A sweep and one target are the same record kind, so one queue and one claim path serve
+#: both. The value is upper case and a target id is not, so it collides with nothing the
+#: registry can load. :data:`~sodbreak.models.target.TARGET_ID_PATTERN` is what guarantees
+#: that.
+EVERY_TARGET = "ALL"
 
 
 def project_key(project_id: str) -> tuple[str, str]:
@@ -131,6 +144,36 @@ def ticket_prefix() -> str:
     :returns: The prefix a query passes as ``sk_prefix``.
     """
     return f"TICKET{SEPARATOR}"
+
+
+def score_request_key(project_id: str, target_id: str = EVERY_TARGET) -> tuple[str, str]:
+    """Return the key of one score a person asked for.
+
+    The request sits in the project partition beside the target state it will overwrite. So
+    one query returns the project, every target's state, every framework ticket, and every
+    score still waiting, with no second call.
+
+    The target id is the whole sort key suffix, so one target holds one request at a time. A
+    person who presses the button twice overwrites their own ask rather than queueing two
+    council runs against one tree. :data:`EVERY_TARGET` is the sweep, and it occupies one
+    slot of its own for the same reason.
+
+    :param project_id: The project id.
+    :param target_id: The target to score, or :data:`EVERY_TARGET` for the whole registry.
+    :returns: The partition key and the sort key.
+    """
+    return f"PROJECT{SEPARATOR}{project_id}", f"SCORE{SEPARATOR}{target_id}"
+
+
+def score_request_prefix() -> str:
+    """Return the sort key prefix that selects score requests.
+
+    ``SCORE`` and ``SCORECARD`` would collide, and no sort key carries the second one. The
+    scorecards live in the blob store. See :func:`scorecard_blob_key`.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"SCORE{SEPARATOR}"
 
 
 def cycle_key(cycle_id: str) -> tuple[str, str]:
@@ -429,3 +472,20 @@ def diff_blob_key(cycle_id: str, step_id: str) -> str:
     :returns: The object key.
     """
     return f"diffs/{cycle_id}/{step_id}.patch"
+
+
+def report_blob_key(issue_key: str, run_id: str) -> str:
+    """Return the blob key of one ``sb:report`` planning report.
+
+    The issue key leads rather than the run id, so every report one issue produced sits in
+    one prefix. A planning issue gets re-run, and a person comparing two reports wants both
+    under one listing.
+
+    This is the one blob key an issue owns rather than a cycle. A planning errand runs no
+    cycle, so there is no cycle id to key it under. See :mod:`sodbreak.loop.errands`.
+
+    :param issue_key: The Jira issue key.
+    :param run_id: The errand run id.
+    :returns: The object key.
+    """
+    return f"reports/{issue_key}/{run_id}.md"

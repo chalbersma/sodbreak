@@ -215,6 +215,38 @@ issue, because the board rejects it and the reason reaches nobody. Read
 target page always files, whatever the window says, so a person is informed rather than
 blocked.
 
+:::{admonition} A container only forwards the names `compose.yaml` lists
+:class: warning
+
+`SODBREAK_JIRA_AUTO_FILE_FRAMEWORK` resolves on the host and does nothing in a container
+until the service's `environment` block names it. The worker then reads the mounted TOML file
+instead, and the log says `0 filed` with no reason given. `tests/test_compose.py` enforces the
+list for both services. Check the container itself before you doubt the setting.
+
+```console
+$ docker compose exec worker env | grep SODBREAK_JIRA_AUTO_FILE
+```
+:::
+
+### The issues a planning run files
+
+An issue labelled `sb:ticket` researches a topic and then files one Jira issue per decision.
+Each child carries a `sbplan:<source-key>` label and a link back to its source. See
+[Jira](jira.md#how-a-planning-run-files-its-children).
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `jira.max_planning_issues` | `10` | How many issues one planning run may file, at most. |
+| `jira.causes_link_type` | `Causes` | The Jira link type that joins a child to its source. |
+
+`max_planning_issues` exists for the reason `max_framework_issues` exists. The prompt states
+the ceiling, so a run normally stays under it. A run that asked for forty issues anyway files
+the first ten and records a note saying the rest were dropped.
+
+No link type name is universal. Jira ships `Problem/Incident` on some sites and `Causes` on
+others, and an administrator renames either one. A refused link leaves the child issue filed,
+so a wrong name here costs a link rather than the work.
+
 ### What to put in `jira.start_delay_seconds`
 
 How long a new issue waits before a worker takes it. The default is `21600`, which is six

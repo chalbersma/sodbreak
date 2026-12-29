@@ -613,9 +613,22 @@ class WorkItemSchema(_Base):
         load_default=None,
         metadata={"description": "The token ceiling scale the next cycle runs under."},
     )
+    in_active_sprint = ma.fields.Boolean(
+        load_default=False,
+        metadata={"description": "Jira reports the issue in an open sprint."},
+    )
     skip_start_delay = ma.fields.Boolean(
         load_default=False,
         metadata={"description": "A person asked to start this issue before the delay elapsed."},
+    )
+    skip_wait_label = ma.fields.Boolean(
+        load_default=False,
+        metadata={
+            "description": (
+                "A person released this issue for one run, despite its sb:wait label. The "
+                "release clears when the lease drops, so the label holds the next run."
+            )
+        },
     )
     refresh_from_origin = ma.fields.Boolean(
         load_default=False,
@@ -632,6 +645,21 @@ class WorkItemSchema(_Base):
                 "Throw the work branch away and start the next cycle from the default branch."
             )
         },
+    )
+    report_key = ma.fields.String(
+        load_default="",
+        metadata={
+            "description": (
+                "The blob key of the markdown an sb:report errand wrote. Empty means none. "
+                "The report itself is not in this payload, because it is model written text "
+                "of unbounded length."
+            )
+        },
+    )
+    filed_keys = ma.fields.List(
+        ma.fields.String(),
+        load_default=list,
+        metadata={"description": "The Jira issues an sb:ticket errand filed, in file order."},
     )
     updated_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
 

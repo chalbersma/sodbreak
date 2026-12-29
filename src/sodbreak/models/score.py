@@ -36,6 +36,8 @@ __all__ = [
     "MaturityMove",
     "MaturityProposal",
     "ProjectState",
+    "ScoreRequest",
+    "ScoreRequestStatus",
     "Scorecard",
     "TargetScore",
     "level_to_score",
@@ -300,3 +302,59 @@ class ProjectState(BaseModel):
         description="The open proposal. A cycle that no longer qualifies withdraws it.",
     )
     updated_at: datetime | None = None
+
+
+class ScoreRequestStatus(enum.StrEnum):
+    """How one requested score stands."""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+
+
+class ScoreRequest(BaseModel):
+    """A score a person asked for, and whether a worker has run it.
+
+    A council run takes minutes and a web request answers in milliseconds, so the web
+    process writes one of these and a worker runs it on its next idle poll. That is the same
+    route :class:`~sodbreak.models.cycle.Continuation` takes, for the same reason.
+
+    The targets page is where a person asks. A cycle scores on its own schedule, and a
+    person who changed something, or who raised the maturity goal, wants the answer now
+    rather than after the next cycle.
+
+    :attr:`target_id` carries :data:`~sodbreak.storage.keys.EVERY_TARGET` for a sweep of the
+    whole registry. One model and one queue serve both, because the claim and the failure
+    path are identical and the only difference is how many councils run.
+    """
+
+    project_id: str = Field(min_length=1)
+    target_id: str = Field(
+        min_length=1,
+        description="The target to score, or ALL for every active target.",
+    )
+    status: ScoreRequestStatus = ScoreRequestStatus.QUEUED
+    asked_by: str = Field(default="web", description="Who asked. It goes into the log line.")
+    scored: int = Field(
+        default=0,
+        ge=0,
+        description="How many targets the run scored. Zero means none yet.",
+    )
+    error: str | None = Field(default=None, description="Why the run failed, when it did.")
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def is_waiting(self) -> bool:
+        """Report whether a worker has yet to claim this score.
+
+        :returns: True while the request sits in the queue.
+        """
+        return self.status is ScoreRequestStatus.QUEUED
+
+    def is_finished(self) -> bool:
+        """Report whether the request needs no more work.
+
+        :returns: True when the run is done or failed.
+        """
+        return self.status in (ScoreRequestStatus.DONE, ScoreRequestStatus.FAILED)

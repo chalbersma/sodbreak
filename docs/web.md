@@ -138,9 +138,9 @@ and Jinja escapes the result as ordinary text. No template on the transcript pag
 
 The API serves no twin of this page. `possible_todo.md` records it.
 
-## Six writes a person makes
+## Nine writes a person makes
 
-The loop and the worker own almost every write to the store. Six decisions belong to a
+The loop and the worker own almost every write to the store. Nine decisions belong to a
 person, and the loop cannot make any of them.
 
 A maturity change
@@ -172,7 +172,23 @@ A requested Jira issue
   that asks for it. This is the one write that reaches outside the project. See the section
   below.
 
-Three of the six arrive as a form post alone. A form carries a CSRF token, a token belongs
+A release from `sb:wait`
+: A `sb:wait` label holds an issue out of the queue. The work detail page carries a button
+  that releases it for one run. The label stays on the issue, so the next cycle waits again.
+  See [holding an issue back](jira.md#holding-an-issue-back-with-sbwait).
+
+A requested score
+: A council run costs money and minutes, so the loop scores on its own schedule.
+  `/targets/` asks for a sweep of every active target, and `/targets/<target-id>` asks for
+  one. The worker claims the request on its next idle poll, and the groom that follows files
+  for anything that now fails.
+
+A maturity goal
+: The project maturity decides which targets are active at all. `/targets/` carries a select
+  from 1 to 10 that writes it. The promotion rule in the engine still moves this number on
+  its own, so a person sets the goal and the rule walks it.
+
+Six of the nine arrive as a form post alone. A form carries a CSRF token, a token belongs
 to a session, and a session belongs to a browser. The API has no way to carry one. A `POST`
 to any read endpoint answers 405.
 
@@ -431,6 +447,38 @@ answers 409, because a person is informed of it and never blocked by it.
 A `failed` record renders the whole Jira rejection body as an error block at the bottom of the
 page. Nothing truncates it. A board refuses a create for reasons that are specific to that
 board, and the body names which.
+
+## The work queue page carries two filters
+
+The status comes from the record index. The sprint flag comes from Jira, which
+`WorkQueue.refresh` writes onto each item once per poll, so `/work/?sprint=1` reads a stored
+answer rather than asking Jira per page view.
+
+Both are links rather than a form, so neither needs a CSRF token. A read takes no token, and
+a filter a person can bookmark is worth more than one they have to post.
+
+The two combine, and the order costs something. The status index returns the rows, and the
+sprint flag then drops some of them. So the limit counts rows before the filter, and a page
+asking for both can return fewer rows than the limit while more matching items exist. That is
+the cost of filtering a status index on a second field, and the alternative is a query Jira
+answers rather than the store.
+
+## What an errand left shows on the issue page
+
+A `sb:report` errand writes markdown to the blob store and the key onto the work item.
+`/work/<issue-key>` reads the blob and renders it inside a `<pre>` block.
+
+**The report renders as text, not as markup.** Every text field on a work item is untrusted,
+because anyone who can comment on an issue can write into it. A model wrote the report, and
+that model read whatever the repository holds, so the report is no different. The target
+page renders target guidance the same way and for the same reason.
+
+A key the blob store cannot answer for renders the page anyway, with a line saying the
+report is not there. The work item already says the run finished, and a page that said so
+and then failed would be worse than a page that says the report is gone.
+
+A `sb:ticket` errand records the issues it filed, and the page lists each one as a link to
+its own work page. Each child is ordinary cycle work, so each has a page of its own.
 
 ## The settings page answers one question
 

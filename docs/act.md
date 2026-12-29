@@ -160,6 +160,26 @@ one repository shares that object store, so a read only mount stops one issue fr
 corrupting the mirror that the others read.
 :::
 
+### An errand mounts the working tree read only too
+
+An ops or planning run reads the repository and changes nothing in it. See
+[four kinds of work](loop.md#four-kinds-of-work). So `sandbox_capability` and
+`build_capabilities` both take a `read_only` flag, and an errand sets it. Three things then
+change.
+
+1. **Both mounts go up `:ro`.** The working tree joins the mirror.
+2. **The file tools narrow to the read tools.** A model offered a write tool the mount would
+   refuse spends its allowance finding that out, and then reports the refusal as the thing
+   that blocked it.
+3. **`RequireVerification` goes away.** The gate exists to stop a run that edited code from
+   ending with no passing check. A run that cannot edit code has nothing for it to judge, and
+   leaving it on would hand an errand two attempts at proving something it never claimed.
+
+Everything else is unchanged, and that is the point. The command allowlist, the operator
+denylist, the prompt injection defender, the tool budgets, and the loop detector bound an
+errand exactly as they bound the Act run. A read only run is a narrower run, not a different
+design.
+
 ## The sandbox image
 
 `act.container_image` names the image a sandbox container runs. The default is

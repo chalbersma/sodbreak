@@ -319,6 +319,14 @@ class JiraSettings(BaseModel):
     caps how many stay open at once, and :attr:`refile_after_days` stops a closed issue
     from coming straight back.
 
+    **A planning run files its own issues too.** An issue labelled ``sb:ticket`` researches a
+    topic and then files one issue per decision, each joined back to it.
+    :attr:`max_planning_issues` caps how many one run may file, for the reason
+    :attr:`max_framework_issues` exists. :attr:`causes_link_type` names the link type, because
+    no link type name is universal. Jira ships ``Problem/Incident`` on some sites and
+    ``Causes`` on others, and an administrator renames either one. A refused link leaves the
+    child issue filed, so a wrong name here costs a link rather than the work.
+
     :attr:`start_delay_seconds` holds a new issue back. A person writes an issue and then
     keeps editing it, and a cycle that starts at once plans against half an issue. The clock
     runs from the time Jira created the issue, so an edit does not move it. A person who
@@ -354,6 +362,15 @@ class JiraSettings(BaseModel):
         default=180,
         ge=0,
         description="How long a closed framework issue blocks a replacement. 0 never refiles.",
+    )
+    max_planning_issues: int = Field(
+        default=10,
+        ge=1,
+        description="How many Jira issues one sb:ticket planning run may file, at most.",
+    )
+    causes_link_type: str = Field(
+        default="Causes",
+        description="The Jira link type name a planning run uses to join a child to its source.",
     )
     lease_seconds: int = Field(default=3600, ge=60)
     start_delay_seconds: int = Field(

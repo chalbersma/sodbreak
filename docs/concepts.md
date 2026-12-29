@@ -18,8 +18,32 @@ active target
 : A target whose own maturity value is at or below the project maturity. Only an active
   target gets a council, so an early project scores against few targets.
 
+work item
+: One Jira issue the queue claimed, with the lease and the history sodbreak keeps for it.
+
+work kind
+: What shape of run one work item asks for. A Jira label decides it. There are four:
+  `cycle`, `ops`, `ticket`, and `report`.
+
 cycle
-: One pass of Improve, Plan, Act, and Observe.
+: One pass of Improve, Plan, Act, and Observe. It ends in a pull request. An issue with no
+  kind label is a cycle.
+
+errand
+: One run that is not a cycle. An errand runs one phase, mounts the repository read only,
+  and opens no pull request. The three errand kinds are `ops`, `ticket`, and `report`.
+
+operations ticket
+: An issue labelled `sb:ops`. The run uses the application rather than changes it, then
+  comments on the issue.
+
+planning ticket
+: An issue labelled `sb:ticket` or `sb:report`. The run researches or decides a topic.
+  `sb:ticket` files one Jira issue per decision. `sb:report` writes one markdown report.
+
+report
+: The markdown one `sb:report` errand wrote. It lives in the blob store, and the issue page
+  renders it as plain text.
 
 council
 : A set of members that scores one target.
@@ -76,10 +100,33 @@ cache key
   verdict instead of re-deciding nothing.
 
 workspace
-: One git worktree for one Jira issue, cut from a bare mirror.
+: One git worktree for one Jira issue, cut from a bare mirror. A cycle mounts it read write.
+  An errand mounts it read only.
+
+score request
+: One council run a person asked for from the targets page. The web process writes the
+  record. A worker claims it on an idle poll.
 
 forge
 : GitHub or Bitbucket.
+
+## The `sb:` labels
+
+Every label below goes on a Jira issue, and the Jira board stays the control surface. A
+person changes what sodbreak does with an issue by editing its labels.
+
+| Label | What it does |
+| --- | --- |
+| `sb:ops` | Run this issue as an operations errand. |
+| `sb:ticket` | Research a topic, then file one Jira issue per decision. |
+| `sb:report` | Research a topic, then write one markdown report. |
+| `sb:wait` | Hold this issue out of the queue until a person releases it. |
+
+An issue that carries two kind labels takes the first match in the order above. `sb:ops`
+wins, because it is the one kind that may reach something outside the repository.
+
+`sb:wait` is not a kind. It applies to every kind, and the chosen runner still decides what
+the run does once a person releases it.
 
 ## Why a ballot asks for a level and not a number
 

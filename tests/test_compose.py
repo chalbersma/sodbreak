@@ -77,14 +77,22 @@ CREDENTIALS = (
     "SODBREAK_WEB_SECRET_KEY",
 )
 
-#: Every private value the stack forwards from the shell. Each one is an ordinary string that
-#: the application prints, so no secret field covers it. Both the web process and the worker
-#: read every name, because the Settings page reports what the stack resolved.
+#: Every value the stack forwards from the shell that is not a credential and not a model
+#: setting. Each one is an ordinary string that the application prints, so no secret field
+#: covers it. Both the web process and the worker read every name, because the Settings page
+#: reports what the stack resolved.
+#:
+#: The three groom names carry the one defect this list exists to catch. The worker needs
+#: them to file an issue at all, and `SODBREAK_JIRA_AUTO_FILE_FRAMEWORK=true` in a shell did
+#: nothing for hours, because no service named it here.
 PRIVATE_NAMES = (
     "SODBREAK_JIRA_URL",
     "SODBREAK_JIRA_PROJECT_KEY",
     "SODBREAK_JIRA_EPIC",
     "SODBREAK_JIRA_FRAMEWORK_TYPE",
+    "SODBREAK_JIRA_AUTO_FILE_FRAMEWORK",
+    "SODBREAK_JIRA_MAX_FRAMEWORK_ISSUES",
+    "SODBREAK_JIRA_REFILE_AFTER_DAYS",
     "SODBREAK_FORGE_KIND",
     "SODBREAK_FORGE_ORG",
     "SODBREAK_FORGE_REPO",

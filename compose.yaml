@@ -180,6 +180,13 @@ services:
       SODBREAK_JIRA_PROJECT_KEY:
       SODBREAK_JIRA_EPIC:
       SODBREAK_JIRA_FRAMEWORK_TYPE:
+      # The three groom settings. The Targets page prints all three, and the buttons on it
+      # read the first one to decide whether a draft needs a person at all. A web process
+      # that resolved them from the tracked file alone would report a groom this stack does
+      # not run.
+      SODBREAK_JIRA_AUTO_FILE_FRAMEWORK:
+      SODBREAK_JIRA_MAX_FRAMEWORK_ISSUES:
+      SODBREAK_JIRA_REFILE_AFTER_DAYS:
       SODBREAK_FORGE_KIND:
       SODBREAK_FORGE_ORG:
       SODBREAK_FORGE_REPO:
@@ -270,6 +277,13 @@ services:
       SODBREAK_JIRA_FRAMEWORK_TYPE:
       SODBREAK_JIRA_USER:
       SODBREAK_JIRA_TOKEN:
+      # The groom pass reads these three. Without the first one every failing target stays a
+      # draft forever, and the log reports it as drafted rather than as waiting on a flag.
+      # That is the defect this list caused: the flag was set in .envrc, the host resolved it,
+      # and the container never saw it.
+      SODBREAK_JIRA_AUTO_FILE_FRAMEWORK:
+      SODBREAK_JIRA_MAX_FRAMEWORK_ISSUES:
+      SODBREAK_JIRA_REFILE_AFTER_DAYS:
       SODBREAK_FORGE_KIND:
       SODBREAK_FORGE_ORG:
       SODBREAK_FORGE_REPO:

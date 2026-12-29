@@ -36,6 +36,7 @@ from pydantic import BaseModel, ValidationError
 
 from sodbreak.act.protocol import ActEvent
 from sodbreak.councils.assessment import STANDALONE
+from sodbreak.logging import get_logger
 from sodbreak.loop.stages import scorecard_from, scoring_cycle_id
 from sodbreak.models.council import Ballot, CouncilRun, TranscriptEvent, Verdict
 from sodbreak.models.cycle import Cycle, CycleStatus, Stage, StageRecord
@@ -74,6 +75,8 @@ __all__ = [
     "MaturityBand",
     "StoreReader",
 ]
+
+LOGGER = get_logger(__name__)
 
 #: The statuses a cycle listing sweeps.
 CYCLE_STATUSES: tuple[CycleStatus, ...] = tuple(CycleStatus)
@@ -409,16 +412,26 @@ class StoreReader:
         self,
         *,
         status: WorkItemStatus | None = None,
+        sprint: bool = False,
         limit: int = DEFAULT_LIMIT,
     ) -> list[WorkItem]:
         """List work items, newest first.
 
+        The sprint filter runs here rather than in the index, because sprint membership is
+        not a status and the table carries one status index. It drops items the index
+        already returned, so the limit counts items before the filter. A page asking for
+        both a status and a sprint can therefore return fewer than the limit while more
+        matching items exist. That is the cost of filtering a status index on a second
+        field, and the alternative is a query Jira answers rather than the store.
+
         :param status: One status, or ``None`` for every status.
+        :param sprint: Keep only the items Jira reports in an open sprint.
         :param limit: Stop after this many items.
         :returns: The items, newest first.
         """
         wanted = (status,) if status is not None else WORK_STATUSES
-        return _models(WorkItem, self._by_status(RecordKind.WORK, wanted, limit))
+        found = _models(WorkItem, self._by_status(RecordKind.WORK, wanted, limit))
+        return [item for item in found if item.in_active_sprint] if sprint else found
 
     def work_item(self, issue_key: str) -> WorkItem | None:
         """Read one work item.
@@ -429,6 +442,30 @@ class StoreReader:
         pk, sk = work_key(issue_key)
         found = self.records.get(pk, sk)
         return None if found is None else _validated(WorkItem, found.data)
+
+    def report(self, item: WorkItem) -> str:
+        """Read the markdown one ``sb:report`` errand wrote.
+
+        The text is what a model wrote, so the template renders it inside a block rather
+        than as markup. See the module docstring of :mod:`sodbreak.web.views.work`.
+
+        An unreadable report returns an empty string rather than raising. The work item
+        already says the run finished, and a page that said so and then failed would be
+        worse than a page that says the report is gone.
+
+        :param item: The work item the errand ran for.
+        :returns: The markdown, or an empty string when the item holds no report and when
+            the blob store cannot answer for one.
+        """
+        if not item.report_key:
+            return ""
+        try:
+            return self.blobs.get_text(item.report_key)
+        except StorageError:
+            # BlobNotFoundError subclasses StorageError, so one clause covers a report the
+            # store never got and a bucket it cannot reach.
+            LOGGER.warning("the report for %s is unreadable at %s", item.key, item.report_key)
+            return ""
 
     def questions(
         self,

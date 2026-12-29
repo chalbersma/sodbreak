@@ -27,6 +27,14 @@ Read the modules in this order.
 : The queue of Act turns a person asked for. The web process writes one, and the worker
   claims it.
 
+`loop.scoring_requests`
+: The queue of council runs a person asked for from the targets page. Same shape, same
+  claim path.
+
+`loop.errands`
+: The two reduced runners. An ops or planning issue runs one phase here rather than four
+  stages in the engine.
+
 `forges.workspace`
 : Owns every git operation. One bare mirror per repository, one worktree per issue.
 
@@ -452,36 +460,130 @@ poller matches on the question id rather than on the comment order.
 A question may carry an expiry. Past that moment `FeedbackChannel.expire` turns it into a
 denial, so a worker never blocks forever on a question nobody read.
 
+## Four kinds of work
+
+A claimed issue is not always a cycle. A Jira label decides, and
+{class}`~sodbreak.models.work.WorkKind` names the four answers. An issue carrying no kind
+label is a `cycle`, which is what every issue was before the kinds existed.
+
+| Kind | Label | What runs | What it delivers |
+| --- | --- | --- | --- |
+| `cycle` | none | Improve, Plan, Act, Observe | A pull request |
+| `ops` | `sb:ops` | One agent | A comment on the issue |
+| `ticket` | `sb:ticket` | One agent | One Jira issue per decision |
+| `report` | `sb:report` | One agent | One markdown report |
+
+{meth}`~sodbreak.worker.runner.Worker.run_item` is the one branch. A cycle calls the engine as
+it always did. The other three call a runner in {mod}`sodbreak.loop.errands`. Everything
+around the branch is shared on purpose: one lease, one heartbeat, one set of status
+transitions, and one `except` that fails the item. A second loop for errands would be the one
+that forgot to renew a lease.
+
+A worker built with no errand context fails a labelled item rather than running a cycle for
+it. A cycle would change files and open the pull request the label asked for none of.
+
+### One phase, not four
+
+An errand runs one agent and then delivers. There is no scoring, no plan, no commit, and no
+pull request, so there is no cycle record either.
+
+That is why this is a module beside the engine and not a fifth stage. A stage needs a cycle
+to hang off, and a cycle that ran one stage out of four would sit on the cycles page
+misreporting itself for as long as anybody kept the record.
+
+### An errand is bounded the same way the Act stage is
+
+The capability list comes from {func}`~sodbreak.act.harness.build_capabilities` with
+`read_only` set. So the command allowlist, the operator denylist, the prompt injection
+defender, the tool budgets, and the loop detector are the same objects with the same
+configuration. Two things change.
+
+1. **The worktree mounts read only.** A cycle mounts the tree read write and the git mirror
+   `:ro`. An errand mounts both `:ro`. See [the Act stage](act.md#the-sandbox).
+2. **The write tools go away.** An errand has nothing to write, and a model offered a tool it
+   cannot use spends its allowance finding that out.
+
+{class}`~sodbreak.act.harness.HarnessExecutor` is not reused. It takes an
+{class}`~sodbreak.act.protocol.ActRequest`, which requires a plan, and it reports one outcome
+per plan step and runs a repair pass when the verification gate is unsatisfied. An errand has
+no plan and no step. Satisfying that interface would mean inventing a one step plan per
+errand, so the runners build their own agent and share the part worth sharing.
+
+### A blocked errand does not resume
+
+The harness may ask to run a command outside the allowlist, and that question goes to the
+same {class}`~sodbreak.jira.feedback.FeedbackChannel` a cycle uses. The work item then goes
+`blocked` and keeps its lease, exactly as a blocked cycle does.
+
+What does not happen is a resume. The next claim runs the errand from the start, because an
+errand is one phase and re-reading a repository costs far less than the resume path a four
+stage cycle needs. A person who answers an approval is answering for the next run.
+
+### A failure to deliver is reported, not raised
+
+A planning run that files three issues and then cannot link the third keeps all three. The
+issues are the work and the links are the trail, and throwing away filed work to keep a
+record tidy is the wrong trade.
+
+Each partial failure lands in `ErrandResult.notes`, and the worker logs each one as a
+warning. A run that delivered nothing at all carries the reason in `ErrandResult.error`, and
+the item goes `failed`.
+
+### What an errand writes back
+
+The status write and the pointer write are two writes, not one. The status says whether the
+run finished. The two extra fields on the work item say what it left behind, and only an
+errand leaves either.
+
+`report_key`
+: The blob key of the markdown a `sb:report` run wrote. A later run replaces it, so the page
+  shows the newest report and the earlier one keeps its own key.
+
+`filed_keys`
+: The issues a `sb:ticket` run filed. A later run appends, because an issue an earlier run
+  filed exists on the board whatever the later run does.
+
+The pointer lands before the status. A page that read a `done` planning issue with no report
+key would send a reader after a report that is not there yet.
+
 ## The worker
 
-The worker holds five jobs. It claims one issue, it runs one cycle against that issue, it
-reports the outcome back to the queue, it tells the issue what the cycle delivered, and it
-runs the Act turns people ask for. Every collaborator arrives already built, so the loop
-holds no construction logic and no stage logic.
+The worker holds six jobs. It claims one issue, it runs the right thing for that issue, it
+reports the outcome back to the queue, it tells the issue what the run delivered, it runs the
+Act turns people ask for, and it runs the scores people ask for. Every collaborator arrives
+already built, so the loop holds no construction logic and no stage logic.
 
-Seven behaviours are decisions rather than details.
+Eight behaviours are decisions rather than details.
 
 1. **A requested turn runs before a new issue.** A person who asked a cycle to fix something
    is waiting, and a new issue is not. So each poll checks `ContinuationQueue` first and
    takes an issue only when no turn is ready. A turn on a cycle another worker still runs
    stays queued, because a turn and a cycle work in one worktree.
-2. **A blocked issue keeps its lease.** A blocked cycle waits on a person. A released lease
+2. **A label decides what a claimed issue runs.** See
+   [four kinds of work](#four-kinds-of-work). The lease, the heartbeat, and the status
+   transitions cover every kind, because none of those depends on what the run did.
+3. **A blocked issue keeps its lease.** A blocked cycle waits on a person. A released lease
    would make the issue claimable at once, and the worker would re-claim it and block again
    on the next poll. The lease expiry doubles as the retry delay.
-3. **A failed cycle releases the lease.** `WorkItem.is_claimable` refuses a `done` item and
+4. **A failed cycle releases the lease.** `WorkItem.is_claimable` refuses a `done` item and
    a `failed` one, so the release returns the record to a clean state without feeding the
    item back into the queue.
-4. **A long run renews the lease.** The worker renews in the background while a cycle runs.
+5. **A long run renews the lease.** The worker renews in the background while a cycle runs.
    `worker.heartbeat_fraction` sets the interval, as a share of `jira.lease_seconds`.
-5. **One bad cycle does not stop the worker.** The engine catches a failing stage. It does
+6. **One bad cycle does not stop the worker.** The engine catches a failing stage. It does
    not catch a failure before the first stage, such as git refusing to create the worktree.
    The loop catches that, marks the item failed, and polls again.
-6. **A failed summary never fails a cycle.** A delivered cycle adds itself to the weekly
+7. **A failed summary never fails a cycle.** A delivered cycle adds itself to the weekly
    comment on its issue. That comment reports work that already shipped, so a model that
    refuses, a Jira that rejects the edit, and a chart that does not render are each a
    cosmetic loss. The worker catches all of them and returns the cycle result anyway. See
    [the weekly executive summary](jira.md#the-weekly-executive-summary).
-7. **The worker says whether it runs.** See the next section.
+8. **The worker says whether it runs.** See the next section.
+
+A poll that claimed nothing does the work nobody is waiting on. It runs the score a person
+asked for, and then it grooms the framework, in that order. The groom reads the verdicts the
+score just wrote, so a target that dropped below the pass level gets its issue drafted in
+that same poll rather than in the next one.
 
 ## The worker heartbeat
 
@@ -559,6 +661,8 @@ watches an unattended run.
 | --- | --- | --- |
 | `PROJECT#<id>` | `META` | the engine, once per cycle |
 | `PROJECT#<id>` | `TARGET#<target id>` | the Improve stage |
+| `PROJECT#<id>` | `SCORE#<target id>` | the web process, claimed by the worker |
+| `PROJECT#<id>` | `TICKET#<target id>` | the groom |
 | `CYCLE#<cycle id>` | `META` | the engine, on every stage boundary |
 | `CYCLE#<cycle id>` | `STAGE#<n>#<stage>` | the engine, appended |
 | `CYCLE#<cycle id>` | `VERDICT#<target id>` | the scoring stages |

@@ -1,13 +1,14 @@
 """The writes the web process owns.
 
-The web process reads almost everything and writes six things. A person answers a
+The web process reads almost everything and writes nine things. A person answers a
 question. A person confirms or rejects a maturity change. A person returns a failed issue
-to the queue. A person starts a held issue early. A person tells a cycle to run one more Act
-turn. A person asks for the Jira issue a failing target deserves. Those are the decisions
-the loop cannot make for itself.
+to the queue. A person starts a held issue early. A person releases a waiting issue for one
+run. A person tells a cycle to run one more Act turn. A person asks for the Jira issue a
+failing target deserves. A person asks for a score. A person sets the maturity the project
+aims at. Those are the decisions the loop cannot make for itself.
 
 :class:`~sodbreak.jira.feedback.FeedbackChannel` already owns the answer path, and it
-writes the record without reaching Jira. So this module holds the other five.
+writes the record without reaching Jira. So this module holds the other eight.
 
 Promotion is the one decision with no undo that matters. Raising maturity activates new
 targets, and a new target starts low, so the dashboard drops right after the change. A
@@ -25,6 +26,10 @@ An early start is smaller still. It sets one flag and starts nothing, so the wor
 on the next poll. The flag never clears, because a delay that already elapsed makes it
 meaningless.
 
+A wait release has the same shape and the opposite lifetime. The flag clears when the lease
+drops, because the ``sb:wait`` label stays on the issue and a label runs out of nothing. See
+:meth:`StoreWriter.release_wait`.
+
 A requested Jira issue is the one write that reaches outside this project. The web process
 holds no Jira credential, so :meth:`StoreWriter.request_ticket` records the request and the
 worker files the issue on its next idle poll. The record is small and the consequence is
@@ -33,6 +38,14 @@ not, so the route that calls it says so in its own docstring.
 A requested Act turn follows the requeue pattern for the same reason, and
 :mod:`sodbreak.loop.continuations` owns the queue it writes to. :meth:`StoreWriter.say`
 delegates to it, so the worker and the web process share one record shape.
+
+A requested score takes the same route through :mod:`sodbreak.loop.scoring_requests`, and it
+is the most expensive of these writes. A council run calls a model once per member per round,
+and a sweep runs one council per active target. So the page states what a press covers.
+
+The maturity goal is the one write here that changes what every later cycle does. It decides
+which targets are active, which decides what the councils score, what the quorum counts, and
+which failures the groom files for. :meth:`StoreWriter.set_maturity` carries the argument.
 
 :var REJECTED: What a rejected proposal records as its reason prefix.
 :var TOKEN_MULTIPLIERS: The token multipliers a requeue may ask for.
@@ -49,13 +62,20 @@ from sodbreak.jira.queue import work_record
 from sodbreak.logging import get_logger
 from sodbreak.loop.continuations import ContinuationQueue
 from sodbreak.loop.engine import apply_proposal, project_record
-from sodbreak.models.score import MaturityMove, ProjectState
-from sodbreak.models.work import TicketState, WorkItem, WorkItemStatus
-from sodbreak.storage.keys import project_key, work_key
+from sodbreak.loop.scoring_requests import ScoreRequestQueue
+from sodbreak.models.score import (
+    MAX_MATURITY,
+    MIN_MATURITY,
+    MaturityMove,
+    ProjectState,
+)
+from sodbreak.models.work import WAIT_LABEL, TicketState, WorkItem, WorkItemStatus
+from sodbreak.storage.keys import EVERY_TARGET, project_key, work_key
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.jira.groom import GroomChannel
     from sodbreak.models.cycle import Continuation
+    from sodbreak.models.score import ScoreRequest
     from sodbreak.models.work import FrameworkTicket
     from sodbreak.storage.base import RecordStore
 
@@ -63,11 +83,14 @@ __all__ = [
     "MAX_TOKEN_MULTIPLIER",
     "REJECTED",
     "TOKEN_MULTIPLIERS",
+    "MaturityError",
     "ProposalError",
     "RequeueError",
+    "ScoreError",
     "StartNowError",
     "StoreWriter",
     "TicketError",
+    "WaitError",
 ]
 
 LOGGER = get_logger(__name__)
@@ -137,8 +160,32 @@ class StartNowError(Exception):
     """
 
 
+class WaitError(Exception):
+    """A work item cannot be released from its ``sb:wait`` label.
+
+    The message says why in one sentence, for the same two readers as
+    :class:`RequeueError`.
+    """
+
+
 class TicketError(Exception):
     """No Jira issue can be requested for this target.
+
+    The message says why in one sentence, for the same two readers as
+    :class:`RequeueError`.
+    """
+
+
+class ScoreError(Exception):
+    """No score can be requested for this target.
+
+    The message says why in one sentence, for the same two readers as
+    :class:`RequeueError`.
+    """
+
+
+class MaturityError(Exception):
+    """The project maturity cannot move to that level.
 
     The message says why in one sentence, for the same two readers as
     :class:`RequeueError`.
@@ -371,6 +418,53 @@ class StoreWriter:
         )
         return started
 
+    def release_wait(self, issue_key: str, *, by: str = "web") -> WorkItem:
+        """Let one issue run once, despite its ``sb:wait`` label.
+
+        ``sb:wait`` says the issue moves when a person says so and never on its own. This is
+        how a person says so. The worker claims the issue on its next poll.
+
+        **The release covers one run.** It differs from :meth:`start_now` on exactly this
+        point. A waived start delay never has to be waived again, because the clock runs out
+        on its own. A label does not run out. So the lease release clears this flag, and the
+        item returns to waiting afterwards, which is what somebody who labelled the issue
+        asked for. Removing the label instead would be sodbreak deciding that the wait is
+        over, and sodbreak writes no Jira field.
+
+        Only a queued item qualifies, for the same reasons :meth:`start_now` says so.
+
+        :param issue_key: The Jira issue key.
+        :param by: Who asked. It goes into the log line.
+        :raises WaitError: The store holds no such item, the item carries no ``sb:wait``
+            label, the status is not ``queued``, or another writer changed the item first.
+        :returns: The item, released for one run.
+        """
+        pk, sk = work_key(issue_key)
+        found = self.records.get(pk, sk)
+        if found is None:
+            raise WaitError(f"no work item exists for {issue_key}")
+        item = WorkItem.model_validate(found.data)
+        if WAIT_LABEL not in {label.casefold() for label in item.labels}:
+            raise WaitError(f"{issue_key} carries no {WAIT_LABEL} label, so nothing holds it")
+        if item.status is not WorkItemStatus.QUEUED:
+            raise WaitError(f"{issue_key} reads {item.status.value}. A release needs queued")
+        released = item.model_copy(
+            update={
+                "skip_wait_label": True,
+                "updated_at": dt.datetime.now(tz=dt.UTC),
+            }
+        )
+        written = self.records.put_if_unchanged(
+            work_record(released, version=found.version + 1), found.version
+        )
+        if not written:
+            raise WaitError(f"another writer changed {issue_key}. Reload and try again")
+        LOGGER.info(
+            "a person released a waiting issue for one run",
+            extra={"project": self.project_id, "issue": issue_key, "by": by},
+        )
+        return released
+
     def request_ticket(self, target_id: str, *, by: str = "web") -> FrameworkTicket:
         """Ask the worker to file the Jira issue one failing target deserves.
 
@@ -409,6 +503,91 @@ class StoreWriter:
         )
         return ticket
 
+    def request_score(self, target_id: str | None = None, *, by: str = "web") -> ScoreRequest:
+        """Ask the worker to score one target, or every active one.
+
+        A cycle scores on its own schedule. A person who changed something, or who just moved
+        the maturity goal, wants the answer before the next cycle. This records the ask and
+        the worker runs the councils on its next idle poll, for the same reason
+        :meth:`request_ticket` records rather than acts.
+
+        **This write spends money.** A council run calls a model once per member per round.
+        One target is a few calls and a sweep is a few per active target. So the page says how
+        many targets a sweep covers before a person presses it.
+
+        One target holds one ask. A second press replaces the first rather than queueing a
+        second run against the same tree. :func:`~sodbreak.storage.keys.score_request_key` is
+        what enforces that, so no caller has to remember it.
+
+        :param target_id: The target to score, or ``None`` for every active target.
+        :param by: Who asked. It goes into the record and the log line.
+        :raises ScoreError: The target library is loaded and holds no such target.
+        :returns: The queued score.
+        """
+        wanted = EVERY_TARGET if target_id is None else target_id
+        targets = None if self.groom is None else self.groom.targets
+        if target_id is not None and targets is not None and target_id not in targets:
+            raise ScoreError(f"no target {target_id!r} is loaded")
+        ask = self.scores.ask(wanted, by=by)
+        LOGGER.info(
+            "a person requested a score",
+            extra={"project": self.project_id, "target": wanted, "by": by},
+        )
+        return ask
+
+    def set_maturity(self, level: int, *, by: str = "web") -> ProjectState:
+        """Set the maturity the project aims at.
+
+        Maturity decides which targets are active. So this one number sets what the councils
+        score, what the quorum counts, and which failures the groom files an issue for.
+        Raising it widens all three at once.
+
+        The number a person sets here is a starting point, not a ceiling. The promotion rule
+        in :mod:`sodbreak.loop.engine` still proposes a move each cycle, and a confirmed
+        proposal overwrites this. The flash on the page says so, because somebody who sets a
+        goal and watches it move needs to know what moved it.
+
+        Expect the dashboard to drop right after a rise. A newly activated target starts at
+        level 1 until a council scores it, and nothing has scored it yet. That is the reason
+        this write pairs with :meth:`request_score` on the same page.
+
+        The write is conditional, which :meth:`confirm_proposal` is not. A confirmation is
+        idempotent, so a lost race there costs nothing. This read-modify-write carries the
+        streaks and any open proposal along with it, so a cycle that finishes in the same
+        moment would lose them.
+
+        :param level: The maturity to aim at, from :data:`~sodbreak.models.score.MIN_MATURITY`
+            to :data:`~sodbreak.models.score.MAX_MATURITY`.
+        :param by: Who set it. It goes into the log line.
+        :raises MaturityError: The level sits outside the range, or another writer changed the
+            project record first.
+        :returns: The new project state.
+        """
+        if not MIN_MATURITY <= level <= MAX_MATURITY:
+            raise MaturityError(f"maturity must be {MIN_MATURITY} to {MAX_MATURITY}, got {level}")
+        pk, sk = project_key(self.project_id)
+        found = self.records.get(pk, sk)
+        held = (
+            ProjectState(project_id=self.project_id)
+            if found is None
+            else ProjectState.model_validate(found.data)
+        )
+        was = held.maturity
+        moved = held.model_copy(
+            update={"maturity": level, "updated_at": dt.datetime.now(tz=dt.UTC)}
+        )
+        record = project_record(moved)
+        expected = None if found is None else found.version
+        if found is not None:
+            record = record.model_copy(update={"version": found.version + 1})
+        if not self.records.put_if_unchanged(record, expected):
+            raise MaturityError("another writer changed the project. Reload and try again")
+        LOGGER.info(
+            "a person set the maturity goal",
+            extra={"project": self.project_id, "from": was, "to": level, "by": by},
+        )
+        return moved
+
     def say(self, cycle_id: str, message: str, *, by: str = "web") -> Continuation:
         """Tell one cycle to run one more Act turn.
 
@@ -444,6 +623,14 @@ class StoreWriter:
         :returns: One queue over the same record store.
         """
         return ContinuationQueue(records=self.records)
+
+    @property
+    def scores(self) -> ScoreRequestQueue:
+        """Return the queue of requested scores.
+
+        :returns: One queue over the same record store, for this project.
+        """
+        return ScoreRequestQueue(records=self.records, project_id=self.project_id)
 
     def _state(self) -> ProjectState:
         """Read the project record.

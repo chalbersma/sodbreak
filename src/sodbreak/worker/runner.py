@@ -1,12 +1,21 @@
 """The polling loop.
 
-The worker holds five jobs. It claims one issue from the queue, it runs one cycle against
-that issue, it reports the outcome back to the queue, it tells the issue what the cycle
-delivered, and it runs the Act turns people ask for. Everything else arrives already built,
-so this module holds no construction logic and no stage logic.
+The worker holds six jobs. It claims one issue from the queue, it runs that issue, it
+reports the outcome back to the queue, it tells the issue what the run delivered, it runs
+the Act turns people ask for, and it runs the scores people ask for. Everything else arrives
+already built, so this module holds no construction logic and no stage logic.
 
-Seven behaviours in here need stating, because each one is a decision rather than an
+Nine behaviours in here need stating, because each one is a decision rather than an
 implementation detail.
+
+A claimed issue is not always a cycle
+    Three Jira labels ask for something other than a pull request, and
+    :meth:`Worker.run_item` branches on the work kind to serve them. See
+    :mod:`sodbreak.loop.errands`. Everything around that branch is shared. One lease, one
+    heartbeat, one set of status transitions and one ``except`` cover every kind, because
+    none of those depends on what the run produced. A worker that holds no errand context
+    fails such an issue rather than running a cycle for it, because a cycle would edit the
+    repository and open the pull request the label asked it not to open.
 
 A requested turn runs before a new issue
     A person waiting on a page is worth more than the next issue in the queue. A turn also
@@ -52,6 +61,13 @@ An idle poll grooms the framework
     needs a way to ask for one. :meth:`Worker._groom` files it. It runs on a poll that
     claimed nothing, so it never delays real work, and an empty queue is the moment the
     answer matters. A groom failure never stops the worker, for the reason above.
+
+A requested score runs before the groom, on the same idle poll
+    A person presses a button on the targets page and the worker runs the councils. See
+    :meth:`Worker.run_score`. The score runs first and the groom reads what it wrote, so a
+    target that drops below the pass level gets its Jira issue drafted in the same poll
+    rather than in the next one. A score failure never stops the worker either. It records
+    the reason on the request, and the targets page reads it there.
 """
 
 from __future__ import annotations
@@ -63,16 +79,20 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from sodbreak.councils.assessment import Assessor
 from sodbreak.jira.groom import GroomChannel
 from sodbreak.jira.summary import SummaryChannel
+from sodbreak.loop.budget import council_limits
 from sodbreak.loop.continuations import ContinuationError, ContinuationQueue
 from sodbreak.loop.engine import CycleEngine
-from sodbreak.loop.stages import commit_subject, next_turn
+from sodbreak.loop.errands import ErrandContext, ErrandResult, OpsRun, PlanningRun, errand_for
+from sodbreak.loop.scoring_requests import ScoreRequestError, ScoreRequestQueue
+from sodbreak.loop.stages import ScoringStage, commit_subject, next_turn
 from sodbreak.models.cycle import CycleStatus, StageStatus
-from sodbreak.models.work import WorkItemStatus
+from sodbreak.models.work import WorkItemStatus, WorkKind
 from sodbreak.models.worker import WorkerHeartbeat, WorkerState
 from sodbreak.storage.base import Record, RecordKind, StorageError
-from sodbreak.storage.keys import worker_key
+from sodbreak.storage.keys import EVERY_TARGET, worker_key
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from pathlib import Path
@@ -86,6 +106,8 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.llm.registry import ModelRegistry
     from sodbreak.loop.engine import CycleResult
     from sodbreak.models.cycle import Continuation
+    from sodbreak.models.score import ScoreRequest
+    from sodbreak.models.target import Target
     from sodbreak.models.work import WorkItem
     from sodbreak.storage.base import BlobStore, RecordStore
     from sodbreak.targets.registry import TargetRegistry
@@ -121,6 +143,9 @@ class WorkerReport:
 
     :ivar cycles: One result per cycle that ran, in run order.
     :ivar turns: One result per requested Act turn that ran, in run order.
+    :ivar errands: One result per ops or planning errand that ran, in run order. These are
+        kept apart from :attr:`cycles` because an errand ran no stage and produced no pull
+        request, so every count in here that reads a cycle record would read nothing.
     :ivar polls: How many times the worker asked the queue for work.
     :ivar idle_polls: How many of those polls claimed nothing.
     :ivar stop: Why the loop ended.
@@ -128,9 +153,22 @@ class WorkerReport:
 
     cycles: list[CycleResult] = field(default_factory=list)
     turns: list[CycleResult] = field(default_factory=list)
+    errands: list[ErrandResult] = field(default_factory=list)
     polls: int = 0
     idle_polls: int = 0
     stop: WorkerStop = WorkerStop.IDLE
+
+    @property
+    def claims(self) -> int:
+        """Count the items this worker took off the queue and ran.
+
+        ``max_cycles`` counts this rather than :attr:`cycles` alone. One claim is one item,
+        whatever kind it was, so a run bounded at one item stops after one errand as well as
+        after one cycle.
+
+        :returns: The count.
+        """
+        return len(self.cycles) + len(self.errands)
 
     @property
     def done(self) -> int:
@@ -157,18 +195,19 @@ class WorkerReport:
         return sum(1 for result in self.cycles if result.failed)
 
     def usd(self) -> float:
-        """Add up what every cycle and every turn spent.
+        """Add up what every cycle, every turn and every errand spent.
 
         A cycle reads its stage records, because the engine charges the budget there. A
         turn reads its one outcome instead. The turn appends its stage record to a cycle
         this worker may also have run, so reading the records twice would count that cycle
-        twice.
+        twice. An errand carries its own usage and writes no stage record at all.
 
         :returns: The total, in US dollars.
         """
         cycles = sum(record.usage.usd for result in self.cycles for record in result.cycle.stages)
         turns = sum(outcome.usage.usd for result in self.turns for outcome in result.outcomes)
-        return cycles + turns
+        errands = sum(result.usage.usd for result in self.errands)
+        return cycles + turns + errands
 
     def summary(self) -> str:
         """Render the run as one line, for a log entry or the CLI.
@@ -177,8 +216,8 @@ class WorkerReport:
         """
         return (
             f"{len(self.cycles)} cycles, {self.done} done, {self.blocked} blocked, "
-            f"{self.failed} failed, {len(self.turns)} turns, {self.polls} polls, "
-            f"{self.usd():.4f} usd, stopped on {self.stop}"
+            f"{self.failed} failed, {len(self.turns)} turns, {len(self.errands)} errands, "
+            f"{self.polls} polls, {self.usd():.4f} usd, stopped on {self.stop}"
         )
 
 
@@ -197,6 +236,10 @@ class Worker:
     :ivar dry_run: Push nothing and open no pull request.
     :ivar summary: The weekly Jira comment channel, or ``None`` to write no comment.
     :ivar groom: The framework issue channel, or ``None`` to draft no issue.
+    :ivar errands: What an ops or planning errand needs, or ``None`` to run none. A worker
+        with no context refuses an errand rather than running a cycle for it, because a
+        cycle would edit the repository and open a pull request, which is what the label
+        asked it not to do. :meth:`from_settings` always builds one.
     :ivar state: What the worker does right now.
     :ivar cycle_id: The cycle running now, when a requested turn names one.
     :ivar issue_key: The issue running now, when a claim holds one.
@@ -210,6 +253,7 @@ class Worker:
     dry_run: bool = False
     summary: SummaryChannel | None = None
     groom: GroomChannel | None = None
+    errands: ErrandContext | None = None
 
     # The loop writes these three, and :meth:`_pulse` reads them. Keeping them here puts
     # every heartbeat write on one timer rather than scattering writes through the loop.
@@ -289,16 +333,50 @@ class Worker:
             groom=GroomChannel.from_settings(
                 settings, records=queue.records, queue=queue, targets=targets
             ),
+            # The errands take the queue's own Jira client rather than a second one. The
+            # client holds the session, and an ops comment and a filed planning child belong
+            # on the same session as every other write this worker makes.
+            errands=ErrandContext(
+                settings=settings,
+                registry=registry,
+                root=root,
+                git=git,
+                blobs=blobs,
+                client=queue.client,
+                feedback=feedback,
+                test_models=test_models,
+                dry_run=dry_run,
+            ),
         )
 
     # --- one issue -----------------------------------------------------------------------
 
-    async def run_item(self, item: WorkItem) -> CycleResult | None:
-        """Run one cycle for one claimed issue, and report the outcome to the queue.
+    async def run_item(self, item: WorkItem) -> CycleResult | ErrandResult | None:
+        """Run one claimed issue, and report the outcome to the queue.
+
+        This is the one place the work kind matters. An unlabelled issue is a
+        :attr:`~sodbreak.models.work.WorkKind.CYCLE` and runs the four stages, as every
+        issue did before the kinds existed. An ``sb:ops``, ``sb:ticket`` or ``sb:report``
+        issue runs one errand instead. See :mod:`sodbreak.loop.errands`.
+
+        Everything around the branch is shared on purpose. The lease, the heartbeat, the
+        worker state, the status transitions and the ``except`` that fails the item cover
+        every kind, because none of those depends on what the run did. A second loop for
+        errands would be the one that forgot to renew a lease.
 
         :param item: The leased work item.
-        :returns: What the cycle produced, or None when the cycle could not start.
+        :returns: What the run produced, or None when it could not start.
         """
+        runner = self._errand_for(item)
+        if runner is None and item.kind is not WorkKind.CYCLE:
+            LOGGER.error(
+                "%s is %s work and this worker runs no errand, so the item is failed rather "
+                "than run as a cycle",
+                item.key,
+                item.kind,
+            )
+            self.queue.set_status(item.key, WorkItemStatus.FAILED, release=True)
+            return None
         self.queue.set_status(item.key, WorkItemStatus.RUNNING)
         beat = self._start_heartbeat(item.key)
         # The engine names the cycle itself, so this worker reports the issue alone until
@@ -306,17 +384,33 @@ class Worker:
         # the issue key is what the queue page already shows.
         self._state_is(WorkerState.RUNNING, issue_key=item.key)
         try:
-            result = await self.engine.run(work_item=item, dry_run=self.dry_run)
+            if runner is not None:
+                errand = await runner.run(item)
+            else:
+                result = await self.engine.run(work_item=item, dry_run=self.dry_run)
         except Exception:
-            LOGGER.exception("cycle for %s raised, so the item is failed", item.key)
+            LOGGER.exception("the run for %s raised, so the item is failed", item.key)
             self.queue.set_status(item.key, WorkItemStatus.FAILED, release=True)
             return None
         finally:
             await _stop(beat)
             self._state_is(WorkerState.IDLE)
+        if runner is not None:
+            self._report_errand(item, errand)
+            return errand
         self._report(item, result)
         await self._summarize(item, result)
         return result
+
+    def _errand_for(self, item: WorkItem) -> OpsRun | PlanningRun | None:
+        """Pick the errand runner one claimed issue asks for.
+
+        :param item: The leased work item.
+        :returns: The runner, or None for a cycle and for a worker that runs no errand.
+        """
+        if self.errands is None:
+            return None
+        return errand_for(item.kind, self.errands)
 
     async def _summarize(self, item: WorkItem, result: CycleResult) -> None:
         """Add one delivered cycle to its weekly Jira comment.
@@ -387,6 +481,33 @@ class Worker:
             result.cycle.id,
             result.stage_summary(),
         )
+
+    def _report_errand(self, item: WorkItem, result: ErrandResult) -> None:
+        """Write one errand outcome back onto the work item.
+
+        The three statuses mean what they mean for a cycle. A blocked errand keeps its lease
+        because a person has to answer before anything else happens, and no ``cycle_id``
+        reaches the item because an errand ran no cycle.
+
+        What the errand left behind is written first and the status second. A page that read
+        a ``DONE`` item with no report key would show a finished planning issue carrying
+        nothing, so the pointer lands before the status that sends a person looking for it.
+
+        :param item: The work item the errand ran for.
+        :param result: What the errand produced.
+        """
+        if result.report_key or result.filed:
+            self.queue.record_errand(item.key, report_key=result.report_key, filed=result.filed)
+        if result.blocked:
+            status, release = WorkItemStatus.BLOCKED, False
+        elif result.failed:
+            status, release = WorkItemStatus.FAILED, True
+        else:
+            status, release = WorkItemStatus.DONE, True
+        self.queue.set_status(item.key, status, release=release)
+        LOGGER.info("%s is %s after an errand: %s", item.key, status, result.summarize())
+        for note in result.notes:
+            LOGGER.warning("the errand for %s delivered with a note: %s", item.key, note)
 
     # --- one requested turn --------------------------------------------------------------
 
@@ -520,6 +641,163 @@ class Worker:
         except ContinuationError as exc:
             LOGGER.warning("the turn on cycle %s could not record its end: %s", ask.cycle_id, exc)
 
+    # --- one requested score -------------------------------------------------------------
+
+    @property
+    def scores(self) -> ScoreRequestQueue | None:
+        """Return the queue of scores people asked for.
+
+        :returns: One queue over the engine's record store, or None when the engine holds
+            no store. Both sides of a requested score need a durable record, so a worker
+            with no store runs none.
+        """
+        if self.engine.records is None:
+            return None
+        return ScoreRequestQueue(
+            records=self.engine.records,
+            project_id=self.engine.settings.project.id,
+        )
+
+    async def run_score(self, ask: ScoreRequest) -> int:
+        """Run one score a person asked for.
+
+        A request names one target, or :data:`~sodbreak.storage.keys.EVERY_TARGET` for every
+        active one. The sweep reads the project maturity now rather than when the person
+        asked, so a goal raised in between widens the sweep rather than stranding it.
+
+        The councils read the tree the worker holds, which is ``CycleEngine.root``. A
+        requested score makes no worktree and no branch, because it judges what is there
+        rather than changing it.
+
+        Nothing in here may raise. A score that fails must not stop the worker, so the reason
+        lands on the request and the targets page reads it there. A council that refuses, a
+        target file that no longer parses, and a store that rejects the write are each a
+        failure of one request rather than of the worker.
+
+        :param ask: The claimed request.
+        :returns: How many targets the run scored. Zero means the run recorded a reason.
+        """
+        queue = self.scores
+        if queue is None:  # pragma: no cover - claim() returns nothing without a store
+            return 0
+        self._state_is(WorkerState.RUNNING)
+        try:
+            targets, empty = self._score_targets(ask)
+            if not targets:
+                self._finish_score(queue, ask, error=empty)
+                return 0
+            assessor = self._assessor()
+            # ScoringStage.exemptions() reads the stored verdicts and needs no stage context,
+            # so the instance here holds that one method rather than a stage about to run.
+            # Copying the body instead would let an approved exemption lapse on a requested
+            # score alone, and the status would then flip to fail for no new reason.
+            exemptions = ScoringStage().exemptions(assessor, targets)
+            results = await assessor.assess_many(targets, self.engine.root, exemptions=exemptions)
+        except Exception as exc:
+            LOGGER.exception("the requested score of %s raised", ask.target_id)
+            self._finish_score(queue, ask, error=f"{type(exc).__name__}: {exc}")
+            return 0
+        finally:
+            self._state_is(WorkerState.IDLE)
+        self._finish_score(queue, ask, scored=len(results))
+        levels = ", ".join(f"{one.verdict.target_id}={one.verdict.level}" for one in results)
+        LOGGER.info(
+            "the score %s asked for ran %d councils: %s",
+            ask.asked_by,
+            len(results),
+            levels,
+        )
+        return len(results)
+
+    def _score_targets(self, ask: ScoreRequest) -> tuple[list[Target], str]:
+        """Work out which targets one request covers.
+
+        An empty list is a normal answer rather than a fault. A person can ask for a sweep at
+        a maturity that activates nothing, and a target can leave the library between the ask
+        and the claim. So this returns the reason alongside the list, because the request
+        records it and the page shows it.
+
+        :param ask: The claimed request.
+        :returns: The targets to score, and what to record when there are none.
+        """
+        registry = self.engine.targets
+        if ask.target_id == EVERY_TARGET:
+            maturity = self.engine.project_state().maturity
+            return (
+                registry.active(maturity),
+                f"maturity {maturity} activates no target, so nothing was scored",
+            )
+        found = [registry.get(ask.target_id)] if ask.target_id in registry else []
+        return found, f"no target {ask.target_id!r} is loaded, so nothing was scored"
+
+    def _assessor(self) -> Assessor:
+        """Build the assessor one requested score runs.
+
+        The cycle id stays empty, so every record lands in the standalone partition
+        ``sodbreak council run`` already writes to. A requested score belongs to no cycle,
+        and inventing one would put a row on the cycles page for work that ran no stage.
+
+        The verdict cache stays as the engine has it. A hit means the evidence digest, the
+        personas, the models and the shape are all unchanged, so the council would reach the
+        same level for the same reasons. A person who changed the code misses the cache
+        without having to ask.
+
+        :returns: The assessor, bound to no cycle.
+        """
+        engine = self.engine
+        settings = engine.settings
+        return Assessor(
+            shape=settings.council_shape("default"),
+            registry=engine.registry,
+            records=engine.records,
+            blobs=engine.blobs,
+            project_id=settings.project.id,
+            shape_name="default",
+            pass_level=settings.project.pass_level,
+            use_cache=engine.use_cache,
+            usage_limits=council_limits(settings, test_models=engine.test_models),
+            concurrency=engine.concurrency,
+        )
+
+    def _claim_score(self) -> ScoreRequest | None:
+        """Take the oldest waiting score, and never raise doing it.
+
+        :returns: The claimed request, or None when nothing waits, another worker won the
+            claim, or the store refused the read.
+        """
+        queue = self.scores
+        if queue is None:
+            return None
+        try:
+            return queue.claim()
+        except StorageError:
+            LOGGER.exception("the score queue could not be read, so no requested score ran")
+            return None
+
+    def _finish_score(
+        self,
+        queue: ScoreRequestQueue,
+        ask: ScoreRequest,
+        *,
+        scored: int = 0,
+        error: str | None = None,
+    ) -> None:
+        """Record how one score ended, and never raise doing it.
+
+        A lost conditional write means a person asked again while the councils ran. A store
+        fault means the record is stale. Neither is worth ending the worker for, because the
+        councils have already run and the verdicts are already written.
+
+        :param queue: The score queue.
+        :param ask: The claimed request.
+        :param scored: How many targets the run scored.
+        :param error: Why the run scored nothing, when it did.
+        """
+        try:
+            queue.finish(ask, scored=scored, error=error)
+        except (ScoreRequestError, StorageError) as exc:
+            LOGGER.warning("the score of %s could not record its end: %s", ask.target_id, exc)
+
     def _start_heartbeat(self, issue_key: str) -> asyncio.Task[None] | None:
         """Start the lease renewal task for one issue.
 
@@ -640,12 +918,14 @@ class Worker:
     ) -> WorkerReport:
         """Poll the queue until a stop condition holds.
 
-        Each poll reads two queues. It takes one requested Act turn first, and it asks Jira
-        for an issue only when no turn waits. A person waiting on a page is worth more than
-        the next issue, and a turn runs one stage rather than four.
+        Each poll reads two queues, and a poll that claims nothing reads a third. It takes
+        one requested Act turn first, and it asks Jira for an issue only when no turn waits.
+        A person waiting on a page is worth more than the next issue, and a turn runs one
+        stage rather than four. A poll that finds no issue then runs one requested score and
+        grooms the framework, in that order.
 
-        A turn does not count toward ``max_cycles``, because it is not a cycle. It does
-        count one poll, so ``max_polls`` still bounds the whole run.
+        Neither a turn nor a score counts toward ``max_cycles``, because neither is a cycle.
+        Both count one poll, so ``max_polls`` still bounds the whole run.
 
         :param max_cycles: Stop after this many cycles. ``0`` means no limit.
         :param max_polls: Stop after this many polls. ``0`` means no limit.
@@ -676,15 +956,23 @@ class Worker:
                 item = self.queue.next_item(jql)
                 if item is None:
                     report.idle_polls += 1
+                    # The score first, then the groom. The groom reads the verdicts the
+                    # score just wrote, so a target that dropped below the pass level gets
+                    # its issue drafted in this poll rather than in the next one.
+                    score = self._claim_score()
+                    if score is not None:
+                        await self.run_score(score)
                     self._groom()
                     if stop_when_idle:
                         report.stop = WorkerStop.IDLE
                         break
                 else:
                     result = await self.run_item(item)
-                    if result is not None:
+                    if isinstance(result, ErrandResult):
+                        report.errands.append(result)
+                    elif result is not None:
                         report.cycles.append(result)
-                    if 0 < max_cycles <= len(report.cycles):
+                    if 0 < max_cycles <= report.claims:
                         report.stop = WorkerStop.MAX_CYCLES
                         break
                 if 0 < max_polls <= report.polls:

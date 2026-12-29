@@ -12,6 +12,7 @@ import pytest
 
 from sodbreak.jira.queries import (
     FRAMEWORK_LABEL_PREFIX,
+    active_sprint_query,
     epic_queue,
     framework_label,
     label_query,
@@ -104,3 +105,33 @@ class TestTheDuplicateCheck:
 
     def test_no_epic_composes_nothing(self) -> None:
         assert label_query("", framework_label("a")) == ""
+
+
+class TestTheActiveSprint:
+    """The work page filters on sprint membership, and this query answers it."""
+
+    def test_the_query_names_the_epic_and_the_open_sprints(self) -> None:
+        assert active_sprint_query(EPIC) == 'parent = "ABC-12" AND sprint in openSprints()'
+
+    def test_the_query_calls_the_built_in_function(self) -> None:
+        """``openSprints()`` needs no field id, so this works on Cloud and on Data Center.
+
+        The sprint field carries a different custom field id on every instance. Naming the
+        id would mean one discovery call per instance and a stored mapping to keep. See
+        :func:`~sodbreak.jira.queries.active_sprint_query`.
+        """
+        query = active_sprint_query(EPIC)
+        assert "openSprints()" in query
+        assert "customfield" not in query
+
+    def test_the_query_carries_no_status_clause(self) -> None:
+        """This query answers membership alone. The work query answers what is open."""
+        assert "statusCategory" not in active_sprint_query(EPIC)
+
+    def test_the_query_carries_no_ordering(self) -> None:
+        """The caller reads the keys into a set, so an order would buy nothing."""
+        assert "ORDER BY" not in active_sprint_query(EPIC)
+
+    def test_no_epic_composes_nothing(self) -> None:
+        """A filter with no epic reports no membership rather than reading the whole board."""
+        assert active_sprint_query("") == ""
