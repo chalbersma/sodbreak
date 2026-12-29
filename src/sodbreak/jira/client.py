@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from requests.exceptions import HTTPError, RequestException
 
-from sodbreak.jira.queries import epic_queue
+from sodbreak.jira.queries import active_sprint_query, epic_queue
 from sodbreak.models.work import WorkItem
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
@@ -51,9 +51,14 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
 
     from sodbreak.config import Settings
 
-    # The draft is composed in :mod:`sodbreak.jira.groom`, which imports this module. So the
-    # type arrives here for the checker alone, and no import cycle exists at run time.
+    # Both drafts are composed in modules that import this one, so the types arrive here for
+    # the checker alone and no import cycle exists at run time. `create_issue` takes either,
+    # because it reads `missing()`, `fields()` and `labels` and nothing else.
     from sodbreak.jira.groom import TicketDraft
+    from sodbreak.jira.links import LinkDraft, PlanningDraft
+
+    #: Anything :meth:`JiraClient.create_issue` can file.
+    IssueDraft = TicketDraft | PlanningDraft
 
 __all__ = [
     "CLOUD_HOSTS",
@@ -145,10 +150,10 @@ def raise_for_status(status: int, body: str, *, what: str, hint: str = "") -> No
 class JiraApi(Protocol):
     """The part of ``atlassian.Jira`` that sodbreak calls.
 
-    Nine methods out of several hundred. Naming them makes the test double small, and it
+    Ten methods out of several hundred. Naming them makes the test double small, and it
     makes the upgrade surface obvious when the library moves.
 
-    Three of the nine carry a signature this project did not choose. ``issue_edit_comment``
+    Three of the ten carry a signature this project did not choose. ``issue_edit_comment``
     and ``add_attachment_object`` both take a keyword the library spells its own way, and
     ``remove_attachment`` takes an id rather than an issue key. A Protocol that tidied any of
     them would stop matching the call site.
@@ -192,6 +197,16 @@ class JiraApi(Protocol):
 
     def issue_add_comment(self, issue_key: str, comment: str) -> Any:
         """Add one comment to an issue."""
+        ...
+
+    def create_issue_link(self, data: dict) -> Any:
+        """Join two issues with one link.
+
+        The argument is the whole request object the REST route takes, so the caller names
+        the link type and both ends itself. :func:`~sodbreak.jira.links.causes_link` composes
+        it. The library declares the bare ``dict``, and this Protocol has to match the call
+        site.
+        """
         ...
 
     def issue_get_comments(self, issue_id: str) -> Any:
@@ -594,6 +609,39 @@ class JiraClient:
                 if total is None or start >= int(total):
                     return
 
+    def active_sprint_keys(self) -> set[str]:
+        """Read which issues under the epic sit in an open sprint.
+
+        Sprint is a per instance custom field, so this asks Jira with
+        :func:`~sodbreak.jira.queries.active_sprint_query` rather than reading the field. See
+        that function for why.
+
+        **A failure here returns an empty set rather than raising.** Not every board runs
+        sprints, and a board that does not makes the ``sprint`` field unknown, which Jira
+        answers with a 400. That is a filter on one web page. The queue is what reads this,
+        and a queue that stopped polling because a filter has no answer would be the worse
+        failure by a wide margin.
+
+        :returns: The issue keys in an open sprint. An empty set means none, or means Jira
+            could not answer, and the caller cannot tell those apart on purpose.
+        """
+        query = active_sprint_query(self._epic)
+        if not query:
+            return set()
+        try:
+            return {
+                str(issue["key"])
+                for issue in self.search(query)
+                if isinstance(issue.get("key"), str)
+            }
+        except (JiraError, RequestException) as exc:
+            LOGGER.warning(
+                "Jira could not answer which issues are in an open sprint, so the sprint "
+                "filter reports none: %s",
+                exc,
+            )
+            return set()
+
     def get_issue(self, issue_key: str) -> dict[str, Any]:
         """Read one issue.
 
@@ -653,7 +701,7 @@ class JiraClient:
         """
         return [self.work_item(issue) for issue in self.search(jql, max_issues=max_issues)]
 
-    def create_issue(self, draft: TicketDraft) -> WorkItem:
+    def create_issue(self, draft: IssueDraft) -> WorkItem:
         """File one drafted issue, and read it back as a work item.
 
         The create is the one irreversible step in the groom pass, so it carries two rules
@@ -696,7 +744,7 @@ class JiraClient:
             )
         return self.work_item(self.get_issue(str(key)))
 
-    def _create_failed(self, exc: HTTPError, draft: TicketDraft) -> str:
+    def _create_failed(self, exc: HTTPError, draft: IssueDraft) -> str:
         """Compose the message one refused create reports.
 
         :param exc: What ``atlassian-python-api`` raised.
@@ -743,6 +791,28 @@ class JiraClient:
             return "unknown, because Jira returned no list of issue types"
         names = sorted({_named(entry) for entry in found if _named(entry)})
         return ", ".join(names) if names else "unknown, because Jira named no issue type"
+
+    def link_issues(self, draft: LinkDraft) -> None:
+        """Join two issues with one link.
+
+        Jira answers a create with ``201`` and an empty body, so there is nothing to return.
+        A caller that wants the link back reads the issue.
+
+        A refused link raises, and the caller decides what that means.
+        :class:`~sodbreak.loop.errands.PlanningRun` catches it and keeps the child issue it
+        already filed, because the issue is the work and the link is the trail. The commonest
+        refusal is a link type name the site does not hold, which is
+        ``jira.causes_link_type``, so the message names it.
+
+        :param draft: The composed link, from :func:`~sodbreak.jira.links.causes_link`.
+        :raises JiraError: Jira refused the link.
+        """
+        api = self.ensure_api()
+        self._call(
+            f"Linking Jira issue {draft.outward_key} to {draft.inward_key} as "
+            f"{draft.link_type!r}, which is jira.causes_link_type",
+            lambda: api.create_issue_link(draft.payload()),
+        )
 
     def add_comment(self, issue_key: str, body: str) -> str:
         """Add one comment to an issue.

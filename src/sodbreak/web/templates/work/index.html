@@ -9,13 +9,30 @@
     issue.
   </p>
 
+  {# Each status link keeps the sprint filter, and the sprint link keeps the status. The two
+     filters answer different questions, so changing one must not clear the other. #}
   <nav class="filters">
-    <a href="{{ url_for('work.index') }}" class="{{ 'on' if not status }}">every status</a>
+    <a href="{{ url_for('work.index', sprint='1' if sprint else none) }}"
+       class="{{ 'on' if not status }}">every status</a>
     {% for value in statuses %}
-      <a href="{{ url_for('work.index', status=value.value) }}"
+      <a href="{{ url_for('work.index', status=value.value, sprint='1' if sprint else none) }}"
          class="{{ 'on' if status == value }}">{{ value }}</a>
     {% endfor %}
   </nav>
+
+  <nav class="filters">
+    <a href="{{ url_for('work.index', status=status.value if status else none) }}"
+       class="{{ 'on' if not sprint }}">every sprint</a>
+    <a href="{{ url_for('work.index', status=status.value if status else none, sprint='1') }}"
+       class="{{ 'on' if sprint }}">active sprint</a>
+  </nav>
+
+  {% if sprint %}
+    <p class="note">
+      Jira answers which issues sit in an open sprint, and sodbreak records the answer on each
+      poll. A board that runs no sprint leaves every issue out of this list.
+    </p>
+  {% endif %}
 
   <table>
     <thead>
@@ -24,6 +41,7 @@
         <th>Summary</th>
         <th>Status</th>
         <th>Jira status</th>
+        <th>Sprint</th>
         <th>Start delay</th>
         <th>Lease</th>
         <th>Branch</th>
@@ -35,8 +53,14 @@
         <tr class="status-{{ item.status }}">
           <td><a href="{{ url_for('work.detail', issue_key=item.key) }}">{{ item.key }}</a></td>
           <td>{{ item.summary }}</td>
-          <td>{{ item.status }}</td>
+          {# Waiting is not a status, so it rides beside one. An operator reading a queued row
+             that never runs needs to see the label that is holding it. #}
+          <td>
+            {{ item.status }}
+            {% if item.is_waiting() %}<span class="tag warn">sb:wait</span>{% endif %}
+          </td>
           <td>{{ item.jira_status or 'not recorded' }}</td>
+          <td>{{ 'active' if item.in_active_sprint else '' }}</td>
           {# An operator reading a quiet queue needs the difference between held and empty. #}
           <td>
             {% if item.is_held(now, start_delay) %}
@@ -55,7 +79,7 @@
           <td>{{ item.cycle_ids | length }}</td>
         </tr>
       {% else %}
-        <tr><td colspan="8">The queue holds no item with that status.</td></tr>
+        <tr><td colspan="9">The queue holds no item matching those filters.</td></tr>
       {% endfor %}
     </tbody>
   </table>

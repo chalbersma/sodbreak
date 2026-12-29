@@ -17,6 +17,12 @@ writes it on an issue it files. Neither one needs a lookup.
 Every function here is pure. A test reads the composed query with no Jira, no credential,
 and no private value.
 
+**A label also says what kind of work an issue is.** Those labels carry the ``sb:`` prefix
+rather than ``sbstandard:``, because none of them names a target. They live in
+:mod:`sodbreak.models.work` beside the model that reads them, next to
+:class:`~sodbreak.models.work.WorkKind`, because this package imports that module and not the
+other way around.
+
 :var FRAMEWORK_LABEL_PREFIX: What marks a label as a target binding.
 """
 
@@ -28,6 +34,7 @@ from sodbreak.models.target import TARGET_ID_PATTERN
 
 __all__ = [
     "FRAMEWORK_LABEL_PREFIX",
+    "active_sprint_query",
     "epic_queue",
     "framework_label",
     "label_query",
@@ -108,6 +115,29 @@ def epic_queue(epic: str) -> str:
     if not epic:
         return ""
     return f'parent = "{epic}" AND statusCategory != Done ORDER BY priority DESC, created ASC'
+
+
+def active_sprint_query(epic: str) -> str:
+    """Compose the query that names every issue in an open sprint.
+
+    Sprint membership is a per instance custom field, and its id differs between boards. So
+    this asks Jira for the answer instead of reading the field. ``openSprints()`` is a built
+    in JQL function, it works the same on Cloud and on Data Center, and it needs no field
+    discovery call.
+
+    What it gives up is the sprint name. A board can hold more than one open sprint, and this
+    query cannot say which one an issue belongs to. The Work Queue page filters rather than
+    labels, so a boolean is the whole answer it needs.
+
+    There is no status clause and no ordering. This query answers membership, and
+    :func:`epic_queue` has already decided what is open and in what order.
+
+    :param epic: The epic key, such as ``ABC-12``.
+    :returns: The query. An empty epic returns an empty string.
+    """
+    if not epic:
+        return ""
+    return f'parent = "{epic}" AND sprint in openSprints()'
 
 
 def label_query(epic: str, label: str) -> str:

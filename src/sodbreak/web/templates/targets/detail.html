@@ -52,6 +52,35 @@
   </section>
 
   <section>
+    <h2>Score this target</h2>
+    {% if score and score.is_waiting() %}
+      <p>
+        sodbreak will score this target. A worker runs the council on its next idle poll, and
+        the verdict above then moves.
+      </p>
+    {% else %}
+      {% if score and score.status == 'running' %}
+        <p>A worker is running the council for this target right now.</p>
+      {% elif score and score.error %}
+        <p class="note">The last score failed. It read: {{ score.error }}</p>
+      {% endif %}
+      <p class="note">
+        A cycle scores this target on its own schedule. Press this to score it sooner, which
+        is what a person who just changed the code wants.
+      </p>
+      <p class="note">
+        This button scores nothing by itself. A council runs for minutes and a page answers in
+        milliseconds, so it records the request and a worker runs the council on its next idle
+        poll. The run calls a model once per member per round.
+      </p>
+      <form method="post" action="{{ url_for('targets.score', target_id=target.id) }}">
+        {{ score_form.hidden_tag() }}
+        {{ score_form.score(class="button") }}
+      </form>
+    {% endif %}
+  </section>
+
+  <section>
     <h2>The Jira issue for this target</h2>
     {% if not fails %}
       <p>

@@ -5,10 +5,15 @@ template that raises, a ``url_for`` call that names a blueprint nobody registere
 field that no longer exists on a model. None of those show in a return value, and all three
 reach a person as a 500.
 
-Five forms write. The question page answers a question. The dashboard decides a maturity
-proposal. The work page and the cycle page both return a failed issue to the queue. The cycle
-page also asks for another Act turn. The target page asks sodbreak to file a Jira issue. Each
-one arrives as a form post, and :class:`TestCsrf` proves the token is checked.
+Nine forms write. The question page answers a question. The dashboard decides a maturity
+proposal. The work page and the cycle page both return a failed issue to the queue. The work
+page also starts a held issue and releases a waiting one. The cycle page asks for another Act
+turn. The target page asks sodbreak to file a Jira issue, and asks for a score of one target.
+The target list asks for a score of every active target, and sets the maturity goal. Each one
+arrives as a form post, and :class:`TestCsrf` proves the token is checked.
+
+A filter is not a form. Both work page filters are links, and so are both target page
+filters, so a person can bookmark one and none of them needs a token.
 
 The application builder lives in ``tests/test_web_api.py``, so a page and an endpoint read
 one configuration and one seeded store.
@@ -27,6 +32,7 @@ from sodbreak.models.cycle import CycleStatus, StageStatus
 from sodbreak.models.score import MaturityMove
 from sodbreak.models.usage import Usage
 from sodbreak.models.work import (
+    WAIT_LABEL,
     FrameworkTicket,
     QuestionStatus,
     TicketState,
@@ -34,7 +40,7 @@ from sodbreak.models.work import (
 )
 from sodbreak.models.worker import WorkerState
 from sodbreak.storage.base import StorageError
-from sodbreak.storage.keys import WORKER_PARTITION
+from sodbreak.storage.keys import WORKER_PARTITION, report_blob_key
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
 from sodbreak.web.context import EXTENSION_KEY
 from sodbreak.web.reader import StoreReader
@@ -45,6 +51,7 @@ from test_web_reader import (
     ANSWERED_QUESTION_ID,
     COUNCIL_ID,
     CYCLE_ID,
+    ERRAND_RUN_ID,
     ISSUE_KEY,
     OLD_CYCLE_ID,
     OPEN_QUESTION_ID,
@@ -652,6 +659,164 @@ class TestTheTargetTicket:
         assert client.post("/targets/nope/ticket", follow_redirects=True).status_code == 404
 
 
+class TestTheScoreButtons:
+    """Cover the two asks for a score, one per target and one for the whole registry.
+
+    Neither press runs a council. A council runs for minutes and a page answers in
+    milliseconds, so both write a record that a worker claims on its next idle poll.
+    :mod:`tests.test_loop_scoring_requests` covers the queue itself.
+    """
+
+    def scores(self, app: Flask) -> list[Any]:
+        """Read every score asked of the seeded project.
+
+        :param app: The application.
+        :returns: The requests, newest first.
+        """
+        return app.extensions[EXTENSION_KEY].writer.scores.pending()
+
+    def test_the_detail_page_offers_a_score(self, client: FlaskClient) -> None:
+        """Every target gets the button, because a passing one is what somebody doubts."""
+        assert "Score this target now" in page(client, f"/targets/{TARGET_IDS[0]}")
+
+    def test_the_listing_offers_a_sweep(self, client: FlaskClient) -> None:
+        assert "Score every active target" in page(client, "/targets/")
+
+    def test_the_listing_says_how_many_the_sweep_covers(self, client: FlaskClient) -> None:
+        """A press that runs one council per active target has to state the size first."""
+        body = page(client, "/targets/")
+        assert "2 targets are active at maturity 2" in body
+
+    def test_one_press_records_one_ask(self, app: Flask) -> None:
+        """The page writes a record. The worker runs the councils, and nothing else does."""
+        response = app.test_client().post(f"/targets/{TARGET_IDS[0]}/score")
+        assert response.status_code == 302
+        assert [one.target_id for one in self.scores(app)] == [TARGET_IDS[0]]
+
+    def test_the_press_says_what_happens_next(self, app: Flask) -> None:
+        """A person who presses and sees no verdict move needs to know a worker runs it."""
+        response = app.test_client().post(f"/targets/{TARGET_IDS[0]}/score", follow_redirects=True)
+        assert "next idle poll" in response.text
+
+    def test_the_page_then_says_the_score_is_asked_for(self, app: Flask) -> None:
+        """A second button on a reload would read as though the first press did nothing."""
+        client = app.test_client()
+        client.post(f"/targets/{TARGET_IDS[0]}/score")
+        body = page(client, f"/targets/{TARGET_IDS[0]}")
+        assert "will score this target" in body
+        assert "Score this target now" not in body
+
+    def test_the_sweep_records_one_ask_for_every_target(self, app: Flask) -> None:
+        """One record covers the sweep, because the worker reads the maturity when it runs."""
+        response = app.test_client().post("/targets/score")
+        assert response.status_code == 302
+        assert [one.target_id for one in self.scores(app)] == ["ALL"]
+
+    def test_the_sweep_is_not_one_target(self, app: Flask) -> None:
+        """A sweep and a single target occupy different slots, so neither cancels the other."""
+        client = app.test_client()
+        client.post("/targets/score")
+        client.post(f"/targets/{TARGET_IDS[0]}/score")
+        assert len(self.scores(app)) == 2
+
+    def test_a_second_press_queues_no_second_run(self, app: Flask) -> None:
+        """Two councils on one unchanged tree would bill twice and answer once."""
+        client = app.test_client()
+        client.post(f"/targets/{TARGET_IDS[0]}/score")
+        client.post(f"/targets/{TARGET_IDS[0]}/score")
+        assert len(self.scores(app)) == 1
+
+    def test_the_listing_shows_the_ask(self, app: Flask) -> None:
+        """One column lets a person read the whole board at once."""
+        client = app.test_client()
+        client.post(f"/targets/{TARGET_IDS[0]}/score")
+        assert "score-queued" in page(client, "/targets/")
+
+    def test_an_unknown_target_refuses_the_post(self, client: FlaskClient) -> None:
+        """An id nobody loaded names no policy, so a council would read nothing."""
+        assert client.post("/targets/nope/score").status_code == 404
+
+    def test_the_sweep_path_is_not_a_target(self, client: FlaskClient) -> None:
+        """``/targets/score`` posts the sweep, and no target may shadow that route."""
+        assert client.post("/targets/score").status_code == 302
+
+
+class TestTheMaturityGoal:
+    """Cover the widest write the web process owns.
+
+    Maturity decides which targets are active, so it decides what the councils score, what
+    the quorum counts, and which failures the groom files an issue for.
+    """
+
+    def read_maturity(self, records: MemoryRecordStore) -> int:
+        """Read the stored project maturity.
+
+        :param records: The record store.
+        :returns: The maturity.
+        """
+        return (
+            StoreReader(records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID)
+            .project()
+            .maturity
+        )
+
+    def test_the_listing_offers_the_goal(self, client: FlaskClient) -> None:
+        assert "Maturity goal" in page(client, "/targets/")
+
+    def test_the_field_shows_the_stored_level(self, client: FlaskClient) -> None:
+        """A person who filtered the list must not then move the goal by accident."""
+        body = page(client, "/targets/", maturity=1)
+        assert '<option selected value="2">' in body
+
+    def test_a_post_moves_the_goal(self, app: Flask, records: MemoryRecordStore) -> None:
+        response = app.test_client().post("/targets/maturity", data={"maturity": "5"})
+        assert response.status_code == 302
+        assert self.read_maturity(records) == 5
+
+    def test_the_flash_says_what_a_rise_does(self, app: Flask) -> None:
+        """A newly activated target reads level 1 until a council scores it."""
+        response = app.test_client().post(
+            "/targets/maturity", data={"maturity": "5"}, follow_redirects=True
+        )
+        assert "reads level 1 until a council scores it" in response.text
+
+    def test_the_flash_says_the_rule_still_moves_it(self, app: Flask) -> None:
+        """A person who sets a goal and watches it move needs to know what moved it."""
+        response = app.test_client().post(
+            "/targets/maturity", data={"maturity": "5"}, follow_redirects=True
+        )
+        assert "promotion rule still proposes" in response.text
+
+    def test_a_rise_widens_the_active_set(self, app: Flask) -> None:
+        """This is the whole point of the dial, so the page has to show it moved."""
+        client = app.test_client()
+        client.post("/targets/maturity", data={"maturity": "5"})
+        assert "3 targets are active at maturity 5" in page(client, "/targets/")
+
+    def test_a_level_outside_the_range_is_refused(
+        self, app: Flask, records: MemoryRecordStore
+    ) -> None:
+        """The select cannot send this. A hand written post is not a select."""
+        response = app.test_client().post(
+            "/targets/maturity", data={"maturity": "99"}, follow_redirects=True
+        )
+        assert "that form is stale" in response.text
+        assert self.read_maturity(records) == 2
+
+    def test_a_missing_level_is_refused(self, app: Flask, records: MemoryRecordStore) -> None:
+        assert app.test_client().post("/targets/maturity", data={}).status_code == 302
+        assert self.read_maturity(records) == 2
+
+    def test_the_open_proposal_survives(self, app: Flask, records: MemoryRecordStore) -> None:
+        """The promotion rule owns the proposal. A goal change is not a decision on it."""
+        app.test_client().post("/targets/maturity", data={"maturity": "5"})
+        state = StoreReader(
+            records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID
+        ).project()
+        assert state.proposal is not None
+        assert state.proposal.move is MaturityMove.PROMOTE
+
+
 class TestCycles:
     def test_the_listing_shows_both_cycles(self, client: FlaskClient) -> None:
         """The page reads the status index, one status at a time."""
@@ -1028,6 +1193,86 @@ class TestWork:
         assert body.index("cy-new") < body.index(">latest<") < body.index("cy-old")
 
 
+class TestWhatAnErrandLeft:
+    """The detail page shows the report and the children an errand produced.
+
+    The report is the one text on this page a model wrote rather than a person. It renders
+    inside a block for the same reason the description does, so the escaping test here is
+    not a duplicate of the one above. It covers different text from a different writer.
+    """
+
+    #: The blob key the fixture writes the report under.
+    KEY = report_blob_key(ISSUE_KEY, ERRAND_RUN_ID)
+
+    def put_report(self, records: MemoryRecordStore, blobs: MemoryBlobStore, body: str) -> None:
+        """Make the seeded issue read as a finished ``sb:report`` errand.
+
+        :param records: The record store.
+        :param blobs: The blob store.
+        :param body: The markdown the errand wrote.
+        """
+        blobs.put_text(self.KEY, body)
+        put_work(
+            records,
+            make_work_item().model_copy(update={"labels": ["sb:report"], "report_key": self.KEY}),
+        )
+
+    def test_the_report_renders(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        self.put_report(records, blobs, "# What the run found\n\nNothing blocks the move.\n")
+        body = page(client, f"/work/{ISSUE_KEY}")
+        assert "Nothing blocks the move." in body
+        assert self.KEY in body
+
+    def test_the_report_renders_as_text_rather_than_markup(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """A model wrote this, and a model reads whatever the repository holds."""
+        self.put_report(records, blobs, "<script>alert(1)</script>")
+        body = page(client, f"/work/{ISSUE_KEY}")
+        assert "<script>alert(1)</script>" not in body
+        assert "&lt;script&gt;" in body
+
+    def test_an_absent_report_says_so(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The item says the run finished, so the page has to account for the empty read."""
+        put_work(records, make_work_item().model_copy(update={"report_key": self.KEY}))
+        assert "holds no readable report" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_cycle_item_shows_no_report_section(self, client: FlaskClient) -> None:
+        """The seeded item is cycle work, and a cycle writes no report."""
+        assert "<h2>Report</h2>" not in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_the_filed_children_link_to_their_own_pages(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Each child is ordinary cycle work, so each has a page of its own."""
+        put_work(records, make_work_item().model_copy(update={"filed_keys": ["SOD-900"]}))
+        assert "/work/SOD-900" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_the_work_kind_reads_off_the_labels(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A label decides the kind, so the page says which kind the label chose."""
+        put_work(records, make_work_item().model_copy(update={"labels": ["sb:ops"]}))
+        body = page(client, f"/work/{ISSUE_KEY}")
+        assert "opens no pull request" in body
+
+
 class TestRequeue:
     """Cover the one button that puts a failed issue back in the queue.
 
@@ -1243,6 +1488,174 @@ class TestTheStartNowButton:
         """An operator reading a quiet queue needs the difference between held and empty."""
         self.hold(records)
         assert "held" in page(client, "/work/")
+
+
+class TestTheReleaseWaitButton:
+    """A person lets one waiting issue run once, and the label stays on the issue.
+
+    The start delay button and this one look alike and differ on one point. A waived delay
+    never needs waiving again. A label does not run out, so this release covers one run.
+    """
+
+    @staticmethod
+    def wait(records: MemoryRecordStore) -> None:
+        """Make the seeded issue read queued, carrying the ``sb:wait`` label.
+
+        :param records: The record store.
+        """
+        put_work(
+            records,
+            make_work_item(status=WorkItemStatus.QUEUED, leased=False).model_copy(
+                update={"labels": ["security", WAIT_LABEL]}
+            ),
+        )
+
+    def test_a_waiting_item_shows_the_button(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person reading a queued item that never runs needs the override on that page."""
+        self.wait(records)
+        assert "Run this issue once" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_waiting_item_says_what_holds_it(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Nothing ever happens to a waiting item, so the page has to say why."""
+        self.wait(records)
+        assert "sb:wait" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_an_unlabelled_item_hides_the_button(self, client: FlaskClient) -> None:
+        """The seeded item carries no wait label, so nothing holds it."""
+        assert "Run this issue once" not in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_the_post_releases_one_run(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """The worker claims the item on its next poll, which is the whole point."""
+        self.wait(records)
+        response = client.post(f"/work/{ISSUE_KEY}/release", data={"release": "Run once"})
+        assert response.status_code == 302
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.skip_wait_label is True
+        assert item.is_waiting() is False
+
+    def test_the_post_keeps_the_label(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """No Jira field is written here. Ending the wait for good happens on the board."""
+        self.wait(records)
+        client.post(f"/work/{ISSUE_KEY}/release", data={"release": "Run once"})
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert WAIT_LABEL in item.labels
+
+    def test_the_post_redirects_back_to_the_item(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A person stays where they were, and the page then shows no button."""
+        self.wait(records)
+        response = client.post(f"/work/{ISSUE_KEY}/release", data={"release": "Run once"})
+        assert response.headers["Location"].endswith(f"/work/{ISSUE_KEY}")
+
+    def test_it_flashes_that_the_wait_returns(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """One run, not every run. A person who read this as permanent would be surprised."""
+        self.wait(records)
+        client.post(f"/work/{ISSUE_KEY}/release", data={"release": "Run once"})
+        assert "waits again" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_a_running_item_flashes_the_reason(self, client: FlaskClient) -> None:
+        """A stale page still carries the button, so the refusal reaches a person here."""
+        put_work(
+            MemoryRecordStore(),
+            make_work_item(status=WorkItemStatus.RUNNING, leased=True),
+        )
+        client.post(f"/work/{ISSUE_KEY}/release", data={"release": "Run once"})
+        assert "carries no sb:wait" in page(client, f"/work/{ISSUE_KEY}")
+
+    def test_an_unknown_issue_flashes_the_reason(self, client: FlaskClient) -> None:
+        """A typed URL reaches this route, and a person reads a sentence rather than a 500."""
+        response = client.post("/work/SOD-999/release", data={"release": "Run once"})
+        assert response.status_code == 302
+        assert "no work item exists" in page(client, "/work/")
+
+    def test_the_list_page_names_the_waiting_state(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A queued row that never runs reads as a stuck queue without this."""
+        self.wait(records)
+        assert "sb:wait" in page(client, "/work/")
+
+
+class TestTheSprintFilter:
+    """The work page filters on the sprint Jira reports, which a refresh records per poll."""
+
+    @staticmethod
+    def in_sprint(records: MemoryRecordStore) -> None:
+        """Put the seeded issue in an open sprint.
+
+        :param records: The record store.
+        """
+        put_work(records, make_work_item().model_copy(update={"in_active_sprint": True}))
+
+    def test_the_page_offers_the_filter(self, client: FlaskClient) -> None:
+        assert "active sprint" in page(client, "/work/")
+
+    def test_the_filter_keeps_an_item_in_an_open_sprint(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        self.in_sprint(records)
+        assert ISSUE_KEY in page(client, "/work/", sprint="1")
+
+    def test_the_filter_drops_an_item_outside_every_sprint(self, client: FlaskClient) -> None:
+        """The seeded item sits in no sprint, so the filtered page has to leave it out."""
+        assert ISSUE_KEY not in page(client, "/work/", sprint="1")
+
+    def test_no_filter_shows_every_item(self, client: FlaskClient) -> None:
+        assert ISSUE_KEY in page(client, "/work/")
+
+    def test_the_filter_combines_with_the_status(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Two different questions, so changing one must not clear the other."""
+        self.in_sprint(records)
+        assert ISSUE_KEY in page(client, "/work/", status="running", sprint="1")
+        assert ISSUE_KEY not in page(client, "/work/", status="failed", sprint="1")
+
+    def test_the_status_links_keep_the_sprint_filter(self, client: FlaskClient) -> None:
+        assert "status=running&amp;sprint=1" in page(client, "/work/", sprint="1")
+
+    def test_the_sprint_link_keeps_the_status(self, client: FlaskClient) -> None:
+        found = page(client, "/work/", status="running")
+        assert "status=running&amp;sprint=1" in found
+
+    def test_a_filter_takes_no_token(self, client: FlaskClient) -> None:
+        """Both filters are links rather than a form, so a bookmark works and CSRF applies not."""
+        assert client.get("/work/", query_string={"sprint": "1"}).status_code == 200
 
 
 class TestTheTokenCeilingField:
@@ -2077,8 +2490,12 @@ class TestCsrf:
             (f"/questions/{ISSUE_KEY}/{OPEN_QUESTION_ID}/answer", {"answer": "yes"}),
             (f"/work/{ISSUE_KEY}/requeue", {"requeue": "Try again"}),
             (f"/work/{ISSUE_KEY}/start", {"start": "Start now"}),
+            (f"/work/{ISSUE_KEY}/release", {"release": "Run once"}),
             (f"/cycles/{CYCLE_ID}/say", {"message": "fix the lint error"}),
             (f"/targets/{TARGET_IDS[1]}/ticket", {"request": "File this issue"}),
+            (f"/targets/{TARGET_IDS[1]}/score", {"score": "Score this target"}),
+            ("/targets/score", {"score": "Score every active target"}),
+            ("/targets/maturity", {"maturity": "5"}),
         ],
     )
     def test_a_post_with_no_token_is_refused(
@@ -2198,6 +2615,40 @@ class TestCsrf:
         item = reader.work_item(ISSUE_KEY)
         assert item is not None
         assert item.skip_start_delay is False
+
+    def test_the_release_form_checks_the_token_too(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """Same shape as the start form, and the same inner check has to hold it.
+
+        The test exempts the view function rather than the blueprint, which leaves the
+        handler's own token check as the only guard. It must still refuse, and the issue must
+        keep waiting.
+        """
+        seed(records, blobs)
+        put_work(
+            records,
+            make_work_item(status=WorkItemStatus.QUEUED, leased=False).model_copy(
+                update={"labels": [WAIT_LABEL]}
+            ),
+        )
+        app = make_app(records, blobs, registry)
+        app.config.update(WTF_CSRF_ENABLED=True)
+        app.extensions["csrf"].exempt("sodbreak.web.views.work.release")
+        response = app.test_client().post(
+            f"/work/{ISSUE_KEY}/release",
+            data={"release": "Run this issue once"},
+            follow_redirects=True,
+        )
+        assert "that form is stale" in response.text
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert item.skip_wait_label is False
 
     def test_the_say_form_checks_the_token_too(
         self,

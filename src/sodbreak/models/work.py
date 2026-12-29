@@ -11,6 +11,18 @@ A start delay holds a new issue back. :meth:`WorkItem.is_held` runs the clock fr
 Jira created the issue, which Jira never moves, so an edit does not extend the wait. It is a
 separate question from :meth:`WorkItem.is_claimable`, which answers about the lease alone.
 
+The ``sb:wait`` label holds an issue back with no clock at all, and that is a third separate
+question. :meth:`WorkItem.is_waiting` answers it. A person releases one run from the work
+page, which sets :attr:`WorkItem.skip_wait_label`, and the run consumes the flag. The label
+stays on the issue, so the next cycle waits again. That is the point of it: a ticket under
+``sb:wait`` moves when somebody says so and never on its own.
+
+**A label also says what kind of work the issue is.** :class:`WorkKind` is the answer, and
+:meth:`WorkItem.kind` reads it off the labels. An unlabelled issue is a
+:attr:`WorkKind.CYCLE`, which is the four stage loop that ends in a pull request. The other
+three kinds run a smaller shape, see :mod:`sodbreak.loop.errands`. The labels sit here rather
+than in :mod:`sodbreak.jira.queries` because that package imports this module.
+
 A question is how the loop reaches a person. Two things raise one. The loop may need an
 answer it cannot derive, and the Act stage may hit an approval gate. Both land in one queue,
 so a human reads one list rather than two.
@@ -26,6 +38,10 @@ drafts an issue for a failing target, and the ticket record tracks that draft fr
 other issue, and one planner path serves both sources.
 
 :var SECONDS_PER_DAY: How many seconds one day holds. The refile window counts in days.
+:var WAIT_LABEL: Hold this issue out of the queue until a person asks for it.
+:var OPS_LABEL: Run this issue as an operations errand.
+:var TICKET_LABEL: Run this issue as a planning errand that files Jira issues.
+:var REPORT_LABEL: Run this issue as a planning errand that writes a markdown report.
 """
 
 from __future__ import annotations
@@ -39,7 +55,11 @@ from pydantic import BaseModel, Field
 
 __all__ = [
     "DONE_CATEGORY",
+    "OPS_LABEL",
+    "REPORT_LABEL",
     "SECONDS_PER_DAY",
+    "TICKET_LABEL",
+    "WAIT_LABEL",
     "CycleNote",
     "FrameworkTicket",
     "IssueSummary",
@@ -51,6 +71,7 @@ __all__ = [
     "TicketState",
     "WorkItem",
     "WorkItemStatus",
+    "WorkKind",
 ]
 
 #: How many seconds one day holds. The refile window counts whole days.
@@ -59,6 +80,51 @@ SECONDS_PER_DAY = 86_400
 #: The status category key Jira gives every status that means the work is over. A board
 #: owner renames a status freely and cannot rename a category, so this value is stable.
 DONE_CATEGORY = "done"
+
+#: Hold this issue out of the queue. A person releases one run from the work page, and the
+#: label keeps holding afterwards.
+WAIT_LABEL = "sb:wait"
+
+#: Run this issue as an operations errand. The repository mounts read only, and the run ends
+#: in a comment rather than a pull request.
+OPS_LABEL = "sb:ops"
+
+#: Run this issue as a planning errand that files Jira issues, each linked back to it.
+TICKET_LABEL = "sb:ticket"
+
+#: Run this issue as a planning errand that writes a markdown report.
+REPORT_LABEL = "sb:report"
+
+
+class WorkKind(enum.StrEnum):
+    """What shape of run one issue asks for.
+
+    A label decides this, so the Jira board stays the control surface. An issue carrying none
+    of the labels is a :attr:`CYCLE`, which is what every issue was before these existed.
+
+    The three errand kinds share two properties. The repository mounts read only, and the run
+    produces no pull request. They differ in what they deliver.
+    """
+
+    #: Improve, Plan, Act, Observe. Ends in a pull request.
+    CYCLE = "cycle"
+    #: Use the application rather than change it. Ends in a comment on the issue.
+    OPS = "ops"
+    #: Decide or research a topic, then file Jira issues that link back to this one.
+    TICKET = "ticket"
+    #: Decide or research a topic, then write a markdown report.
+    REPORT = "report"
+
+
+#: Which label names which kind, in the order a conflict resolves. An issue carrying two kind
+#: labels takes the first match here rather than failing, because a frozen issue reports
+#: nothing to the person who mislabelled it. ``sb:ops`` wins, because it is the one kind that
+#: may reach something outside the repository, and the narrower reading is the safer one.
+KIND_LABELS: tuple[tuple[str, WorkKind], ...] = (
+    (OPS_LABEL, WorkKind.OPS),
+    (TICKET_LABEL, WorkKind.TICKET),
+    (REPORT_LABEL, WorkKind.REPORT),
+)
 
 
 class WorkItemStatus(enum.StrEnum):
@@ -193,9 +259,17 @@ class WorkItem(BaseModel):
         gt=0.0,
         description="Scale the cycle token ceiling for the next cycle alone, then clear.",
     )
+    in_active_sprint: bool = Field(
+        default=False,
+        description="Jira reports the issue in an open sprint. The Work Queue page filters on it.",
+    )
     skip_start_delay: bool = Field(
         default=False,
         description="A person asked to start this issue before the delay elapsed.",
+    )
+    skip_wait_label: bool = Field(
+        default=False,
+        description="A person released this issue for one run, despite its sb:wait label.",
     )
     refresh_from_origin: bool = Field(
         default=False,
@@ -205,7 +279,33 @@ class WorkItem(BaseModel):
         default=False,
         description="Throw the work branch away and start the next cycle from the default branch.",
     )
+    report_key: str = Field(
+        default="",
+        description="The blob key of the markdown an sb:report run wrote. Empty means none.",
+    )
+    filed_keys: list[str] = Field(
+        default_factory=list,
+        description="The Jira issues an sb:ticket run filed, in file order.",
+    )
     updated_at: datetime | None = None
+
+    @property
+    def kind(self) -> WorkKind:
+        """Report what shape of run this issue asks for.
+
+        The labels decide. :data:`KIND_LABELS` holds the order a conflict resolves in, and
+        the reason for that order.
+
+        A label comparison is case folded, because Jira accepts ``SB:Ops`` as readily as
+        ``sb:ops`` and a person typing a label by hand gets to be inconsistent.
+
+        :returns: The kind. An issue carrying no kind label is a :attr:`WorkKind.CYCLE`.
+        """
+        carried = {label.casefold() for label in self.labels}
+        for label, kind in KIND_LABELS:
+            if label in carried:
+                return kind
+        return WorkKind.CYCLE
 
     def is_claimable(self, now: datetime) -> bool:
         """Report whether a worker may claim this item.
@@ -216,6 +316,26 @@ class WorkItem(BaseModel):
         if self.status in (WorkItemStatus.DONE, WorkItemStatus.FAILED):
             return False
         return self.lease is None or self.lease.is_expired(now)
+
+    def is_waiting(self) -> bool:
+        """Report whether the ``sb:wait`` label holds this item out of the queue.
+
+        This is a third question beside :meth:`is_claimable` and :meth:`is_held`, and it is
+        kept apart for the same reason those two are. Each one has a different cause and a
+        different cure, and a page that printed one answer for all three could not say what
+        a person has to do about it.
+
+        The wait has no clock. A ``sb:wait`` ticket moves when a person releases it on the
+        work page and never on its own. The release covers one run, so this reads
+        :attr:`skip_wait_label` rather than removing the label from Jira. sodbreak writes no
+        Jira field, and a person who labelled an issue keeps the right to decide when it
+        stops being labelled.
+
+        :returns: True when a worker must leave the item alone.
+        """
+        if self.skip_wait_label:
+            return False
+        return WAIT_LABEL in {label.casefold() for label in self.labels}
 
     def is_finished(self) -> bool:
         """Report whether anybody still expects work on this issue in Jira.

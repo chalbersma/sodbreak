@@ -81,10 +81,14 @@ class FakeApi:
         :param pages: One answer per search call, in order.
         """
         self.pages = list(pages or [])
+        self.sprint_keys: set[str] = set()
+        self.sprint_error = False
         self.issues: dict[str, Any] = {}
         self.comments: dict[str, list[dict[str, Any]]] = {}
         self.created: list[dict[str, Any]] = []
         self.create_raises: Exception | None = None
+        self.links: list[dict[str, Any]] = []
+        self.link_raises: Exception | None = None
         self.next_issue_number = 400
         self.added: list[tuple[str, str]] = []
         self.edited: list[tuple[str, str, str, bool]] = []
@@ -94,11 +98,28 @@ class FakeApi:
         self.next_comment_id = 100
         self.next_attachment_id = 900
 
-    def _page(self) -> Any:
+    def _page(self, jql: str = "") -> Any:
         """Return the next scripted search answer.
 
+        The sprint query answers from :attr:`sprint_keys` rather than from the script.
+        :meth:`~sodbreak.jira.queue.WorkQueue.refresh` runs two searches per poll, and a
+        sprint query that consumed a scripted page would leave every queue test reading an
+        empty work queue. A test that cares about sprints fills the set instead, and every
+        other test keeps one scripted page per refresh.
+
+        :attr:`sprint_error` models a board that runs no sprint. Jira answers 400 there,
+        because the ``sprint`` field is unknown to it, and that is the case the client has
+        to survive rather than raise.
+
+        :param jql: The query, so this can tell the two searches apart.
         :returns: The answer.
+        :raises JiraError: When :attr:`sprint_error` holds and this is the sprint query.
         """
+        if "openSprints()" in jql:
+            if self.sprint_error:
+                raise JiraError("Field 'sprint' does not exist or is not searchable")
+            keys = sorted(self.sprint_keys)
+            return {"issues": [{"key": key} for key in keys], "total": len(keys)}
         if not self.pages:
             return {"issues": [], "total": 0}
         return self.pages.pop(0)
@@ -113,7 +134,7 @@ class FakeApi:
         :returns: The next scripted answer.
         """
         self.calls.append(("jql", {"jql": jql, "fields": fields, "start": start, "limit": limit}))
-        return self._page()
+        return self._page(jql)
 
     def enhanced_jql(
         self,
@@ -133,7 +154,7 @@ class FakeApi:
         self.calls.append(
             ("enhanced_jql", {"jql": jql, "fields": fields, "token": nextPageToken, "limit": limit})
         )
-        return self._page()
+        return self._page(jql)
 
     def issue(self, key: str, fields: Any = "*all") -> Any:
         """Answer a single issue read.
@@ -173,6 +194,19 @@ class FakeApi:
             },
         }
         return {"key": key, "id": str(self.next_issue_number)}
+
+    def create_issue_link(self, data: dict) -> Any:
+        """Record one issue link.
+
+        :param data: The whole request object the REST route takes.
+        :returns: An empty answer, as Jira sends with its ``201``.
+        :raises Exception: Whatever :attr:`link_raises` holds.
+        """
+        self.calls.append(("create_issue_link", {"data": data}))
+        if self.link_raises is not None:
+            raise self.link_raises
+        self.links.append(data)
+        return None
 
     def issue_add_comment(self, issue_key: str, comment: str) -> Any:
         """Record a posted comment.
@@ -1225,6 +1259,7 @@ class TestTheProtocol:
             "enhanced_jql",
             "issue",
             "issue_create",
+            "create_issue_link",
             "issue_add_comment",
             "issue_edit_comment",
             "issue_get_comments",

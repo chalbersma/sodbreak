@@ -400,6 +400,39 @@ class TestTheFlagIsTheGate:
         assert api.created == []
         assert channel.get(TARGET_ID) is None
 
+    def test_the_default_says_why_it_filed_nothing(
+        self,
+        records: MemoryRecordStore,
+        api: FakeApi,
+        registry: TargetRegistry,
+        no_config_file: Path,
+    ) -> None:
+        """A draft waiting on a setting and a draft waiting on a person read the same.
+
+        That cost hours once. The flag was set in a shell, the host resolved it, and
+        `compose.yaml` forwarded no such name, so every pass reported a draft and the log
+        gave no reason to look at the container environment.
+        """
+        seed_failing(records, make_verdict())
+        channel = build(records, api, registry, make_settings(no_config_file))
+        report = channel.run_once()
+        assert len(report.notes) == 1
+        assert "jira.auto_file_framework is off" in report.notes[0]
+        assert "SODBREAK_JIRA_AUTO_FILE_FRAMEWORK=true" in report.notes[0]
+
+    def test_the_flag_leaves_the_note_out(
+        self,
+        records: MemoryRecordStore,
+        api: FakeApi,
+        registry: TargetRegistry,
+        no_config_file: Path,
+    ) -> None:
+        """A groom that files needs no explanation of why it did not."""
+        seed_failing(records, make_verdict())
+        settings = make_settings(no_config_file, auto_file_framework=True)
+        report = build(records, api, registry, settings).run_once()
+        assert report.notes == []
+
     def test_the_flag_files_the_issue(
         self,
         records: MemoryRecordStore,

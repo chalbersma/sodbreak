@@ -168,7 +168,13 @@ INSTANCES: dict[type[BaseModel], BaseModel] = {
     # shared builder. This class asks whether every field round trips, not whether the
     # combination is one a real queue produces.
     WorkItem: make_work_item().model_copy(
-        update={"token_multiplier": 2.0, "resolved_at": _NOW, "status_category": "indeterminate"},
+        update={
+            "token_multiplier": 2.0,
+            "resolved_at": _NOW,
+            "status_category": "indeterminate",
+            "report_key": "reports/ABC-401/errand-20261208T120000-abc123.md",
+            "filed_keys": ["ABC-402"],
+        },
     ),
     TicketDraft: TicketDraft(
         target_id="demo-one",

@@ -8,10 +8,24 @@ The detail page renders the markdown body as plain text inside a block rather th
 A target file is trusted content today, but a later phase may load a target from a
 repository under development, and that content is not trusted.
 
-The detail page also carries the one write in this blueprint. A failing target gets a
-drafted Jira issue, and the button records a request for it. **That record makes the worker
-write to a real Jira board.** The web process holds no Jira credential, so it cannot file
-the issue itself. See :meth:`~sodbreak.web.writer.StoreWriter.request_ticket`.
+This blueprint carries four writes, and every one of them hands work to the worker rather
+than doing it here.
+
+A failing target gets a drafted Jira issue, and the button records a request for it. **That
+record makes the worker write to a real Jira board.** The web process holds no Jira
+credential, so it cannot file the issue itself. See
+:meth:`~sodbreak.web.writer.StoreWriter.request_ticket`.
+
+Two buttons ask for a score, one on the list page for every active target and one on the
+detail page for a single target. **A score spends money.** A council run calls a model once
+per member per round, and the sweep runs one council per active target. A web request also
+cannot wait minutes for that, so both record a request and the worker runs the councils on
+its next idle poll. See :meth:`~sodbreak.web.writer.StoreWriter.request_score`.
+
+The last one is the maturity goal, and it is the widest write in the web process. Maturity
+decides which targets are active, which decides what the councils score, what the quorum
+counts, and which failures the groom files an issue for. See
+:meth:`~sodbreak.web.writer.StoreWriter.set_maturity`.
 """
 
 from __future__ import annotations
@@ -21,9 +35,15 @@ import datetime as dt
 from flask import Blueprint, abort, flash, redirect, render_template, request, url_for
 from werkzeug.wrappers import Response
 
+from sodbreak.storage.keys import EVERY_TARGET
 from sodbreak.web.context import context
-from sodbreak.web.forms import RequestTicketForm
-from sodbreak.web.writer import TicketError
+from sodbreak.web.forms import (
+    MaturityGoalForm,
+    RequestTicketForm,
+    ScoreAllForm,
+    ScoreTargetForm,
+)
+from sodbreak.web.writer import MaturityError, ScoreError, TicketError
 
 __all__ = ["bp"]
 
@@ -36,6 +56,10 @@ def index() -> str:
 
     A ``tag`` or ``maturity`` query value filters the list. The filter links on the page
     carry them, so a person needs no form.
+
+    The page also carries the two project wide writes: the maturity goal, and a score of
+    every active target. The goal field shows the stored maturity rather than the filter, so
+    a person who filtered the list does not then move the goal by accident.
 
     :returns: The page.
     """
@@ -50,16 +74,22 @@ def index() -> str:
         wanted = {target.id for target in registry.by_tag(tag)}
         found = [target for target in found if target.id in wanted]
     latest = {verdict.target_id: verdict for verdict in ctx.reader.target_verdicts()}
+    state = ctx.reader.project()
     return render_template(
         "targets/index.html",
         targets=sorted(found, key=lambda target: target.id),
         verdicts=latest,
         tickets={ticket.target_id: ticket for ticket in ctx.groom.tickets()},
+        scores={ask.target_id: ask for ask in ctx.writer.scores.pending()},
+        every_target=EVERY_TARGET,
+        active_count=len(registry.active(state.maturity)),
         tags=registry.tags(),
         maturity=maturity,
         tag=tag,
-        state=ctx.reader.project(),
+        state=state,
         pass_level=ctx.reader.pass_level,
+        score_form=ScoreAllForm(),
+        goal_form=MaturityGoalForm(maturity=state.maturity),
     )
 
 
@@ -71,6 +101,10 @@ def detail(target_id: str) -> str:
     draft is composed rather than read, because
     :func:`~sodbreak.jira.groom.draft_for` is pure. So the preview on this page and the
     filed issue are the same bytes.
+
+    Every target gets the score button, failing or not. A person asks for a score to find out
+    where a target stands, and a target that passed last cycle is exactly the one somebody
+    doubts.
 
     :param target_id: The target id.
     :returns: The page.
@@ -95,6 +129,8 @@ def detail(target_id: str) -> str:
         auto_file=ctx.settings.jira.auto_file_framework,
         now=dt.datetime.now(tz=dt.UTC),
         form=RequestTicketForm(),
+        score=ctx.writer.scores.get(target_id),
+        score_form=ScoreTargetForm(),
     )
 
 
@@ -126,3 +162,87 @@ def ticket(target_id: str) -> Response:
             "ok",
         )
     return redirect(url_for("targets.detail", target_id=target_id))
+
+
+@bp.route("/score", methods=["POST"])
+def score_all() -> Response:
+    """Ask the worker to score every active target.
+
+    **This write spends money.** It runs one council per active target, and each council
+    calls a model once per member per round. The page states how many targets that is, so a
+    person presses it knowing the size.
+
+    :returns: A redirect back to the list.
+    """
+    form = ScoreAllForm()
+    if not form.validate_on_submit():
+        flash("that form is stale. Reload the page and try again.", "error")
+        return redirect(url_for("targets.index"))
+    try:
+        context().writer.request_score()
+    except ScoreError as exc:
+        flash(str(exc), "error")
+    else:
+        flash(
+            "sodbreak will score every active target. The worker runs the councils on its "
+            "next idle poll, and the verdicts on this page then move.",
+            "ok",
+        )
+    return redirect(url_for("targets.index"))
+
+
+@bp.route("/<target_id>/score", methods=["POST"])
+def score(target_id: str) -> Response:
+    """Ask the worker to score one target.
+
+    A second press replaces the first rather than queueing a second council run. So a person
+    who reloads and presses again spends nothing extra.
+
+    :param target_id: The target id.
+    :returns: A redirect back to the target.
+    """
+    if target_id not in context().registry:
+        abort(404)
+    form = ScoreTargetForm()
+    if not form.validate_on_submit():
+        flash("that form is stale. Reload the page and try again.", "error")
+        return redirect(url_for("targets.detail", target_id=target_id))
+    try:
+        context().writer.request_score(target_id)
+    except ScoreError as exc:
+        flash(str(exc), "error")
+    else:
+        flash(
+            f"sodbreak will score {target_id}. The worker runs the council on its next idle "
+            "poll, and the verdict on this page then moves.",
+            "ok",
+        )
+    return redirect(url_for("targets.detail", target_id=target_id))
+
+
+@bp.route("/maturity", methods=["POST"])
+def maturity() -> Response:
+    """Set the maturity the project aims at.
+
+    This decides which targets are active, so it decides what every later cycle scores. The
+    flash says what a rise does to the dashboard, because a newly activated target reads as
+    level 1 until a council scores it and that looks like a regression.
+
+    :returns: A redirect back to the list.
+    """
+    form = MaturityGoalForm()
+    if not form.validate_on_submit():
+        flash("that form is stale. Reload the page and try again.", "error")
+        return redirect(url_for("targets.index"))
+    try:
+        state = context().writer.set_maturity(int(form.maturity.data))
+    except MaturityError as exc:
+        flash(str(exc), "error")
+    else:
+        flash(
+            f"the project now aims at maturity {state.maturity}. A target activated by the "
+            "change reads level 1 until a council scores it, so ask for a score next. The "
+            "promotion rule still proposes its own moves from here.",
+            "ok",
+        )
+    return redirect(url_for("targets.index"))

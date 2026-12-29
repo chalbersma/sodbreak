@@ -613,7 +613,30 @@ class GroomChannel:
         report.failing = len(verdicts)
         for verdict in verdicts:
             self._one_target(verdict, report, dry_run=dry_run)
+        self._explain_drafts(report)
         return report
+
+    def _explain_drafts(self, report: GroomReport) -> None:
+        """Say why a draft went no further, when the answer is a setting rather than a person.
+
+        A draft waits for one of two things, and the count alone does not say which. It may
+        wait for a person to press the button on the targets page, or it may wait for a
+        setting nobody has turned on. Those read the same in a log, and that cost hours once:
+        ``jira.auto_file_framework`` was set in a shell, the host resolved it, and the
+        container never received it, so every pass reported a draft and nothing else.
+
+        One note covers the whole pass rather than one per target, because the reason is the
+        same for all of them and this runs on every idle poll.
+
+        :param report: The report to add to.
+        """
+        if not report.drafted or self.settings.jira.auto_file_framework:
+            return
+        report.notes.append(
+            f"{len(report.drafted)} drafted and none filed, because "
+            f"jira.auto_file_framework is off. Each draft waits for the button on its "
+            f"target page. Set SODBREAK_JIRA_AUTO_FILE_FRAMEWORK=true to file without one."
+        )
 
     def _one_target(self, verdict: Verdict, report: GroomReport, *, dry_run: bool) -> None:
         """Settle one failing target, and file its issue when the rules allow.

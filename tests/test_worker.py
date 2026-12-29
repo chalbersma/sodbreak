@@ -3,11 +3,17 @@
 Every collaborator arrives already built, so this module hands the worker a fake queue and
 a fake engine. The loop then runs with no Jira, no git, no model, and no clock to wait on.
 
-Seven behaviours carry a decision rather than an implementation detail, and each one has its
-own class below. A requested turn runs before a new issue. A blocked issue keeps its lease. A
-failed cycle releases it. A long run renews it. One bad cycle does not stop the loop. A
-delivered cycle reports itself to its issue, and a failure to report never fails the cycle.
-And the worker writes down whether it runs, because nothing else can see it.
+Nine behaviours carry a decision rather than an implementation detail, and each one has its
+own class below. A requested turn runs before a new issue. A claimed issue is not always a
+cycle, and a label decides which runner it reaches. A blocked issue keeps its lease. A failed
+cycle releases it. A long run renews it. One bad cycle does not stop the loop. A delivered
+cycle reports itself to its issue, and a failure to report never fails the cycle. An idle
+poll runs the score a person asked for and then grooms the framework, in that order. And the
+worker writes down whether it runs, because nothing else can see it.
+
+The fake assessor matters as much as the fake engine. A real council run calls a model once
+per member per round, so a test that built one would spend money to assert on a list of
+target ids.
 """
 
 from __future__ import annotations
@@ -15,17 +21,23 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 import pytest
 
 from sodbreak.config import Settings, load_settings
+from sodbreak.councils.assessment import AssessmentResult
+from sodbreak.councils.evidence import EvidencePack
 from sodbreak.jira.groom import GroomReport
 from sodbreak.jira.summary import SummaryChannel
 from sodbreak.llm.registry import ModelRegistry
 from sodbreak.loop.continuations import ContinuationQueue
 from sodbreak.loop.engine import CycleResult
+from sodbreak.loop.errands import ErrandResult
+from sodbreak.loop.scoring_requests import ScoreRequestError, ScoreRequestQueue
 from sodbreak.loop.stages import CycleState, StageOutcome
+from sodbreak.models.council import Verdict
 from sodbreak.models.cycle import (
     Continuation,
     ContinuationStatus,
@@ -36,15 +48,31 @@ from sodbreak.models.cycle import (
     StageStatus,
 )
 from sodbreak.models.plan import Plan, PlanStep
-from sodbreak.models.score import ProjectState
+from sodbreak.models.score import Exemption, ProjectState, ScoreRequest, ScoreRequestStatus
+from sodbreak.models.target import Target
 from sodbreak.models.usage import Usage
-from sodbreak.models.work import Lease, WorkItem, WorkItemStatus
+from sodbreak.models.work import (
+    OPS_LABEL,
+    REPORT_LABEL,
+    TICKET_LABEL,
+    Lease,
+    WorkItem,
+    WorkItemStatus,
+    WorkKind,
+)
 from sodbreak.models.worker import WorkerHeartbeat, WorkerState
 from sodbreak.storage.base import Record, RecordKind, StorageError
-from sodbreak.storage.keys import WORKER_PARTITION, continuation_key, cycle_key, worker_prefix
+from sodbreak.storage.keys import (
+    EVERY_TARGET,
+    WORKER_PARTITION,
+    continuation_key,
+    cycle_key,
+    worker_prefix,
+)
 from sodbreak.storage.memory import MemoryRecordStore
 from sodbreak.targets.registry import TargetRegistry
 from sodbreak.worker import Worker, WorkerReport, WorkerStop
+from sodbreak.worker import runner as runner_module
 from sodbreak.worker.runner import (
     MAX_PULSE_SECONDS,
     MIN_HEARTBEAT_SECONDS,
@@ -52,17 +80,38 @@ from sodbreak.worker.runner import (
     pulse_interval,
 )
 
-if TYPE_CHECKING:
-    from pathlib import Path
+#: A path that holds no file, so :func:`make_settings` reads the defaults alone.
+NO_SUCH_CONFIG = Path("tests") / "no-such-sodbreak.toml"
 
 
-def make_item(key: str = "SOD-1") -> WorkItem:
+def make_settings(**overrides: Any) -> Settings:
+    """Build settings that read nothing from the checkout.
+
+    ``load_settings(None)`` reads ``config/sodbreak.toml``, which this repository holds. A
+    test that read it would answer differently in a checkout than in a container, and the
+    answer would change whenever somebody edited that file. Naming a path with no file
+    behind it gives the defaults alone, because a missing configuration file is not an
+    error.
+
+    :param overrides: Values that beat both the file and the environment.
+    :returns: The resolved settings.
+    """
+    return load_settings(NO_SUCH_CONFIG, **overrides)
+
+
+def make_item(key: str = "SOD-1", *, labels: list[str] | None = None) -> WorkItem:
     """Build one leased work item.
 
     :param key: The Jira issue key.
+    :param labels: The Jira labels. ``None`` carries none, so the item is cycle work.
     :returns: The item.
     """
-    return WorkItem(key=key, summary="Add the missing logger", status=WorkItemStatus.LEASED)
+    return WorkItem(
+        key=key,
+        summary="Add the missing logger",
+        status=WorkItemStatus.LEASED,
+        labels=list(labels or []),
+    )
 
 
 def make_cycle(
@@ -145,6 +194,31 @@ def make_turn(
     )
 
 
+def make_errand(
+    *,
+    kind: WorkKind = WorkKind.OPS,
+    key: str = "SOD-1",
+    usd: float = 0.0,
+    **overrides: Any,
+) -> ErrandResult:
+    """Build what a fake errand runner returns.
+
+    :param kind: Which errand ran.
+    :param key: The issue it ran for.
+    :param usd: What it spent.
+    :param overrides: Anything a test sets, such as ``questions`` or ``report_key``.
+    :returns: The result.
+    """
+    return ErrandResult(
+        kind=kind,
+        issue_key=key,
+        run_id="errand-20261228T120000-abc123",
+        summary="read the queue page and reported what it holds",
+        usage=Usage(requests=2, input_tokens=100, output_tokens=20, usd=usd),
+        **overrides,
+    )
+
+
 def ask_turn(
     records: MemoryRecordStore,
     cycle_id: str = "cy-1",
@@ -160,6 +234,161 @@ def ask_turn(
     pk, sk = cycle_key(cycle_id)
     records.put(Record(pk=pk, sk=sk, kind=RecordKind.CYCLE, data={}))
     return ContinuationQueue(records=records).ask(cycle_id, message)
+
+
+def make_target(target_id: str, *, maturity: int = 1) -> Target:
+    """Build one target a requested score can run against.
+
+    :param target_id: The target id.
+    :param maturity: The project maturity at which it activates.
+    :returns: The target.
+    """
+    return Target(
+        id=target_id,
+        title=f"The {target_id} target",
+        description="Scores a fake tree.",
+        maturity=maturity,
+        rubric={1: "nothing", 2: "a little", 3: "some", 4: "most", 5: "all"},
+    )
+
+
+def make_assessment(target_id: str, *, level: int = 4) -> AssessmentResult:
+    """Build what one council run hands back.
+
+    :param target_id: The target it judged.
+    :param level: The rubric level it settled on.
+    :returns: The result.
+    """
+    return AssessmentResult(
+        verdict=Verdict(target_id=target_id, council_id=f"standalone-{target_id}", level=level),
+        pack=EvidencePack(target_id=target_id),
+    )
+
+
+def ask_score(
+    records: MemoryRecordStore,
+    target_id: str = EVERY_TARGET,
+    *,
+    by: str = "ada",
+) -> ScoreRequest:
+    """Queue one requested score the way the web process does.
+
+    :param records: The record store the worker reads.
+    :param target_id: The target to score, or the sweep sentinel.
+    :param by: Who asked.
+    :returns: The queued request.
+    """
+    return ScoreRequestQueue(records=records).ask(target_id, by=by)
+
+
+def stored_score(records: MemoryRecordStore, target_id: str = EVERY_TARGET) -> ScoreRequest:
+    """Read one score request back out of the store.
+
+    :param records: The record store.
+    :param target_id: The target the request names.
+    :returns: The stored request.
+    """
+    found = ScoreRequestQueue(records=records).get(target_id)
+    assert found is not None
+    return found
+
+
+class FakeAssessor:
+    """Stand in for the assessor, and record which targets it was handed.
+
+    A real assessor calls a model once per member per round. This one answers at level 4 and
+    records the call, so a test can check what the worker asked for without spending
+    anything.
+    """
+
+    def __init__(
+        self,
+        *,
+        verdicts: dict[str, Verdict] | None = None,
+        error: BaseException | None = None,
+        watch: list[str] | None = None,
+    ) -> None:
+        """Hold the canned answers.
+
+        :param verdicts: The stored verdict per target, which
+            :meth:`~sodbreak.loop.stages.ScoringStage.exemptions` reads.
+        :param error: Raise this instead of scoring.
+        :param watch: A shared list that records the order of the idle poll's two jobs.
+        """
+        self.verdicts = dict(verdicts or {})
+        self.error = error
+        self.watch = watch
+        self.calls: list[dict[str, Any]] = []
+
+    def last_verdict(self, target_id: str) -> Verdict | None:
+        """Return the stored verdict for one target.
+
+        :param target_id: The target id.
+        :returns: The verdict, or None when the test seeded none.
+        """
+        return self.verdicts.get(target_id)
+
+    async def assess_many(
+        self,
+        targets: list[Target],
+        root: Path,
+        *,
+        exemptions: dict[str, Exemption] | None = None,
+    ) -> list[AssessmentResult]:
+        """Score every target the worker handed over.
+
+        :param targets: The targets under judgment.
+        :param root: The tree the evidence comes from.
+        :param exemptions: The approved exemptions, keyed by target id.
+        :raises BaseException: The test scripted a refusal.
+        :returns: One result per target.
+        """
+        self.calls.append(
+            {
+                "targets": [target.id for target in targets],
+                "root": root,
+                "exemptions": dict(exemptions or {}),
+            }
+        )
+        if self.watch is not None:
+            self.watch.append("score")
+        if self.error is not None:
+            raise self.error
+        return [make_assessment(target.id) for target in targets]
+
+
+def refuse_finish(*_args: Any, **_kwargs: Any) -> None:
+    """Refuse to record how a score ended.
+
+    :param _args: What the worker passed.
+    :param _kwargs: What the worker passed.
+    :raises ScoreRequestError: Always.
+    """
+    msg = "another writer changed the score of ALL"
+    raise ScoreRequestError(msg)
+
+
+def refuse_query(*_args: Any, **_kwargs: Any) -> None:
+    """Refuse to read the status index.
+
+    :param _args: What the queue passed.
+    :param _kwargs: What the queue passed.
+    :raises StorageError: Always.
+    """
+    msg = "dynamodb refused the query"
+    raise StorageError(msg)
+
+
+def use_assessor(monkeypatch: pytest.MonkeyPatch, assessor: FakeAssessor) -> None:
+    """Make every worker build the fake assessor rather than a real one.
+
+    The patch lands on the class rather than the instance, because :class:`Worker` is a
+    slots dataclass and holds no room for a new attribute.
+
+    :param monkeypatch: The pytest patcher.
+    :param assessor: The fake to hand back.
+    """
+    monkeypatch.setattr(Worker, "_assessor", lambda _self: assessor)
 
 
 class FakeQueue:
@@ -188,6 +417,7 @@ class FakeQueue:
         self.renew_returns: WorkItem | None = make_item()
         self.jqls: list[str | None] = []
         self.held: dict[str, WorkItem] = {}
+        self.errands: list[tuple[str, str, list[str]]] = []
 
     def stored(self, issue_key: str) -> tuple[WorkItem, int] | None:
         """Read one item the store already holds, with no Jira call.
@@ -226,6 +456,19 @@ class FakeQueue:
         self.statuses.append((issue_key, status, release, cycle_id))
         return None
 
+    def record_errand(
+        self, issue_key: str, *, report_key: str = "", filed: list[str] | None = None
+    ) -> WorkItem | None:
+        """Record what one errand left behind.
+
+        :param issue_key: The Jira issue key.
+        :param report_key: The blob key of the report the run wrote.
+        :param filed: The Jira issues the run filed.
+        :returns: None. The worker ignores the return value.
+        """
+        self.errands.append((issue_key, report_key, list(filed or [])))
+        return None
+
     def renew(self, issue_key: str) -> WorkItem | None:
         """Record a lease renewal.
 
@@ -255,6 +498,9 @@ class FakeEngine:
         records: MemoryRecordStore | None = None,
         turns: list[CycleResult | BaseException] | None = None,
         cycles: dict[str, Cycle] | None = None,
+        targets: TargetRegistry | None = None,
+        maturity: int = 1,
+        root: Path | None = None,
     ) -> None:
         """Hold the canned answers.
 
@@ -263,10 +509,14 @@ class FakeEngine:
 
         :param results: One entry per call. An exception entry raises instead.
         :param delay: How long each run takes, so a test can watch the heartbeat.
-        :param records: The record store the turn queue reads. ``None`` means the worker
-            runs no turn, which is the shape every cycle test wants.
+        :param records: The record store the turn queue and the score queue read. ``None``
+            means the worker runs nothing a person asked for, which is the shape every
+            cycle test wants.
         :param turns: One entry per :meth:`continue_act` call.
         :param cycles: What :meth:`load_cycle` returns, keyed by cycle id.
+        :param targets: The target library a requested score reads.
+        :param maturity: What :meth:`project_state` reports, which is what a sweep scores.
+        :param root: The tree a requested score judges.
         """
         self.results = list(results or [make_result()])
         self.delay = delay
@@ -275,6 +525,24 @@ class FakeEngine:
         self.cycles = dict(cycles or {})
         self.calls: list[dict[str, Any]] = []
         self.said: list[dict[str, Any]] = []
+        # The fields a requested score reads off the engine. The real engine carries all of
+        # them, and the worker builds its assessor from them rather than from a context.
+        self.settings = make_settings()
+        self.registry = ModelRegistry(test_models={})
+        self.targets = targets if targets is not None else TargetRegistry([])
+        self.maturity = maturity
+        self.root = Path("fake-root") if root is None else root
+        self.blobs = None
+        self.use_cache = True
+        self.test_models = True
+        self.concurrency = 2
+
+    def project_state(self) -> ProjectState:
+        """Return the project record a sweep reads its maturity from.
+
+        :returns: The state.
+        """
+        return ProjectState(project_id=self.settings.project.id, maturity=self.maturity)
 
     async def run(
         self,
@@ -329,6 +597,37 @@ class FakeEngine:
         if isinstance(answer, BaseException):
             raise answer
         return answer
+
+
+class FakeErrand:
+    """Stand in for an ops or planning runner, and record what it was asked to run."""
+
+    def __init__(self, answer: ErrandResult | BaseException | None = None) -> None:
+        """Hold the canned answer.
+
+        :param answer: What every call returns. An exception entry raises instead, which is
+            the one case the real runners do not produce and the worker still has to survive.
+        """
+        self.answer = answer if answer is not None else make_errand()
+        self.items: list[WorkItem] = []
+
+    async def run(self, item: WorkItem) -> ErrandResult:
+        """Return the canned answer.
+
+        :param item: The claimed issue.
+        :raises BaseException: The test scripted a failure.
+        :returns: The result.
+        """
+        self.items.append(item)
+        if isinstance(self.answer, BaseException):
+            raise self.answer
+        return self.answer
+
+
+#: A worker that holds no errand context refuses a labelled issue, so a test of the branch
+#: needs one. Nothing reaches it, because the factory the worker calls is patched, so the
+#: cheapest object that is not ``None`` is the honest stand in for a real context here.
+ERRAND_CONTEXT: Any = object()
 
 
 class RaisingSummary:
@@ -469,6 +768,208 @@ class TestRunningOneItem:
         queue, engine = FakeQueue(), FakeEngine([make_result(cycle_id="cy-42")])
         await make_worker(queue, engine).run_item(make_item())
         assert queue.final("SOD-1")[3] == "cy-42"
+
+
+class TestAnErrandItem:
+    """A claimed issue carrying a kind label runs an errand rather than a cycle.
+
+    :meth:`~sodbreak.worker.runner.Worker.run_item` is the one branch, so these ask what the
+    branch decides and nothing about what an errand does inside. Five properties carry the
+    weight. An ops or planning item reaches the runner and never the engine. A cycle item
+    still reaches the engine. A worker that runs no errand fails a labelled item rather than
+    running a cycle for it, because a cycle would change files and open the pull request the
+    label asked for none of. The three outcomes map onto the same three statuses a cycle
+    uses, with no cycle id. And what the run left behind is recorded before the status.
+    """
+
+    def worker(
+        self,
+        queue: FakeQueue,
+        engine: FakeEngine,
+        errand: FakeErrand,
+        monkeypatch: pytest.MonkeyPatch,
+        **overrides: Any,
+    ) -> Worker:
+        """Build a worker whose errand factory answers with one fake runner.
+
+        The factory is patched rather than the method, so the ``errands is None`` refusal in
+        :meth:`~sodbreak.worker.runner.Worker._errand_for` stays under test.
+
+        :param queue: The fake queue.
+        :param engine: The fake engine.
+        :param errand: The runner every kind resolves to.
+        :param monkeypatch: The patcher.
+        :param overrides: Anything the test replaces.
+        :returns: The worker.
+        """
+        monkeypatch.setattr(runner_module, "errand_for", lambda _kind, _context: errand)
+        return make_worker(queue, engine, errands=ERRAND_CONTEXT, **overrides)
+
+    @pytest.mark.parametrize("label", [OPS_LABEL, TICKET_LABEL, REPORT_LABEL])
+    async def test_a_labelled_item_reaches_the_runner_and_not_the_engine(
+        self, label: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        queue, engine, errand = FakeQueue(), FakeEngine(), FakeErrand()
+        item = make_item(labels=[label])
+        await self.worker(queue, engine, errand, monkeypatch).run_item(item)
+        assert errand.items == [item]
+        assert engine.calls == []
+
+    async def test_an_unlabelled_item_still_reaches_the_engine(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A cycle is not an errand, so the factory answers with nothing for one."""
+        queue, engine, errand = FakeQueue(), FakeEngine(), FakeErrand()
+        monkeypatch.setattr(runner_module, "errand_for", lambda _kind, _context: None)
+        worker = make_worker(queue, engine, errands=ERRAND_CONTEXT)
+        await worker.run_item(make_item())
+        assert errand.items == []
+        assert engine.calls[0]["work_item"].key == "SOD-1"
+
+    async def test_the_item_goes_running_before_the_errand_starts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        queue, engine, errand = FakeQueue(), FakeEngine(), FakeErrand()
+        worker = self.worker(queue, engine, errand, monkeypatch)
+        await worker.run_item(make_item(labels=[OPS_LABEL]))
+        assert queue.statuses[0] == ("SOD-1", WorkItemStatus.RUNNING, False, None)
+
+    async def test_a_worker_that_runs_no_errand_fails_the_item(self) -> None:
+        """A cycle for an ``sb:ops`` issue would open the pull request the label refused."""
+        queue, engine = FakeQueue(), FakeEngine()
+        result = await make_worker(queue, engine, errands=None).run_item(
+            make_item(labels=[OPS_LABEL])
+        )
+        assert result is None
+        assert queue.statuses == [("SOD-1", WorkItemStatus.FAILED, True, None)]
+        assert engine.calls == []
+
+    async def test_a_finished_errand_marks_the_item_done_and_releases_the_lease(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No cycle id reaches the item, because an errand ran no cycle."""
+        queue, engine, errand = FakeQueue(), FakeEngine(), FakeErrand()
+        worker = self.worker(queue, engine, errand, monkeypatch)
+        await worker.run_item(make_item(labels=[OPS_LABEL]))
+        assert queue.final("SOD-1") == ("SOD-1", WorkItemStatus.DONE, True, None)
+
+    async def test_a_blocked_errand_keeps_the_lease(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A person has to answer before anything else happens on this issue."""
+        queue, engine = FakeQueue(), FakeEngine()
+        errand = FakeErrand(make_errand(questions=["q-1"]))
+        worker = self.worker(queue, engine, errand, monkeypatch)
+        await worker.run_item(make_item(labels=[OPS_LABEL]))
+        assert queue.final("SOD-1") == ("SOD-1", WorkItemStatus.BLOCKED, False, None)
+
+    async def test_an_errand_that_delivered_nothing_fails_the_item(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        queue, engine = FakeQueue(), FakeEngine()
+        errand = FakeErrand(make_errand(error="the model exceeded its token budget"))
+        worker = self.worker(queue, engine, errand, monkeypatch)
+        await worker.run_item(make_item(labels=[OPS_LABEL]))
+        assert queue.final("SOD-1") == ("SOD-1", WorkItemStatus.FAILED, True, None)
+
+    async def test_a_runner_that_raises_fails_the_item(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An errand reports its own failure, so a raise here is the worker's last guard."""
+        queue, engine = FakeQueue(), FakeEngine()
+        errand = FakeErrand(RuntimeError("the worktree is gone"))
+        result = await self.worker(queue, engine, errand, monkeypatch).run_item(
+            make_item(labels=[OPS_LABEL])
+        )
+        assert result is None
+        assert queue.final("SOD-1") == ("SOD-1", WorkItemStatus.FAILED, True, None)
+
+    async def test_the_report_key_is_recorded(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        queue, engine = FakeQueue(), FakeEngine()
+        errand = FakeErrand(make_errand(kind=WorkKind.REPORT, report_key="reports/SOD-1/e.md"))
+        worker = self.worker(queue, engine, errand, monkeypatch)
+        await worker.run_item(make_item(labels=[REPORT_LABEL]))
+        assert queue.errands == [("SOD-1", "reports/SOD-1/e.md", [])]
+
+    async def test_the_filed_issues_are_recorded(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        queue, engine = FakeQueue(), FakeEngine()
+        errand = FakeErrand(make_errand(kind=WorkKind.TICKET, filed=["SOD-2", "SOD-3"]))
+        worker = self.worker(queue, engine, errand, monkeypatch)
+        await worker.run_item(make_item(labels=[TICKET_LABEL]))
+        assert queue.errands == [("SOD-1", "", ["SOD-2", "SOD-3"])]
+
+    async def test_an_errand_that_left_nothing_writes_no_pointer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An ops errand leaves a comment and no record, so there is nothing to point at."""
+        queue, engine, errand = FakeQueue(), FakeEngine(), FakeErrand()
+        worker = self.worker(queue, engine, errand, monkeypatch)
+        await worker.run_item(make_item(labels=[OPS_LABEL]))
+        assert queue.errands == []
+
+    async def test_the_pointer_lands_before_the_status(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A DONE item with no report key would send a reader after a report that is absent."""
+        queue, engine = FakeQueue(), FakeEngine()
+        errand = FakeErrand(make_errand(kind=WorkKind.REPORT, report_key="reports/SOD-1/e.md"))
+        order: list[str] = []
+        monkeypatch.setattr(queue, "record_errand", lambda *_a, **_k: order.append("record"))
+        monkeypatch.setattr(queue, "set_status", lambda *_a, **_k: order.append("status"))
+        worker = self.worker(queue, engine, errand, monkeypatch)
+        await worker.run_item(make_item(labels=[REPORT_LABEL]))
+        assert order == ["status", "record", "status"]
+
+    async def test_every_note_is_logged_as_a_warning(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A run that delivered despite a fault is the one an operator has to read about."""
+        queue, engine = FakeQueue(), FakeEngine()
+        errand = FakeErrand(make_errand(notes=["SOD-2 got no causes link"]))
+        worker = self.worker(queue, engine, errand, monkeypatch)
+        with caplog.at_level(logging.WARNING):
+            await worker.run_item(make_item(labels=[OPS_LABEL]))
+        assert "SOD-2 got no causes link" in caplog.text
+
+
+class TestTheErrandsInTheReport:
+    """The loop counts an errand as a claim, and reports it apart from a cycle."""
+
+    async def test_one_errand_lands_in_the_errand_list(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        queue = FakeQueue([make_item(labels=[OPS_LABEL])])
+        engine, errand = FakeEngine(), FakeErrand()
+        monkeypatch.setattr(runner_module, "errand_for", lambda _kind, _context: errand)
+        worker = make_worker(queue, engine, errands=ERRAND_CONTEXT)
+        report = await worker.run(max_cycles=1)
+        assert len(report.errands) == 1
+        assert report.cycles == []
+
+    async def test_an_errand_counts_against_the_cycle_cap(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--max-cycles 1`` means one claim, whatever the claimed issue turned out to be."""
+        queue = FakeQueue([make_item(labels=[OPS_LABEL]), make_item("SOD-2", labels=[OPS_LABEL])])
+        engine, errand = FakeEngine(), FakeErrand()
+        monkeypatch.setattr(runner_module, "errand_for", lambda _kind, _context: errand)
+        report = await make_worker(queue, engine, errands=ERRAND_CONTEXT).run(max_cycles=1)
+        assert report.stop is WorkerStop.MAX_CYCLES
+        assert len(errand.items) == 1
+
+    def test_the_spend_adds_the_errands(self) -> None:
+        """One number covers the run, so an errand that spent money has to reach it."""
+        report = WorkerReport(
+            cycles=[make_result(usd=0.25)],
+            errands=[make_errand(usd=0.5)],
+        )
+        assert report.usd() == pytest.approx(0.75)
+
+    def test_the_summary_names_the_errand_count(self) -> None:
+        report = WorkerReport(errands=[make_errand()])
+        assert "1 errands" in report.summary()
+
+    def test_the_claims_count_both(self) -> None:
+        report = WorkerReport(cycles=[make_result()], errands=[make_errand()])
+        assert report.claims == 2
 
 
 class TestTheWeeklySummary:
@@ -1082,15 +1583,21 @@ class FakeGroom:
     """
 
     def __init__(
-        self, raises: Exception | None = None, *, report: GroomReport | None = None
+        self,
+        raises: Exception | None = None,
+        *,
+        report: GroomReport | None = None,
+        watch: list[str] | None = None,
     ) -> None:
         """Build the fake.
 
         :param raises: What every pass raises.
         :param report: What every pass returns. The default names one failing target.
+        :param watch: A shared list that records the order of the idle poll's two jobs.
         """
         self.passes: list[bool] = []
         self.raises = raises
+        self.watch = watch
         self.report = (
             report
             if report is not None
@@ -1105,6 +1612,8 @@ class FakeGroom:
         :returns: :attr:`report`.
         """
         self.passes.append(dry_run)
+        if self.watch is not None:
+            self.watch.append("groom")
         if self.raises is not None:
             raise self.raises
         return self.report
@@ -1161,6 +1670,280 @@ class TestTheIdleGroom:
         assert report.stop is WorkerStop.MAX_POLLS
         assert len(report.cycles) == 1
         assert "the groom pass failed" in caplog.text
+
+
+class TestARequestedScore:
+    """A person pressed a button on the targets page, and the worker runs the councils.
+
+    A council run spends real money, so three properties carry the weight. The worker scores
+    what the request names and nothing else, a request that scores nothing records why, and a
+    refusal fails that one request rather than the worker.
+    """
+
+    @staticmethod
+    def build(**overrides: Any) -> tuple[FakeQueue, FakeEngine, MemoryRecordStore]:
+        """Build a queue, an engine, and the store they share.
+
+        The library holds three targets at three maturity values, so an active set has
+        something to leave out.
+
+        :param overrides: Anything a test replaces on the engine, such as ``maturity``.
+        :returns: The queue, the engine, and the record store.
+        """
+        records = MemoryRecordStore()
+        options: dict[str, Any] = {
+            "records": records,
+            "targets": TargetRegistry(
+                [
+                    make_target("demo-one"),
+                    make_target("demo-two", maturity=2),
+                    make_target("demo-five", maturity=5),
+                ]
+            ),
+            "maturity": 2,
+        }
+        options.update(overrides)
+        return FakeQueue(), FakeEngine(**options), records
+
+    async def test_a_sweep_scores_every_active_target(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        queue, engine, records = self.build()
+        assessor = FakeAssessor()
+        use_assessor(monkeypatch, assessor)
+        scored = await make_worker(queue, engine).run_score(ask_score(records))
+        assert assessor.calls[0]["targets"] == ["demo-one", "demo-two"]
+        assert scored == 2
+
+    async def test_a_sweep_reads_the_maturity_when_it_runs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A goal raised between the ask and the claim widens the sweep rather than stranding it."""
+        queue, engine, records = self.build(maturity=5)
+        assessor = FakeAssessor()
+        use_assessor(monkeypatch, assessor)
+        await make_worker(queue, engine).run_score(ask_score(records))
+        assert assessor.calls[0]["targets"] == ["demo-five", "demo-one", "demo-two"]
+
+    async def test_one_target_scores_that_target_alone(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A person who doubts one target pays for one council, not for the whole registry."""
+        queue, engine, records = self.build()
+        assessor = FakeAssessor()
+        use_assessor(monkeypatch, assessor)
+        await make_worker(queue, engine).run_score(ask_score(records, "demo-two"))
+        assert assessor.calls[0]["targets"] == ["demo-two"]
+
+    async def test_an_inactive_target_still_scores(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The detail page offers the button on every target, so the worker honours every one."""
+        queue, engine, records = self.build()
+        assessor = FakeAssessor()
+        use_assessor(monkeypatch, assessor)
+        await make_worker(queue, engine).run_score(ask_score(records, "demo-five"))
+        assert assessor.calls[0]["targets"] == ["demo-five"]
+
+    async def test_the_councils_read_the_tree_the_worker_holds(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A requested score judges what is there. It makes no worktree and no branch."""
+        queue, engine, records = self.build(root=tmp_path)
+        assessor = FakeAssessor()
+        use_assessor(monkeypatch, assessor)
+        await make_worker(queue, engine).run_score(ask_score(records))
+        assert assessor.calls[0]["root"] == tmp_path
+
+    async def test_an_approved_exemption_reaches_the_council(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An exemption lives on the stored verdict, so a requested score has to read it."""
+        queue, engine, records = self.build()
+        exemption = Exemption(reason="the vendor ships no fix", approved_by="ada")
+        verdict = Verdict(target_id="demo-two", council_id="c-1", level=2, exemption=exemption)
+        assessor = FakeAssessor(verdicts={"demo-two": verdict})
+        use_assessor(monkeypatch, assessor)
+        await make_worker(queue, engine).run_score(ask_score(records))
+        assert assessor.calls[0]["exemptions"] == {"demo-two": exemption}
+
+    async def test_a_finished_score_reads_done_and_counts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        queue, engine, records = self.build()
+        use_assessor(monkeypatch, FakeAssessor())
+        await make_worker(queue, engine).run_score(ask_score(records))
+        found = stored_score(records)
+        assert found.status is ScoreRequestStatus.DONE
+        assert found.scored == 2
+        assert found.error is None
+
+    async def test_an_unknown_target_records_a_reason(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A target can leave the library between the ask and the claim."""
+        queue, engine, records = self.build()
+        assessor = FakeAssessor()
+        use_assessor(monkeypatch, assessor)
+        scored = await make_worker(queue, engine).run_score(ask_score(records, "demo-gone"))
+        found = stored_score(records, "demo-gone")
+        assert scored == 0
+        assert found.status is ScoreRequestStatus.FAILED
+        assert "no target 'demo-gone' is loaded" in (found.error or "")
+        assert assessor.calls == []
+
+    async def test_a_sweep_with_no_active_target_records_a_reason(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Maturity 1 over a library that starts at 5 activates nothing, which is not a fault."""
+        queue, engine, records = self.build(
+            targets=TargetRegistry([make_target("demo-five", maturity=5)]),
+            maturity=1,
+        )
+        assessor = FakeAssessor()
+        use_assessor(monkeypatch, assessor)
+        await make_worker(queue, engine).run_score(ask_score(records))
+        assert "maturity 1 activates no target" in (stored_score(records).error or "")
+        assert assessor.calls == []
+
+    async def test_a_refused_council_records_the_reason(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        queue, engine, records = self.build()
+        use_assessor(monkeypatch, FakeAssessor(error=RuntimeError("the model refused")))
+        scored = await make_worker(queue, engine).run_score(ask_score(records))
+        found = stored_score(records)
+        assert scored == 0
+        assert found.status is ScoreRequestStatus.FAILED
+        assert "the model refused" in (found.error or "")
+
+    async def test_a_lost_record_never_raises(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The councils have already run by then, and the verdicts are already written."""
+        queue, engine, records = self.build()
+        use_assessor(monkeypatch, FakeAssessor())
+        monkeypatch.setattr(ScoreRequestQueue, "finish", refuse_finish)
+        with caplog.at_level("WARNING"):
+            assert await make_worker(queue, engine).run_score(ask_score(records)) == 2
+        assert "could not record its end" in caplog.text
+
+    async def test_the_run_reaches_the_log(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """An operator reading the worker log wants to know whose request spent the money."""
+        queue, engine, records = self.build()
+        use_assessor(monkeypatch, FakeAssessor())
+        with caplog.at_level("INFO"):
+            await make_worker(queue, engine).run_score(ask_score(records, by="ada"))
+        assert "the score ada asked for ran 2 councils" in caplog.text
+        assert "demo-one=4" in caplog.text
+
+    async def test_an_idle_poll_claims_one(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        queue, engine, records = self.build()
+        assessor = FakeAssessor()
+        use_assessor(monkeypatch, assessor)
+        ask_score(records, "demo-two")
+        await make_worker(queue, engine).run(max_polls=1)
+        assert assessor.calls[0]["targets"] == ["demo-two"]
+        assert stored_score(records, "demo-two").status is ScoreRequestStatus.DONE
+
+    async def test_the_score_runs_before_the_groom(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The groom reads the verdicts the score wrote, so a new failure is filed this poll."""
+        watch: list[str] = []
+        queue, engine, records = self.build()
+        use_assessor(monkeypatch, FakeAssessor(watch=watch))
+        ask_score(records)
+        worker = make_worker(queue, engine, groom=FakeGroom(watch=watch))
+        await worker.run(max_polls=1)
+        assert watch == ["score", "groom"]
+
+    async def test_a_claimed_poll_runs_no_score(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A council on a busy queue would delay the work a person actually filed."""
+        queue, engine, records = self.build()
+        queue.items = [make_item()]
+        assessor = FakeAssessor()
+        use_assessor(monkeypatch, assessor)
+        ask_score(records)
+        await make_worker(queue, engine).run(max_polls=1)
+        assert assessor.calls == []
+        assert stored_score(records).status is ScoreRequestStatus.QUEUED
+
+    async def test_a_score_is_not_a_cycle(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """It runs no stage and leases no issue, so neither the report nor Jira hears of it."""
+        queue, engine, records = self.build()
+        use_assessor(monkeypatch, FakeAssessor())
+        ask_score(records)
+        report = await make_worker(queue, engine).run(max_polls=1)
+        assert report.cycles == []
+        assert queue.statuses == []
+
+    async def test_a_refused_council_never_stops_the_worker(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A council sodbreak cannot run must not stop it from claiming the next issue."""
+        queue, engine, records = self.build()
+        queue.items = [None, make_item()]
+        use_assessor(monkeypatch, FakeAssessor(error=RuntimeError("the model refused")))
+        ask_score(records)
+        with caplog.at_level("ERROR"):
+            report = await make_worker(queue, engine).run(max_polls=2)
+        assert report.stop is WorkerStop.MAX_POLLS
+        assert len(report.cycles) == 1
+        assert "the requested score of ALL raised" in caplog.text
+
+    def test_a_worker_with_no_store_runs_no_score(self) -> None:
+        """Both sides of a requested score need a durable record, so neither half exists."""
+        worker = make_worker(FakeQueue(), FakeEngine())
+        assert worker.scores is None
+
+    async def test_an_unreadable_queue_claims_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A store fault on the read must not stop the worker from grooming or polling."""
+        queue, engine, records = self.build()
+        ask_score(records)
+        monkeypatch.setattr(ScoreRequestQueue, "waiting", refuse_query)
+        groom = FakeGroom()
+        with caplog.at_level("ERROR"):
+            report = await make_worker(queue, engine, groom=groom).run(max_polls=1)
+        assert report.idle_polls == 1
+        assert groom.passes == [False]
+        assert "the score queue could not be read" in caplog.text
+
+
+class TestTheAssessorOneScoreRuns:
+    """A requested score belongs to no cycle, so it builds its own assessor."""
+
+    @staticmethod
+    def build(settings: Settings, root: Path) -> Worker:
+        """Build a worker over a real engine.
+
+        :param settings: The resolved settings.
+        :param root: The tree the assessor would read.
+        :returns: The worker.
+        """
+        return Worker.from_settings(
+            settings,
+            queue=FakeQueue(),  # type: ignore[arg-type]
+            registry=ModelRegistry(test_models={}),
+            targets=TargetRegistry([]),
+            root=root,
+        )
+
+    def test_it_runs_under_no_cycle(self, settings: Settings, tmp_path: Path) -> None:
+        """An invented cycle id would put a row on the cycles page for work that ran no stage."""
+        assert self.build(settings, tmp_path)._assessor().cycle_id == ""
+
+    def test_it_reads_the_project_and_the_pass_level(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        settings.project.id = "demo"
+        settings.project.pass_level = 3
+        assessor = self.build(settings, tmp_path)._assessor()
+        assert (assessor.project_id, assessor.pass_level) == ("demo", 3)
+
+    def test_it_keeps_the_verdict_cache(self, settings: Settings, tmp_path: Path) -> None:
+        """A hit means the evidence, the personas, the models and the shape are all unchanged."""
+        assert self.build(settings, tmp_path)._assessor().use_cache is True
 
 
 class TestBuildingFromSettings:

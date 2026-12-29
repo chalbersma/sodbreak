@@ -21,15 +21,20 @@ from wtforms.fields.choices import SelectChoice
 from wtforms.validators import DataRequired, Length
 
 from sodbreak.loop.continuations import MAX_MESSAGE
+from sodbreak.models.score import MAX_MATURITY, MIN_MATURITY
 from sodbreak.web.writer import TOKEN_MULTIPLIERS
 
 __all__ = [
     "MAX_ANSWER",
     "AnswerForm",
+    "MaturityGoalForm",
     "ProposalForm",
+    "ReleaseWaitForm",
     "RequestTicketForm",
     "RequeueForm",
     "SayForm",
+    "ScoreAllForm",
+    "ScoreTargetForm",
     "StartNowForm",
 ]
 
@@ -175,6 +180,20 @@ class StartNowForm(FlaskForm):
     start = SubmitField("Start this issue now")
 
 
+class ReleaseWaitForm(FlaskForm):
+    """Let one waiting work item run once, despite its ``sb:wait`` label.
+
+    The route reads the issue key from the path, so the form names no issue. One submit
+    field and nothing to edit, because the decision carries no options.
+
+    A replayed post is harmless for the same reason :class:`StartNowForm` is. The flag
+    already reads true, and :meth:`~sodbreak.web.writer.StoreWriter.release_wait` refuses an
+    item that is not queued.
+    """
+
+    release = SubmitField("Run this issue once")
+
+
 class RequestTicketForm(FlaskForm):
     """Ask the worker to file the Jira issue one failing target deserves.
 
@@ -188,3 +207,59 @@ class RequestTicketForm(FlaskForm):
     """
 
     request = SubmitField("File this issue")
+
+
+class ScoreTargetForm(FlaskForm):
+    """Ask the worker to score one target.
+
+    The route reads the target id from the path, so the form names no target. One submit
+    field and nothing to edit, because the council composition comes from configuration.
+
+    A replayed post costs nothing. One target holds one request, so the second post
+    overwrites the first rather than queueing a second council run.
+    """
+
+    score = SubmitField("Score this target now")
+
+
+class ScoreAllForm(FlaskForm):
+    """Ask the worker to score every active target.
+
+    A separate class from :class:`ScoreTargetForm`, because the two buttons sit on different
+    pages and carry different weight. This one runs one council per active target, so the
+    page states how many that is before a person presses it.
+    """
+
+    score = SubmitField("Score every active target")
+
+
+class MaturityGoalForm(FlaskForm):
+    """Set the maturity the project aims at.
+
+    A select rather than a number box. The range is 1 to 10 and every value is meaningful, so
+    a list shows the whole choice and refuses everything else without a validator.
+
+    This is not :class:`ProposalForm`. That one answers a move the promotion rule proposed.
+    This one sets the goal the rule works from, and the rule still moves the number on its
+    own afterwards.
+
+    **No default on the field.** wtforms falls back to the default when a post carries no
+    value for a select, so a default here would turn a truncated post into a write. The
+    write this one does is the widest in the web process, and a silent drop to maturity 1
+    would deactivate most of the registry. With no default the field reads ``None``, the
+    choice check refuses it, and the route says the form is stale. The view fills the field
+    from the stored maturity for the page that renders it.
+
+    ``SelectChoice`` rather than a plain tuple, for the reason :class:`RequeueForm` gives.
+    """
+
+    maturity = SelectField(
+        "Maturity goal",
+        choices=[
+            SelectChoice(value=str(level), label=str(level))
+            for level in range(MIN_MATURITY, MAX_MATURITY + 1)
+        ],
+        coerce=int,
+        description="Which targets count as active. A higher goal scores more of them.",
+    )
+    save = SubmitField("Set the goal")

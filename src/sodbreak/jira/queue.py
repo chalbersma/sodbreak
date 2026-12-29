@@ -21,6 +21,10 @@ A start delay holds a new issue back from every claim. :meth:`WorkQueue.claim` i
 because the web process reaches it too. The clock runs from the time Jira created the issue,
 so an edit does not extend the wait. A person starts one issue early, and
 :meth:`WorkQueue.refresh` leaves that choice alone.
+
+The ``sb:wait`` label holds an issue back with no clock. The same claim gate reads it, and a
+person releases one run from the work page. See :meth:`~sodbreak.models.work.WorkItem
+.is_waiting` for why the release covers one run rather than every run.
 """
 
 from __future__ import annotations
@@ -218,17 +222,32 @@ class WorkQueue:
         and its cycle history. Only the Jira side of the item changes. A refresh that
         overwrote the lease would drop a live claim on every poll.
 
-        ``skip_start_delay`` stays out of the merge below for the same reason. A person sets
-        that flag to start one issue early, and a refresh runs on every poll, so merging it
-        would put the issue back on hold seconds later.
+        ``skip_start_delay`` stays out of the merge below for the same reason, and so does
+        ``skip_wait_label``. A person sets either flag to release one issue, and a refresh
+        runs on every poll, so merging one would put the issue back on hold seconds later.
+        The merge is an allowlist rather than a denylist, so a new field is held by default
+        and reaching Jira for one is a decision somebody has to write down.
+
+        Sprint membership costs one extra query per refresh, through
+        :meth:`~sodbreak.jira.client.JiraClient.active_sprint_keys`. It runs once for the
+        whole refresh rather than once per issue, and a board that runs no sprint answers it
+        with an empty set rather than an error.
+
+        The work query runs first and the sprint query second. The work query is the one
+        that matters, and a refresh that asked about sprints before asking for work would
+        put a decorative value ahead of the queue itself.
 
         :param jql: The query. ``None`` composes one from ``jira.epic``.
         :param max_issues: Stop after this many issues.
         :returns: The items the query matched, as the store now holds them.
         """
         found: list[WorkItem] = []
-        for issue in self.client.search(jql, max_issues=max_issues):
-            fresh = self.client.work_item(issue)
+        issues = list(self.client.search(jql, max_issues=max_issues))
+        in_sprint = self.client.active_sprint_keys()
+        for issue in issues:
+            fresh = self.client.work_item(issue).model_copy(
+                update={"in_active_sprint": issue.get("key") in in_sprint}
+            )
             held = self.stored(fresh.key)
             if held is None:
                 self.save(fresh, expected_version=None)
@@ -237,6 +256,7 @@ class WorkQueue:
             item, version = held
             merged = item.model_copy(
                 update={
+                    "in_active_sprint": fresh.in_active_sprint,
                     "summary": fresh.summary,
                     "description": fresh.description,
                     "issue_type": fresh.issue_type,
@@ -264,14 +284,14 @@ class WorkQueue:
 
         :param issue_key: The Jira issue key.
         :returns: The leased item, or None when the item is unclaimable, the start delay
-            still holds it, or another worker won the race.
+            still holds it, the ``sb:wait`` label holds it, or another worker won the race.
         """
         held = self.stored(issue_key)
         if held is None:
             return None
         item, version = held
         now = _now()
-        if not item.is_claimable(now) or item.is_held(now, self.start_delay_seconds):
+        if not self._may_run(item, now):
             return None
         leased = item.model_copy(
             update={
@@ -288,6 +308,23 @@ class WorkQueue:
             return None
         return leased
 
+    def _may_run(self, item: WorkItem, now: dt.datetime) -> bool:
+        """Report whether anything holds one item back from a claim.
+
+        Three separate questions, and this is the one place that asks all three. Each one
+        has its own cause and its own cure, so the models keep them apart. A caller deciding
+        whether to run needs the conjunction, and two copies of it would drift.
+
+        :param item: The stored work item.
+        :param now: The current time.
+        :returns: True when a worker may take the item.
+        """
+        return (
+            item.is_claimable(now)
+            and not item.is_held(now, self.start_delay_seconds)
+            and not item.is_waiting()
+        )
+
     def next_item(self, jql: str | None = None) -> WorkItem | None:
         """Refresh the queue and claim the first issue this worker can take.
 
@@ -295,8 +332,7 @@ class WorkQueue:
         :returns: The leased item, or None when nothing is claimable.
         """
         for item in self.refresh(jql):
-            now = _now()
-            if not item.is_claimable(now) or item.is_held(now, self.start_delay_seconds):
+            if not self._may_run(item, _now()):
                 continue
             claimed = self.claim(item.key)
             if claimed is not None:
@@ -341,6 +377,11 @@ class WorkQueue:
         on the branch away. A person asked for that once, for one attempt. Leaving either
         set would move the branch again at the moment a later cycle started.
 
+        A released item loses its ``sb:wait`` release too. That release covers one run, and
+        the run is over once the lease drops. The label is still on the issue, so the item
+        returns to waiting, which is what a person who labelled it asked for. A blocked item
+        keeps the release, because it keeps its lease and the same run resumes.
+
         This is the second line of defence rather than the first.
         :func:`clear_reset_flags` clears both the moment the reset runs, so an item that
         reached a workspace comes here with both already false. This covers a cycle that
@@ -365,9 +406,49 @@ class WorkQueue:
         if release:
             changes["lease"] = None
             changes["token_multiplier"] = None
+            changes["skip_wait_label"] = False
             changes.update(dict.fromkeys(RESET_FLAGS, False))
         if cycle_id is not None and cycle_id not in item.cycle_ids:
             changes["cycle_ids"] = [*item.cycle_ids, cycle_id]
+        updated = item.model_copy(update=changes)
+        if not self.save(updated, expected_version=version):
+            return None
+        return updated
+
+    def record_errand(
+        self, issue_key: str, *, report_key: str = "", filed: list[str] | None = None
+    ) -> WorkItem | None:
+        """Write what one errand produced onto its work item.
+
+        This is a second write rather than part of :meth:`set_status`, because the two
+        answer different questions. The status says whether the run finished. These two
+        fields say what it left behind, and only an errand leaves either. Folding them into
+        the status write would put an ``sb:ops`` shaped argument on the method every cycle
+        calls.
+
+        Both arguments are additive. A planning issue that a person re-runs keeps the issues
+        the earlier run filed, because those issues exist on the board whatever the later run
+        does. The report key is replaced rather than appended, so the page shows the newest
+        report, and the earlier one stays in the blob store under its own run id. See
+        :func:`~sodbreak.storage.keys.report_blob_key`.
+
+        :param issue_key: The Jira issue key.
+        :param report_key: The blob key of the markdown the run wrote. Empty changes nothing.
+        :param filed: The Jira issues the run filed. ``None`` changes nothing.
+        :returns: The updated item, or None when the write lost a race or the item is absent.
+        """
+        held = self.stored(issue_key)
+        if held is None:
+            return None
+        item, version = held
+        changes: dict[str, object] = {}
+        if report_key:
+            changes["report_key"] = report_key
+        if filed:
+            fresh = [key for key in filed if key not in item.filed_keys]
+            changes["filed_keys"] = [*item.filed_keys, *fresh]
+        if not changes:
+            return item
         updated = item.model_copy(update=changes)
         if not self.save(updated, expected_version=version):
             return None

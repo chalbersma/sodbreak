@@ -27,6 +27,7 @@ every ballot of one council, with no join and no second call.
 | `PROJECT#<id>` | `META` | The project and its maturity |
 | `PROJECT#<id>` | `TARGET#<target_id>` | One target's state and last score |
 | `PROJECT#<id>` | `TICKET#<target_id>` | The Jira issue sodbreak drafted for that target |
+| `PROJECT#<id>` | `SCORE#<target_id>` | One council run a person asked for |
 | `CYCLE#<cycle_id>` | `META` | The cycle record |
 | `CYCLE#<cycle_id>` | `STAGE#<n>#<stage>` | One stage record |
 | `CYCLE#<cycle_id>` | `VERDICT#<target_id>` | One verdict |
@@ -38,8 +39,16 @@ every ballot of one council, with no join and no second call.
 | `WORK#<issue_key>` | `SUMMARY#<iso_week>` | One week of delivered work, and its comment |
 | `WORKER` | `WORKER#<worker_id>` | One worker's own heartbeat |
 
-One query over `PROJECT#<id>` therefore reads the project, every target state, and every
-framework ticket together. The target index page reads the whole ticket column that way.
+One query over `PROJECT#<id>` therefore reads the project, every target state, every
+framework ticket, and every score still waiting, together. The target index page reads the
+whole ticket column that way.
+
+A score request sits beside the target state it will overwrite, and the target id is the
+whole sort key suffix. So one target holds one request at a time, and a person who presses
+the button twice overwrites their own ask rather than queueing two council runs against one
+tree. {data}`~sodbreak.storage.keys.EVERY_TARGET` is the sweep, and it occupies one slot of
+its own for the same reason. The value is `ALL`, which is upper case, and a target id is not,
+so it collides with nothing the registry can load.
 
 The worker partition carries no id of its own. Every worker writes into that one partition,
 so the page header reads every worker with one query. A worker is the one record kind a
@@ -129,6 +138,23 @@ with JsonLinesWriter(blobs, transcript_blob_key("cycle-7", "council-2")) as tran
 The writer flushes on a line count or a byte count, whichever arrives first. It also flushes
 when the block exits, including on an exception, because a transcript of a council that
 crashed is the transcript you most want to read.
+
+Every blob key starts with the cycle that produced it, with one exception.
+
+| Key | Holds |
+| --- | --- |
+| `transcripts/<cycle_id>/<council_id>.jsonl` | One council transcript |
+| `evidence/<cycle_id>/<target_id>.json` | One evidence pack |
+| `scorecards/<cycle_id>/<stage>.json` | One scorecard |
+| `plans/<cycle_id>/plan.json` | The plan the meta council wrote |
+| `conversations/<cycle_id>/entries.jsonl` | One re-openable Act conversation |
+| `diffs/<cycle_id>/<step_id>.patch` | One Act stage diff |
+| `reports/<issue_key>/<run_id>.md` | One `sb:report` errand report |
+
+The report is the exception, and it is keyed by issue rather than by cycle for two reasons. A
+planning errand runs no cycle, so there is no cycle id to key it under. And a planning issue
+gets re-run, so every report one issue produced sits in one prefix where a person comparing
+two of them can list both.
 
 ## One store, two backends
 

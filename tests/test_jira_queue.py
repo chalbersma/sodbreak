@@ -27,7 +27,7 @@ from sodbreak.jira.client import JiraClient
 from sodbreak.jira.feedback import DENIAL, FeedbackChannel, answer_pattern, marker_for
 from sodbreak.jira.queries import epic_queue
 from sodbreak.jira.queue import WorkQueue, clear_reset_flags, work_record, worker_id
-from sodbreak.models.work import QuestionKind, QuestionStatus, WorkItemStatus
+from sodbreak.models.work import WAIT_LABEL, QuestionKind, QuestionStatus, WorkItemStatus
 from sodbreak.storage.base import Record, RecordKind
 from sodbreak.storage.keys import question_key, work_key
 from sodbreak.storage.memory import MemoryRecordStore
@@ -424,6 +424,12 @@ class TestLosingTheRace:
         api.pages.append({"issues": [an_issue("SOD-1")], "total": 1})
         assert queue.next_item() is None
 
+    def test_an_errand_record_that_loses_returns_none(
+        self, queue: WorkQueue, store: LosingStore
+    ) -> None:
+        store.lose = True
+        assert queue.record_errand("SOD-1", report_key="reports/SOD-1/errand-1.md") is None
+
 
 class TestMovingAnIssueAlong:
     """The status changes a worker makes as it runs."""
@@ -570,6 +576,72 @@ class TestMovingAnIssueAlong:
         queue = WorkQueue.from_settings(settings, client=client, records=records)
         assert queue.start_delay_seconds == DELAY
         assert WorkQueue(client=client, records=records).start_delay_seconds == 0
+
+
+class TestRecordingAnErrand:
+    """What an ops or planning run left behind goes onto the work item.
+
+    The two fields differ on purpose, and that difference is what these ask about. The filed
+    issues accumulate, because an issue a planning run filed exists on the board whatever a
+    later run does. The report key is replaced, because the page shows one report and the
+    earlier markdown keeps its own blob key.
+    """
+
+    def test_a_report_key_lands(self, queue: WorkQueue) -> None:
+        queue.refresh()
+        updated = queue.record_errand("SOD-1", report_key="reports/SOD-1/errand-1.md")
+        assert updated is not None
+        assert updated.report_key == "reports/SOD-1/errand-1.md"
+
+    def test_a_second_report_replaces_the_first(self, queue: WorkQueue) -> None:
+        """The page shows the newest report. The earlier one stays under its own run id."""
+        queue.refresh()
+        queue.record_errand("SOD-1", report_key="reports/SOD-1/errand-1.md")
+        updated = queue.record_errand("SOD-1", report_key="reports/SOD-1/errand-2.md")
+        assert updated is not None
+        assert updated.report_key == "reports/SOD-1/errand-2.md"
+
+    def test_the_filed_issues_land(self, queue: WorkQueue) -> None:
+        queue.refresh()
+        updated = queue.record_errand("SOD-1", filed=["SOD-2", "SOD-3"])
+        assert updated is not None
+        assert updated.filed_keys == ["SOD-2", "SOD-3"]
+
+    def test_a_second_run_appends_its_own_children(self, queue: WorkQueue) -> None:
+        queue.refresh()
+        queue.record_errand("SOD-1", filed=["SOD-2"])
+        updated = queue.record_errand("SOD-1", filed=["SOD-3"])
+        assert updated is not None
+        assert updated.filed_keys == ["SOD-2", "SOD-3"]
+
+    def test_a_child_already_recorded_is_not_recorded_twice(self, queue: WorkQueue) -> None:
+        """A re-run that refiled nothing new must not double the list a page reads."""
+        queue.refresh()
+        queue.record_errand("SOD-1", filed=["SOD-2", "SOD-3"])
+        updated = queue.record_errand("SOD-1", filed=["SOD-3", "SOD-4"])
+        assert updated is not None
+        assert updated.filed_keys == ["SOD-2", "SOD-3", "SOD-4"]
+
+    def test_both_fields_write_together(self, queue: WorkQueue) -> None:
+        queue.refresh()
+        updated = queue.record_errand(
+            "SOD-1", report_key="reports/SOD-1/errand-1.md", filed=["SOD-2"]
+        )
+        assert updated is not None
+        assert updated.report_key == "reports/SOD-1/errand-1.md"
+        assert updated.filed_keys == ["SOD-2"]
+
+    def test_an_errand_that_left_nothing_writes_nothing(self, queue: WorkQueue) -> None:
+        """An ops errand leaves a comment alone, and the worker still calls this."""
+        queue.refresh()
+        before = queue.stored("SOD-1")
+        assert before is not None
+        updated = queue.record_errand("SOD-1")
+        assert updated is not None
+        assert queue.stored("SOD-1") == before
+
+    def test_an_unknown_issue_records_nothing(self, queue: WorkQueue) -> None:
+        assert queue.record_errand("SOD-404", filed=["SOD-2"]) is None
 
 
 class TestClearingTheResetFlags:
@@ -773,6 +845,171 @@ class TestTheStartDelay:
         )
         with time_machine.travel(START, tick=False):
             assert queue.next_item() is not None
+
+
+class TestTheWaitLabel:
+    """An ``sb:wait`` label holds an issue out of the queue, with no clock on it.
+
+    The start delay runs out on its own. This one does not, so the release covers one run
+    and the item waits again as soon as the lease drops. Taking the wait off for good is a
+    board decision, and sodbreak writes no Jira field.
+    """
+
+    @pytest.fixture
+    def api(self) -> FakeApi:
+        """Build a fake holding one issue a person labelled ``sb:wait``.
+
+        :returns: The fake.
+        """
+        return FakeApi([{"issues": [an_issue("SOD-1", labels=[WAIT_LABEL])], "total": 1}])
+
+    @staticmethod
+    def _page(labels: list[str] | None = None) -> dict[str, object]:
+        """Build one scripted search answer holding the issue.
+
+        :param labels: The labels the issue carries. ``None`` keeps the wait label.
+        :returns: The page.
+        """
+        carried = [WAIT_LABEL] if labels is None else labels
+        return {"issues": [an_issue("SOD-1", labels=carried)], "total": 1}
+
+    def test_a_waiting_issue_is_not_claimed(self, queue: WorkQueue) -> None:
+        assert queue.next_item() is None
+
+    def test_claim_is_the_gate_rather_than_the_poll_loop(self, queue: WorkQueue) -> None:
+        """The web process and a second worker reach claim without ever calling next_item."""
+        queue.refresh()
+        assert queue.claim("SOD-1") is None
+
+    def test_a_waiting_issue_still_reads_as_claimable(self, queue: WorkQueue) -> None:
+        """The lease question and the label question stay apart, and the page prints both."""
+        item = queue.refresh()[0]
+        assert item.is_claimable(dt.datetime.now(tz=dt.UTC)) is True
+        assert item.is_waiting() is True
+
+    def test_the_release_lets_one_claim_through(self, queue: WorkQueue) -> None:
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"skip_wait_label": True}), expected_version=version)
+        assert queue.claim("SOD-1") is not None
+
+    def test_a_refresh_keeps_the_release(self, queue: WorkQueue, api: FakeApi) -> None:
+        """The regression the refresh merge list protects, same as ``skip_start_delay``.
+
+        A refresh runs on every poll. Merging this flag from the Jira side would put the
+        issue back on hold seconds after a person released it.
+        """
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"skip_wait_label": True}), expected_version=version)
+        api.pages.append(self._page())
+        again = queue.refresh()[0]
+        assert again.skip_wait_label is True
+        assert again.is_waiting() is False
+
+    def test_the_release_drops_with_the_lease(self, queue: WorkQueue) -> None:
+        """The whole reason the flag clears. One release buys one run, and the run is over."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"skip_wait_label": True}), expected_version=version)
+        assert queue.claim("SOD-1") is not None
+        released = queue.release("SOD-1")
+        assert released is not None
+        assert released.skip_wait_label is False
+        assert released.is_waiting() is True
+
+    def test_a_blocked_issue_keeps_the_release(self, queue: WorkQueue) -> None:
+        """A blocked item keeps its lease, so the same run resumes after a person answers."""
+        queue.refresh()
+        held = queue.stored("SOD-1")
+        assert held is not None
+        item, version = held
+        queue.save(item.model_copy(update={"skip_wait_label": True}), expected_version=version)
+        queue.claim("SOD-1")
+        blocked = queue.set_status("SOD-1", WorkItemStatus.BLOCKED)
+        assert blocked is not None
+        assert blocked.skip_wait_label is True
+
+    def test_taking_the_label_off_in_jira_frees_the_issue(
+        self, queue: WorkQueue, api: FakeApi
+    ) -> None:
+        """The board owns the label, so the board can end the wait without this interface."""
+        queue.refresh()
+        api.pages.append(self._page(labels=["urgent"]))
+        again = queue.refresh()[0]
+        assert again.is_waiting() is False
+        assert queue.claim("SOD-1") is not None
+
+    def test_an_unlabelled_issue_runs_as_it_always_did(
+        self, client: JiraClient, records: MemoryRecordStore
+    ) -> None:
+        plain = FakeApi([{"issues": [an_issue("SOD-1")], "total": 1}])
+        bare = JiraClient(url=client.url, api=plain, _epic="SOD-1")
+        queue = WorkQueue(client=bare, records=records)
+        assert queue.next_item() is not None
+
+
+class TestTheActiveSprintFlag:
+    """Jira answers which issues sit in an open sprint, and a refresh records the answer.
+
+    The flag is a filter on the work page and nothing else. It gates no claim, so a board
+    that runs no sprint loses a filter rather than a queue.
+    """
+
+    def test_an_issue_in_an_open_sprint_reads_true(self, queue: WorkQueue, api: FakeApi) -> None:
+        api.sprint_keys = {"SOD-1"}
+        assert queue.refresh()[0].in_active_sprint is True
+
+    def test_an_issue_outside_every_open_sprint_reads_false(self, queue: WorkQueue) -> None:
+        assert queue.refresh()[0].in_active_sprint is False
+
+    def test_the_sprint_query_runs_once_per_refresh(self, queue: WorkQueue, api: FakeApi) -> None:
+        """Once for the whole poll rather than once per issue."""
+        api.pages = [{"issues": [an_issue("SOD-1"), an_issue("SOD-2")], "total": 2}]
+        api.sprint_keys = {"SOD-2"}
+        queue.refresh()
+        sprint_calls = [
+            call for call in api.calls if "openSprints()" in str(call[1].get("jql", ""))
+        ]
+        assert len(sprint_calls) == 1
+
+    def test_the_work_query_runs_first(self, queue: WorkQueue, api: FakeApi) -> None:
+        """A refresh that asked about sprints first would put a filter ahead of the work."""
+        queue.refresh()
+        assert "openSprints()" not in api.calls[0][1]["jql"]
+
+    def test_a_refresh_carries_the_jira_answer_onto_a_known_item(
+        self, queue: WorkQueue, api: FakeApi
+    ) -> None:
+        """It is Jira state, so it belongs in the merge list beside the labels."""
+        api.sprint_keys = {"SOD-1"}
+        assert queue.refresh()[0].in_active_sprint is True
+        api.pages.append({"issues": [an_issue("SOD-1")], "total": 1})
+        api.sprint_keys = set()
+        assert queue.refresh()[0].in_active_sprint is False
+
+    def test_a_board_with_no_sprint_leaves_the_queue_running(
+        self, queue: WorkQueue, api: FakeApi
+    ) -> None:
+        """The fail open rule. An unknown ``sprint`` field answers 400 on such a board.
+
+        A queue that stopped polling because a filter has no answer would be the worse
+        failure by a wide margin.
+        """
+        api.sprint_error = True
+        found = queue.refresh()
+        assert [item.key for item in found] == ["SOD-1"]
+        assert found[0].in_active_sprint is False
+
+    def test_the_flag_gates_no_claim(self, queue: WorkQueue) -> None:
+        """An issue outside every sprint still runs. The filter is a reading aid."""
+        assert queue.next_item() is not None
 
 
 class TestAskingAQuestion:

@@ -11,6 +11,15 @@
     <dt>Type</dt><dd>{{ item.issue_type or 'not recorded' }}</dd>
     <dt>Priority</dt><dd>{{ item.priority or 'not recorded' }}</dd>
     <dt>Labels</dt><dd>{{ item.labels | join(', ') or 'none' }}</dd>
+    <dt>Work kind</dt>
+    <dd>
+      {{ item.kind }}
+      {% if item.kind == 'cycle' %}
+        Improve, Plan, Act and Observe, ending in a pull request.
+      {% else %}
+        An errand. The repository mounts read only and the run opens no pull request.
+      {% endif %}
+    </dd>
     <dt>Issue</dt>
     <dd>
       {% if item.url %}
@@ -47,6 +56,28 @@
         nothing holds this issue. Jira recorded no create time.
       {% else %}
         elapsed at {{ item.held_until(start_delay) }}
+      {% endif %}
+    </dd>
+    {# The start delay runs out on its own. This one does not, so the two rows stay apart. #}
+    <dt>Waiting</dt>
+    <dd>
+      {% if item.is_waiting() %}
+        <span class="tag warn">held</span> by its sb:wait label. No clock releases this one.
+        It waits until a person presses the button below, or until somebody takes the label
+        off the issue in Jira.
+      {% elif item.skip_wait_label %}
+        a person released this issue for one run. It waits again once that run ends, because
+        the label stays on the issue.
+      {% else %}
+        nothing. The issue carries no sb:wait label.
+      {% endif %}
+    </dd>
+    <dt>Active sprint</dt>
+    <dd>
+      {% if item.in_active_sprint %}
+        Jira reports this issue in an open sprint
+      {% else %}
+        no open sprint holds this issue
       {% endif %}
     </dd>
     <dt>Token ceiling</dt>
@@ -99,6 +130,27 @@
       <form method="post" action="{{ url_for('work.start', issue_key=item.key) }}">
         {{ start_form.hidden_tag() }}
         {{ start_form.start(class="button primary") }}
+      </form>
+    </section>
+  {% endif %}
+
+  {% if item.is_waiting() %}
+    <section>
+      <h2>Run once</h2>
+      <p class="note">
+        The sb:wait label holds this issue out of the queue. A person put it there, so no
+        clock takes it off. Use it on an issue that is written but not ready, or on one the
+        board wants sodbreak to leave alone for now.
+      </p>
+      <p class="note">
+        This button releases one run. The worker claims the issue on the next poll, runs it,
+        and the issue waits again as soon as that run ends. sodbreak writes no Jira field, so
+        the label stays where it is. Taking the wait off for good is a board decision, and it
+        happens in Jira rather than here.
+      </p>
+      <form method="post" action="{{ url_for('work.release', issue_key=item.key) }}">
+        {{ release_form.hidden_tag() }}
+        {{ release_form.release(class="button primary") }}
       </form>
     </section>
   {% endif %}
@@ -169,6 +221,35 @@
     </p>
     <pre class="body">{{ item.description }}</pre>
   </section>
+
+  {% if item.report_key %}
+    <section>
+      <h2>Report</h2>
+      <p class="note">
+        A model wrote this report, so it renders as plain text for the same reason the
+        description does. The markdown itself is at
+        <code>{{ item.report_key }}</code>.
+      </p>
+      {% if report %}
+        <pre class="body">{{ report }}</pre>
+      {% else %}
+        <p>The blob store holds no readable report at that key.</p>
+      {% endif %}
+    </section>
+  {% endif %}
+
+  {% if item.filed_keys %}
+    <section>
+      <h2>Issues this one filed</h2>
+      {# A planning run files these and links each back with the causes link type. They are
+         ordinary cycle work, so each one runs through the queue on its own. #}
+      <ul>
+        {% for filed in item.filed_keys %}
+          <li><a href="{{ url_for('work.detail', issue_key=filed) }}">{{ filed }}</a></li>
+        {% endfor %}
+      </ul>
+    </section>
+  {% endif %}
 
   <section>
     <h2>Cycles</h2>

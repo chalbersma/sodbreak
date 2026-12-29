@@ -8,6 +8,57 @@
     below the project maturity, which is {{ state.maturity }} right now.
   </p>
 
+  <section>
+    <h2>The maturity goal</h2>
+    <p class="note">
+      This one number decides which targets are active. So it decides what the councils
+      score, what the quorum counts, and which failures sodbreak files a Jira issue for.
+      {{ active_count }} targets are active at maturity {{ state.maturity }}.
+    </p>
+    <p class="note">
+      Expect the dashboard to drop after a rise. A target the change activates reads level 1
+      until a council scores it. The promotion rule still proposes its own moves from here,
+      and a confirmed proposal overwrites this.
+    </p>
+    <form method="post" action="{{ url_for('targets.maturity') }}">
+      {{ goal_form.hidden_tag() }}
+      <p class="field">
+        {{ goal_form.maturity.label }}
+        {{ goal_form.maturity() }}
+        <span class="meta">{{ goal_form.maturity.description }}</span>
+      </p>
+      {{ goal_form.save(class="button") }}
+    </form>
+  </section>
+
+  <section>
+    <h2>Score every active target</h2>
+    {% set sweep = scores.get(every_target) %}
+    {% if sweep and sweep.is_waiting() %}
+      <p>
+        sodbreak will score every active target. A worker runs the councils on its next idle
+        poll, and the verdicts below then move.
+      </p>
+    {% else %}
+      {% if sweep and sweep.status == 'running' %}
+        <p>A worker is running the councils right now.</p>
+      {% elif sweep and sweep.error %}
+        <p class="note">The last sweep failed. It read: {{ sweep.error }}</p>
+      {% elif sweep and sweep.scored %}
+        <p class="note">The last sweep scored {{ sweep.scored }} targets.</p>
+      {% endif %}
+      <p class="note">
+        This runs one council per active target, which is {{ active_count }} of them right
+        now. Each council calls a model once per member per round. Score one target instead
+        when one target is what you doubt.
+      </p>
+      <form method="post" action="{{ url_for('targets.score_all') }}">
+        {{ score_form.hidden_tag() }}
+        {{ score_form.score(class="button") }}
+      </form>
+    {% endif %}
+  </section>
+
   <nav class="filters">
     <a href="{{ url_for('targets.index') }}" class="{{ 'on' if not tag and maturity is none }}">every target</a>
     <a href="{{ url_for('targets.index', maturity=state.maturity) }}"
@@ -28,6 +79,7 @@
         <th>Level</th>
         <th>Compliance</th>
         <th>Direction</th>
+        <th>Score asked</th>
         <th>Jira issue</th>
       </tr>
     </thead>
@@ -35,6 +87,7 @@
       {% for target in targets %}
         {% set verdict = verdicts.get(target.id) %}
         {% set ticket = tickets.get(target.id) %}
+        {% set ask = scores.get(target.id) %}
         <tr class="{{ 'active' if target.is_active(state.maturity) else 'inactive' }}">
           <td><a href="{{ url_for('targets.detail', target_id=target.id) }}">{{ target.id }}</a></td>
           <td>{{ target.title }}</td>
@@ -45,6 +98,7 @@
             {{ verdict.status if verdict else 'not scored' }}
           </td>
           <td>{{ verdict.direction if verdict else '' }}</td>
+          <td class="score-{{ ask.status if ask else 'none' }}">{{ ask.status if ask else '' }}</td>
           <td class="ticket-{{ ticket.state if ticket else 'none' }}">
             {% if ticket and ticket.issue_key %}
               <a href="{{ ticket.issue_url }}" rel="noopener noreferrer">{{ ticket.issue_key }}</a>
@@ -55,7 +109,7 @@
           </td>
         </tr>
       {% else %}
-        <tr><td colspan="8">No target matches that filter.</td></tr>
+        <tr><td colspan="9">No target matches that filter.</td></tr>
       {% endfor %}
     </tbody>
   </table>
@@ -63,5 +117,10 @@
   <p class="note">
     The Jira issue column reads the framework issue sodbreak drafted for a failing target.
     Open the target to read the draft and file it.
+  </p>
+  <p class="note">
+    The score column reads what a person last asked for on that one target. A sweep writes no
+    row here, because it asks for every active target at once rather than for each one. Open
+    a target to ask for its score.
   </p>
 {% endblock %}

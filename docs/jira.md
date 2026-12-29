@@ -22,6 +22,63 @@ what to do on a board that spells the epic link another way.
 
 `sodbreak worker --jql` still takes a hand written query, for one run.
 
+## The labels on an issue
+
+A label is how a person tells sodbreak what to do with an issue. There are two families, and
+they do different jobs.
+
+| Label | Family | What it does |
+| --- | --- | --- |
+| `sbstandard:<target-id>` | Binding | This issue advances that maturity target. |
+| `sbplan:<issue-key>` | Binding | A planning run filed this issue from that source. |
+| `sb:ops` | Kind | Run this issue as an operations errand. |
+| `sb:ticket` | Kind | Research a topic, then file one issue per decision. |
+| `sb:report` | Kind | Research a topic, then write one markdown report. |
+| `sb:wait` | Control | Hold this issue out of the queue. |
+
+A binding label names something. A kind label chooses a runner. A control label changes when
+the queue hands the issue over.
+
+An issue that carries no kind label runs a cycle, which is what every issue did before the
+kinds existed. An issue that carries two takes `sb:ops` first, then `sb:ticket`, then
+`sb:report`. A frozen issue would report nothing to the person who mislabelled it, so the
+conflict resolves rather than fails, and the log says which kind ran.
+
+[Concepts](concepts.md#the-sb-labels) holds the same table as a glossary entry. The loop page
+says [what each runner does](loop.md#four-kinds-of-work).
+
+## Holding an issue back with `sb:wait`
+
+A `sb:wait` label stops the queue from claiming an issue. The issue stays under the epic and
+stays in Jira's own workflow. sodbreak just leaves it alone.
+
+That covers the issue a person is still writing, the issue that waits on something outside
+sodbreak, and the issue somebody wants to read once more before an agent touches it.
+
+A waiting issue runs when a person presses **Release this issue for one run** on
+`/work/<issue-key>`. One press buys one run. The label stays on the issue, so the next cycle
+waits again until a person asks again. The release flag is cleared with the lease, beside the
+token ceiling and the two branch resets.
+
+`claim()` is the gate, because the web process and a second worker both reach it. A stale page
+that still shows the button cannot start a run that way.
+
+## The active sprint
+
+Jira associates an issue with a sprint, and the field name differs between instances. So
+sodbreak asks Jira the membership question instead of reading the field.
+
+```text
+parent = "ABC-12" AND sprint in openSprints()
+```
+
+One refresh runs that query once, collects the keys, and records `in_active_sprint` on each
+item it merged. `/work/?sprint=1` then filters on the stored answer rather than asking Jira
+per page view.
+
+A board with no sprints errors on the `sprint` field. That logs once and leaves every item
+outside a sprint, rather than freezing the queue.
+
 ## Two sources of work, kept apart
 
 A cycle has two possible reasons to exist.
@@ -132,9 +189,48 @@ the project does offer, so the record says what is allowed and not only what was
 A groom failure never stops the worker. The record reads `failed`, the worker keeps polling,
 and a person reads the reason on the target page.
 
+## How a planning run files its children
+
+An issue labelled `sb:ticket` researches a topic and then files one Jira issue per decision.
+Each child carries two things that tie it back.
+
+1. A `sbplan:<source-key>` label. That is the trail, and it is the only one left when the
+   link itself is refused.
+2. A link of type `jira.causes_link_type`, from the source to the child.
+
+The children carry the epic as their parent, so they land in the same queue and run as
+ordinary cycle work. `jira.max_planning_issues` caps how many one run may file, for the
+reason `jira.max_framework_issues` exists.
+
+### The link direction reads backwards
+
+The REST payload reads `outwardIssue <description> inwardIssue`. So the **source** is the
+outward issue and the **child** is the inward one.
+
+```json
+{
+  "type": {"name": "Causes"},
+  "outwardIssue": {"key": "ABC-401"},
+  "inwardIssue": {"key": "ABC-402"}
+}
+```
+
+A reversed pair files a link that says the child caused the planning issue, which is the one
+failure a reader of the board would never think to check.
+
+### The link type name is not universal
+
+Jira ships `Problem/Incident` on some sites and `Causes` on others, and an administrator
+renames either one. So `jira.causes_link_type` names it, and the default is `Causes`.
+
+A refused link leaves the child issue filed. The run reports the refusal as a note, the
+worker logs that note as a warning, and the comment on the source issue marks that child as
+unlinked. The work item still records the child, so the issue page still lists it. A wrong
+name here costs a link rather than the work.
+
 ## What sodbreak writes
 
-sodbreak writes four things to an issue, and nothing else.
+sodbreak writes six things to an issue, and nothing else.
 
 A status change
 : The queue moves the issue between its own states through the stored work item. It changes
@@ -151,6 +247,17 @@ A weekly summary comment
 A new issue, for a failing target
 : One issue per failing maturity target, carrying the `sbstandard:` label. A person presses
   a button on the target page, or `jira.auto_file_framework` lets the worker file it.
+
+An errand comment
+: One comment per finished errand. Each one opens by saying the run changed no file and
+  opened no pull request, because that is the first thing a reader of an `sb:` issue needs
+  to know. An ops comment carries what the run found. A report comment points at the issue
+  page rather than repeating the report. A ticket comment lists the children and marks the
+  ones that got no link.
+
+A new issue, from a planning run
+: One issue per decision an `sb:ticket` run made, carrying the `sbplan:` label and a link
+  from its source.
 
 Every comment goes up in wiki markup. The client pins `api_version="2"` on Jira Cloud and on
 Data Center both, because version 3 takes a document tree instead.

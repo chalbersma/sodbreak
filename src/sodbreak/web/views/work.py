@@ -17,8 +17,8 @@ from werkzeug.wrappers import Response
 
 from sodbreak.models.work import WorkItemStatus
 from sodbreak.web.context import context
-from sodbreak.web.forms import RequeueForm, StartNowForm
-from sodbreak.web.writer import RequeueError, StartNowError
+from sodbreak.web.forms import ReleaseWaitForm, RequeueForm, StartNowForm
+from sodbreak.web.writer import RequeueError, StartNowError, WaitError
 
 __all__ = ["bp"]
 
@@ -29,16 +29,25 @@ bp = Blueprint("work", __name__, url_prefix="/work")
 def index() -> str:
     """List the work items, newest first.
 
+    Two filters, and they combine. The status comes from the record index. The sprint flag
+    comes from Jira, which :meth:`~sodbreak.jira.queue.WorkQueue.refresh` writes onto each
+    item once per poll, so this page reads a stored answer rather than asking Jira.
+
+    Both are links rather than a form, so neither needs a CSRF token. A read takes no token,
+    and a filter a person can bookmark is worth more than one they have to post.
+
     :returns: The page.
     """
     ctx = context()
     wanted = request.args.get("status")
     status = WorkItemStatus(wanted) if wanted in set(WorkItemStatus) else None
+    sprint = request.args.get("sprint") == "1"
     return render_template(
         "work/index.html",
-        items=ctx.reader.work_items(status=status),
+        items=ctx.reader.work_items(status=status, sprint=sprint),
         statuses=tuple(WorkItemStatus),
         status=status,
+        sprint=sprint,
         now=dt.datetime.now(tz=dt.UTC),
         start_delay=ctx.settings.jira.start_delay_seconds,
     )
@@ -59,9 +68,11 @@ def detail(issue_key: str) -> str:
         "work/detail.html",
         item=item,
         questions=ctx.reader.questions(issue_key=issue_key),
+        report=ctx.reader.report(item),
         now=dt.datetime.now(tz=dt.UTC),
         form=RequeueForm(),
         start_form=StartNowForm(),
+        release_form=ReleaseWaitForm(),
         start_delay=ctx.settings.jira.start_delay_seconds,
     )
 
@@ -144,4 +155,36 @@ def start(issue_key: str) -> Response:
         flash(str(exc), "error")
     else:
         flash(f"{issue_key} no longer waits. The worker takes it on the next poll.", "ok")
+    return redirect(url_for("work.detail", issue_key=issue_key))
+
+
+@bp.route("/<issue_key>/release", methods=["POST"])
+def release(issue_key: str) -> Response:
+    """Let one waiting work item run once, despite its ``sb:wait`` label.
+
+    An ``sb:wait`` label holds an issue out of the queue with no clock on it. This button
+    releases one run. The label stays on the issue, so the item waits again as soon as that
+    run ends. Removing the label is a board decision, and sodbreak writes no Jira field.
+
+    The page shows the button on a waiting item alone. The write still checks the label and
+    the status, for the same reason the start route does. A stale page shows the button after
+    a worker has already claimed the item.
+
+    :param issue_key: The Jira issue key.
+    :returns: A redirect back to the item.
+    """
+    form = ReleaseWaitForm()
+    if not form.validate_on_submit():
+        flash("that form is stale. Reload the page and try again.", "error")
+        return redirect(url_for("work.detail", issue_key=issue_key))
+    try:
+        context().writer.release_wait(issue_key)
+    except WaitError as exc:
+        flash(str(exc), "error")
+    else:
+        flash(
+            f"{issue_key} runs once on the next poll. It waits again after that run, "
+            f"because the label stays on the issue.",
+            "ok",
+        )
     return redirect(url_for("work.detail", issue_key=issue_key))

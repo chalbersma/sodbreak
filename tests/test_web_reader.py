@@ -65,6 +65,7 @@ from sodbreak.storage.keys import (
     cycle_key,
     plan_key,
     question_key,
+    report_blob_key,
     stage_key,
     target_state_key,
     transcript_blob_key,
@@ -93,6 +94,12 @@ STANDALONE_COUNCIL_ID = "standalone-demo-two"
 
 #: The Jira issue the seeded store describes.
 ISSUE_KEY = "SOD-412"
+
+#: The run id the seeded ``sb:report`` errand wrote under. It is a constant rather than a
+#: literal at the call site because ``report_blob_key(ISSUE_KEY, "errand-...")`` puts a long
+#: random looking string straight after the word KEY, and the secret scanner reads that as an
+#: API key. The tail is a ``uuid4().hex[:6]`` value, which is what the real id carries.
+ERRAND_RUN_ID = "errand-20261228T120000-abc123"
 
 #: The question that still waits on a person.
 OPEN_QUESTION_ID = "q-open"
@@ -1197,6 +1204,33 @@ class TestWorkQueue:
         reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
         assert [item.key for item in reader.work_items()] == [ISSUE_KEY]
 
+    def test_a_listing_filters_on_the_active_sprint(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """Jira answers the sprint question, and a refresh records the answer on the item."""
+        put_work(records, make_work_item().model_copy(update={"in_active_sprint": True}))
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        assert [item.key for item in reader.work_items(sprint=True)] == [ISSUE_KEY]
+
+    def test_the_sprint_filter_drops_an_item_outside_every_sprint(
+        self, seeded: StoreReader
+    ) -> None:
+        """The seeded item sits in no sprint, because no refresh ever put it in one."""
+        assert seeded.work_items(sprint=True) == []
+
+    def test_the_two_filters_combine(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+    ) -> None:
+        """One comes from the status index and one from a Jira field, so both have to apply."""
+        put_work(records, make_work_item().model_copy(update={"in_active_sprint": True}))
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        assert reader.work_items(status=WorkItemStatus.RUNNING, sprint=True) != []
+        assert reader.work_items(status=WorkItemStatus.FAILED, sprint=True) == []
+
     def test_one_item_reads_back(self, seeded: StoreReader) -> None:
         """The item arrives with its lease."""
         item = seeded.work_item(ISSUE_KEY)
@@ -1207,6 +1241,51 @@ class TestWorkQueue:
     def test_an_absent_item_reads_as_none(self, seeded: StoreReader) -> None:
         """An unknown key returns None."""
         assert seeded.work_item("SOD-999") is None
+
+
+class TestTheErrandReport:
+    """A ``sb:report`` errand writes markdown to the blob store and the key onto the item.
+
+    The report is the one text on this page a model wrote rather than a person, so the page
+    reads it and the template renders it inside a block. Three properties carry the weight.
+    The key on the item is what gets read. An item holding no key costs no blob call. And a
+    key the blob store cannot answer for renders the page anyway, because the item already
+    says the run finished.
+    """
+
+    @pytest.fixture
+    def key(self) -> str:
+        """Return the blob key one errand wrote under.
+
+        :returns: The object key.
+        """
+        return report_blob_key(ISSUE_KEY, ERRAND_RUN_ID)
+
+    def test_the_markdown_reads_back(
+        self, records: MemoryRecordStore, blobs: MemoryBlobStore, key: str
+    ) -> None:
+        blobs.put_text(key, "# What the run found\n")
+        put_work(records, make_work_item().model_copy(update={"report_key": key}))
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert reader.report(item) == "# What the run found\n"
+
+    def test_an_item_with_no_report_reads_nothing(self, seeded: StoreReader) -> None:
+        """Every other kind of item reaches this, so it has to cost no blob call."""
+        item = seeded.work_item(ISSUE_KEY)
+        assert item is not None
+        assert seeded.report(item) == ""
+
+    def test_an_unreadable_report_reads_as_nothing(
+        self, records: MemoryRecordStore, blobs: MemoryBlobStore, key: str
+    ) -> None:
+        """The item says the run finished, so a page that failed here would be worse."""
+        put_work(records, make_work_item().model_copy(update={"report_key": key}))
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        item = reader.work_item(ISSUE_KEY)
+        assert item is not None
+        assert reader.report(item) == ""
 
 
 class TestQuestions:

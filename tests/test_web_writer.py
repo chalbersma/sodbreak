@@ -1,10 +1,15 @@
-"""Cover the maturity decision, the requeue, the early start, the turn, and the ticket.
+"""Cover every write the web process owns, apart from the answer.
 
-The web process reads almost everything and writes six things. The answer path belongs to
-:class:`~sodbreak.jira.feedback.FeedbackChannel`, so this module covers the other five.
-:mod:`tests.test_loop_continuations` covers the turn queue itself, so :class:`TestSay` covers
-only the delegation. :mod:`tests.test_jira_groom` covers the filing, so
-:class:`TestRequestTicket` covers only the record and the refusals.
+The web process reads almost everything and writes nine things. The answer path belongs to
+:class:`~sodbreak.jira.feedback.FeedbackChannel`, so this module covers the other eight: the
+maturity decision, the requeue, the early start, the wait release, the turn, the ticket, the
+score, and the maturity goal.
+
+Each of the three queued writes is covered twice over, and this module owns the smaller half.
+:mod:`tests.test_loop_continuations` covers the turn queue, so :class:`TestSay` covers only
+the delegation. :mod:`tests.test_jira_groom` covers the filing, so :class:`TestRequestTicket`
+covers only the record and the refusals. :mod:`tests.test_loop_scoring_requests` covers the
+score queue, so :class:`TestRequestScore` does the same.
 
 Each refusal gets its own test, because each one shows a person a different sentence and a
 form has nowhere else to say why.
@@ -19,21 +24,35 @@ import pytest
 from sodbreak.jira.groom import GroomChannel
 from sodbreak.loop.continuations import ContinuationError
 from sodbreak.loop.engine import project_record
-from sodbreak.models.score import MaturityMove, ProjectState
-from sodbreak.models.work import FrameworkTicket, TicketState, WorkItem, WorkItemStatus
+from sodbreak.models.score import (
+    MAX_MATURITY,
+    MIN_MATURITY,
+    MaturityMove,
+    ProjectState,
+)
+from sodbreak.models.work import (
+    WAIT_LABEL,
+    FrameworkTicket,
+    TicketState,
+    WorkItem,
+    WorkItemStatus,
+)
 from sodbreak.storage.base import Record, RecordKind
-from sodbreak.storage.keys import project_key, work_key
+from sodbreak.storage.keys import EVERY_TARGET, project_key, score_request_key, work_key
 from sodbreak.storage.memory import MemoryRecordStore
 from sodbreak.targets.registry import TargetRegistry
 from sodbreak.web.writer import (
     MAX_TOKEN_MULTIPLIER,
     REJECTED,
     TOKEN_MULTIPLIERS,
+    MaturityError,
     ProposalError,
     RequeueError,
+    ScoreError,
     StartNowError,
     StoreWriter,
     TicketError,
+    WaitError,
 )
 from test_jira_groom import (
     TARGET_ID as TICKET_TARGET_ID,
@@ -917,6 +936,164 @@ class TestStartNow:
         assert any(record.by == "cli" for record in caplog.records if hasattr(record, "by"))
 
 
+class TestReleaseWait:
+    """A person lets one waiting issue run once, and the label stays where it is.
+
+    This write differs from :class:`TestStartNow` on exactly one point. A waived start delay
+    never needs waiving again, because the clock runs out. A label does not run out, so the
+    release covers one run and the queue clears the flag when the lease drops.
+    """
+
+    @staticmethod
+    def _waiting(records: MemoryRecordStore) -> WorkItem:
+        """Write one queued item a person labelled ``sb:wait``.
+
+        :param records: The record store.
+        :returns: The item as it was written.
+        """
+        item = make_work_item(status=WorkItemStatus.QUEUED, leased=False).model_copy(
+            update={"labels": ["security", WAIT_LABEL]}
+        )
+        put_work(records, item)
+        return item
+
+    def test_the_wait_drops(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        """This is the whole point. The worker skips a waiting item until a person releases it."""
+        waiting = self._waiting(records)
+        assert waiting.is_waiting() is True
+        assert writer.release_wait(ISSUE_KEY).is_waiting() is False
+
+    def test_the_flag_lands_on_the_item(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        self._waiting(records)
+        assert writer.release_wait(ISSUE_KEY).skip_wait_label is True
+
+    def test_the_record_carries_it(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        """The worker reads the record rather than the returned model."""
+        self._waiting(records)
+        writer.release_wait(ISSUE_KEY)
+        assert read_work(records).data["skip_wait_label"] is True
+
+    def test_the_label_stays_on_the_item(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """No Jira field is written here, so taking the label off is a board decision."""
+        self._waiting(records)
+        assert WAIT_LABEL in writer.release_wait(ISSUE_KEY).labels
+
+    def test_the_status_stays_queued(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        """A status change would move the item in the index and start nothing in return."""
+        self._waiting(records)
+        assert writer.release_wait(ISSUE_KEY).status is WorkItemStatus.QUEUED
+        assert read_work(records).status == WorkItemStatus.QUEUED.value
+
+    def test_it_bumps_the_version(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        """The write is conditional, so the next writer needs the version to move."""
+        self._waiting(records)
+        before = read_work(records).version
+        writer.release_wait(ISSUE_KEY)
+        assert read_work(records).version == before + 1
+
+    def test_a_missing_item_raises(self, writer: StoreWriter) -> None:
+        """A typed issue key reaches here, and the message has to name it."""
+        with pytest.raises(WaitError, match=ISSUE_KEY):
+            writer.release_wait(ISSUE_KEY)
+
+    def test_an_item_with_no_label_raises(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """Nothing holds it, so a release would set a flag that answers no question.
+
+        This differs from :meth:`TestStartNow.test_an_item_that_waits_on_nothing_still_answers`
+        on purpose. A delay that already elapsed leaves the flag meaningless and harmless. A
+        flag set against a label that is not there survives until the next lease drop, and it
+        would waive the label a person adds in between.
+        """
+        put_work(records, make_work_item(status=WorkItemStatus.QUEUED, leased=False))
+        with pytest.raises(WaitError, match=WAIT_LABEL):
+            writer.release_wait(ISSUE_KEY)
+
+    def test_the_label_test_ignores_case(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """A person types the label by hand, and Jira keeps whatever case they typed."""
+        item = make_work_item(status=WorkItemStatus.QUEUED, leased=False).model_copy(
+            update={"labels": ["SB:Wait"]}
+        )
+        put_work(records, item)
+        assert writer.release_wait(ISSUE_KEY).skip_wait_label is True
+
+    @pytest.mark.parametrize(
+        "status",
+        [
+            WorkItemStatus.LEASED,
+            WorkItemStatus.RUNNING,
+            WorkItemStatus.BLOCKED,
+            WorkItemStatus.DONE,
+            WorkItemStatus.FAILED,
+        ],
+    )
+    def test_only_a_queued_item_qualifies(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        status: WorkItemStatus,
+    ) -> None:
+        """A leased item already runs, and a failed one needs a requeue instead."""
+        item = make_work_item(status=status, leased=False).model_copy(
+            update={"labels": [WAIT_LABEL]}
+        )
+        put_work(records, item)
+        with pytest.raises(WaitError, match=status.value):
+            writer.release_wait(ISSUE_KEY)
+
+    def test_a_refused_release_changes_nothing(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """A stale page posts this button after a worker has claimed the item."""
+        item = make_work_item(status=WorkItemStatus.RUNNING, leased=True).model_copy(
+            update={"labels": [WAIT_LABEL]}
+        )
+        put_work(records, item)
+        before = read_work(records)
+        with pytest.raises(WaitError):
+            writer.release_wait(ISSUE_KEY)
+        assert read_work(records) == before
+
+    def test_a_lost_race_raises(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Two people pressing the button at once must not both report success."""
+        self._waiting(records)
+        monkeypatch.setattr(records, "put_if_unchanged", lambda *_args: False)
+        with pytest.raises(WaitError, match="Reload"):
+            writer.release_wait(ISSUE_KEY)
+
+    def test_a_second_call_is_harmless(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """A replayed post reaches here, and the flag already reads true."""
+        self._waiting(records)
+        writer.release_wait(ISSUE_KEY)
+        assert writer.release_wait(ISSUE_KEY).skip_wait_label is True
+
+    def test_the_author_reaches_the_log(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """More than one surface writes here, so the log line says which one asked."""
+        self._waiting(records)
+        with caplog.at_level("INFO"):
+            writer.release_wait(ISSUE_KEY, by="cli")
+        assert any(record.by == "cli" for record in caplog.records if hasattr(record, "by"))
+
+
 class TestSay:
     def test_a_turn_is_queued(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
         put_cycle(records, make_cycle())
@@ -1149,3 +1326,191 @@ class TestRequestTicket:
         ticket = writer.request_ticket(TICKET_TARGET_ID)
         assert ticket.state is TicketState.REQUESTED
         assert ticket.error == ""
+
+
+class TestRequestScore:
+    """Cover the ask. :mod:`tests.test_loop_scoring_requests` covers the queue itself."""
+
+    def test_a_target_records_an_ask(self, writer: StoreWriter) -> None:
+        """This is the whole route from the button to the worker."""
+        ask = writer.request_score(TICKET_TARGET_ID, by="a person")
+        assert ask.target_id == TICKET_TARGET_ID
+        assert ask.asked_by == "a person"
+        assert ask.is_waiting()
+
+    def test_no_target_asks_for_every_one(self, writer: StoreWriter) -> None:
+        """The list page has one button for the sweep. The route passes no target for it."""
+        assert writer.request_score().target_id == EVERY_TARGET
+
+    def test_the_ask_reaches_the_store(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """The worker reads the record, so an unwritten ask scores nothing."""
+        writer.request_score(TICKET_TARGET_ID)
+        assert records.get(*score_request_key(PROJECT_ID, TICKET_TARGET_ID)) is not None
+
+    def test_the_ask_reaches_the_worker_queue(self, writer: StoreWriter) -> None:
+        """The record has to carry the index status, or the worker never finds it."""
+        writer.request_score(TICKET_TARGET_ID)
+        assert [one.target_id for one in writer.scores.waiting()] == [TICKET_TARGET_ID]
+
+    def test_the_ask_runs_no_council(self, writer: StoreWriter) -> None:
+        """A web request answers in milliseconds, and a council runs for minutes."""
+        writer.request_score(TICKET_TARGET_ID)
+        assert writer.request_score(TICKET_TARGET_ID).scored == 0
+
+    def test_a_repeat_ask_is_safe(self, writer: StoreWriter) -> None:
+        """Two councils on one unchanged tree would bill twice and answer once."""
+        writer.request_score(TICKET_TARGET_ID)
+        writer.request_score(TICKET_TARGET_ID)
+        assert len(writer.scores.pending()) == 1
+
+    def test_the_ask_carries_the_project(self, writer: StoreWriter) -> None:
+        assert writer.request_score(TICKET_TARGET_ID).project_id == PROJECT_ID
+
+    def test_no_channel_still_asks(self, writer: StoreWriter) -> None:
+        """A score reaches no Jira board, so it needs no groom channel to be asked for."""
+        assert writer.groom is None
+        assert writer.request_score(TICKET_TARGET_ID).is_waiting()
+
+    def test_an_unknown_target_refuses(
+        self,
+        records: MemoryRecordStore,
+        no_config_file: Path,
+    ) -> None:
+        """An id nobody loaded names no policy, so a council would have nothing to read."""
+        channel = GroomChannel.from_settings(
+            make_settings(no_config_file),
+            records=records,
+            targets=TargetRegistry([make_ticket_target()]),
+        )
+        writer = StoreWriter(records=records, project_id=PROJECT_ID, groom=channel)
+        with pytest.raises(ScoreError, match="no target 'nope' is loaded"):
+            writer.request_score("nope")
+
+    def test_a_loaded_target_is_accepted(
+        self,
+        records: MemoryRecordStore,
+        no_config_file: Path,
+    ) -> None:
+        """A passing target still scores. A person asks to find out, not to confirm."""
+        channel = GroomChannel.from_settings(
+            make_settings(no_config_file),
+            records=records,
+            targets=TargetRegistry([make_ticket_target()]),
+        )
+        writer = StoreWriter(records=records, project_id=PROJECT_ID, groom=channel)
+        assert writer.request_score(TICKET_TARGET_ID).is_waiting()
+
+
+class TestSetMaturity:
+    """Cover the one write that changes what every later cycle does."""
+
+    def test_the_level_lands_on_the_project(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        seed_state(records, make_state(maturity=2))
+        writer.set_maturity(5)
+        assert read_state(records).maturity == 5
+
+    def test_the_new_state_comes_back(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        seed_state(records, make_state(maturity=2))
+        assert writer.set_maturity(5).maturity == 5
+
+    def test_an_absent_project_record_is_created(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """A person may set the goal before the first cycle has ever run."""
+        assert records.get(*project_key(PROJECT_ID)) is None
+        writer.set_maturity(3)
+        assert read_state(records).maturity == 3
+
+    def test_the_record_carries_the_level_as_its_index_status(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """The dashboard reads the project by maturity, so a stale status hides it."""
+        seed_state(records, make_state(maturity=2))
+        writer.set_maturity(5)
+        found = records.get(*project_key(PROJECT_ID))
+        assert found is not None
+        assert found.status == "5"
+
+    def test_the_open_proposal_survives(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """The promotion rule still owns the proposal. A goal change is not a decision on it."""
+        seed_state(records, make_state(maturity=2))
+        writer.set_maturity(5)
+        state = read_state(records)
+        assert state.proposal is not None
+        assert state.proposal.move is MaturityMove.PROMOTE
+
+    def test_the_streaks_survive(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        """The streaks carry the hysteresis across cycles, so a goal change must not clear them."""
+        seed_state(records, make_state(maturity=2))
+        writer.set_maturity(5)
+        assert read_state(records).passing_streak == 2
+
+    def test_the_lowest_level_is_accepted(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        seed_state(records, make_state(maturity=5))
+        assert writer.set_maturity(MIN_MATURITY).maturity == MIN_MATURITY
+
+    def test_the_highest_level_is_accepted(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        seed_state(records, make_state(maturity=5))
+        assert writer.set_maturity(MAX_MATURITY).maturity == MAX_MATURITY
+
+    def test_a_level_below_the_range_refuses(self, writer: StoreWriter) -> None:
+        """The select cannot send this. An API caller is not a select."""
+        with pytest.raises(MaturityError, match="maturity must be 1 to 10"):
+            writer.set_maturity(MIN_MATURITY - 1)
+
+    def test_a_level_above_the_range_refuses(self, writer: StoreWriter) -> None:
+        with pytest.raises(MaturityError, match="maturity must be 1 to 10"):
+            writer.set_maturity(MAX_MATURITY + 1)
+
+    def test_a_refused_level_writes_nothing(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """A validation error must not leave the project half moved."""
+        seed_state(records, make_state(maturity=2))
+        with pytest.raises(MaturityError):
+            writer.set_maturity(99)
+        assert read_state(records).maturity == 2
+
+    def test_a_lost_race_refuses(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A cycle finishing in the same moment carries streaks this write would drop."""
+        seed_state(records, make_state(maturity=2))
+        monkeypatch.setattr(records, "put_if_unchanged", lambda *_args: False)
+        with pytest.raises(MaturityError, match="another writer"):
+            writer.set_maturity(5)
+
+    def test_a_lost_race_leaves_the_level_alone(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The conditional write is the whole point, so the stored state has to survive it."""
+        seed_state(records, make_state(maturity=2))
+        monkeypatch.setattr(records, "put_if_unchanged", lambda *_args: False)
+        with pytest.raises(MaturityError):
+            writer.set_maturity(5)
+        assert read_state(records).maturity == 2
+
+    def test_the_same_level_still_writes(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """A person confirming the current goal gets a flash, not a silent nothing."""
+        seed_state(records, make_state(maturity=2))
+        assert writer.set_maturity(2).maturity == 2
