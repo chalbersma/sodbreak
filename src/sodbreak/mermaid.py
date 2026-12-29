@@ -8,6 +8,10 @@ merman renders Mermaid in Rust. It needs no browser and no Node, which is why th
 uses it rather than the upstream ``mmdc``. It ships an ``mmdc`` compatible subcommand and
 installs no ``mmdc`` alias, so every call here names the subcommand.
 
+merman needs a font to write a PNG. It measures text with a real font and discovers a system
+font by default, so no call here passes a font option. A container image has to supply one.
+``docker/Dockerfile`` installs ``fonts-dejavu-core`` for that reason.
+
 Nothing in this module reaches the network and nothing reads a credential. It writes the
 diagram source to a temporary file, runs one program, and reads the result.
 """
