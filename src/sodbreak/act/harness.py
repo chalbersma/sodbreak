@@ -1594,7 +1594,7 @@ class HarnessExecutor:
                 )
                 _record_attempts(request.cycle_id, events, list(captured))
                 # No model credit. A pass that raised wrote nothing that reaches a commit.
-                return _RepairOutcome(unverified=verdict, tool_calls=_tool_calls(list(captured)))
+                return _RepairOutcome(unverified=verdict, tool_calls=tool_calls_in(list(captured)))
             finally:
                 # The repair pass builds its own capability list, so it holds a container of
                 # its own and has to remove that one too.
