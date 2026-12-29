@@ -83,7 +83,8 @@ from pydantic_ai import Agent, DeferredToolRequests, capture_run_messages
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import ConversationConflict
 from pydantic_ai.exceptions import AgentRunError, UsageLimitExceeded
-from pydantic_ai.messages import RetryPromptPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelResponse, RetryPromptPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.workspaces import WorkspaceError
 
 from sodbreak.act.checks import RepoChecks, discover
 from sodbreak.act.conversations import ConversationStores
@@ -107,7 +108,7 @@ from sodbreak.logging import get_logger
 from sodbreak.models.usage import Usage
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     from pydantic_ai import RunContext
     from pydantic_ai.agent import AgentRunResult
@@ -133,6 +134,8 @@ __all__ = [
     "StepReport",
     "act_prompt",
     "build_capabilities",
+    "destroy_sandboxes",
+    "forget_sandboxes",
     "ops_prompt",
     "outcomes_for",
     "planning_prompt",
@@ -824,6 +827,76 @@ def mirror_path(root: Path) -> Path | None:
     return gitdir.parent.parent
 
 
+def forget_sandboxes(messages: Iterable[Any]) -> int:
+    """Drop the sandbox reference every saved response carries.
+
+    The harness records which container answered each response, and pydantic-ai attaches a
+    resumed run to that container rather than building a new one. That is right for an
+    application that keeps its containers. sodbreak does not keep them, so a resumed run has
+    to start one of its own. See :meth:`HarnessExecutor.conversation` for what went wrong
+    without this.
+
+    The same reset is what :attr:`pydantic_ai.ui.UIAdapter.strip_workspace_refs` does to a
+    history a browser submitted, and it is true by default there. The reason is the same one:
+    a history outlives the container it names.
+
+    :param messages: The messages a conversation holds. This rewrites them in place.
+    :returns: How many references it dropped, for the log line.
+    """
+    dropped = 0
+    for message in messages:
+        if isinstance(message, ModelResponse) and message.workspace_ref is not None:
+            message.workspace_ref = None
+            dropped += 1
+    return dropped
+
+
+async def destroy_sandboxes(settings: Settings, messages: Iterable[Any]) -> None:
+    """Remove the containers one agent run started.
+
+    ``DockerContainer`` states plainly that "the container outlives the run", and it leaves
+    the removal to the application. Nothing in sodbreak reattaches to one. A resumed run
+    forgets the reference through :func:`forget_sandboxes`, and a worktree is rebuilt from
+    the mirror rather than found in place. So a container that outlives its run is garbage,
+    and a worker that polls all day accumulates one for every Act run and one more for every
+    repair pass. One observed stack held nineteen, the oldest ten hours old, each one holding
+    a bind mount open.
+
+    **A failure here is logged and swallowed.** The run has already produced its result by
+    the time this runs. A cycle that did its work and then raised over a container it could
+    not remove would lose the work to a housekeeping problem.
+
+    :param settings: The resolved settings. This reads ``act.sandbox``.
+    :param messages: What ``capture_run_messages`` collected. Every ``ModelResponse`` names
+        the container that answered it, and a run that started none names nothing.
+    """
+    if settings.act.sandbox is not Sandbox.DOCKER:
+        # `LocalWorkspace` runs on the host and starts no container. The Kubernetes path
+        # carries its own pod lifecycle, which is not built yet.
+        return
+
+    refs = {
+        message.workspace_ref
+        for message in messages
+        if isinstance(message, ModelResponse) and message.workspace_ref is not None
+    }
+    if not refs:
+        return
+
+    from pydantic_ai_harness import DockerContainer
+
+    # An image builds a container and is not needed to remove one, which is what the
+    # ``image=None`` case of that capability documents.
+    capability = DockerContainer()
+    for ref in refs:
+        try:
+            await capability.destroy(ref)
+        except WorkspaceError as exc:
+            LOGGER.warning("the sandbox %s stays, because it could not be removed: %s", ref.id, exc)
+        else:
+            LOGGER.debug("removed the sandbox %s", ref.id)
+
+
 def build_capabilities(
     settings: Settings,
     root: Path,
@@ -1266,6 +1339,22 @@ class HarnessExecutor:
     async def conversation(self, request: ActRequest) -> Conversation | None:
         """Load the history this run continues, or start one.
 
+        **A loaded history reaches the agent with no sandbox reference.** This is not a
+        detail. Every response the harness saved names the container that answered it, and
+        pydantic-ai attaches a resumed run to that container rather than starting one. The
+        container outlives the run by design, and ``worker.remove_workspace`` deletes the
+        worktree it mounts as soon as the cycle finishes. So a turn asked for on a finished
+        cycle attached to a container whose ``/work`` was a bind mount over a deleted
+        directory. The mount was still there and what it pointed at was not, so ``mkdir`` and
+        ``cd`` both passed and ``pwd`` failed, and the run died before its first tool call
+        with ``pwd: getcwd() failed: No such file or directory``. Every turn on every
+        finished cycle failed that way.
+
+        A new container is the right answer and not merely a tolerable one. The worktree is
+        rebuilt from the mirror at the branch the cycle recorded, so the tree the new
+        container mounts holds what the old one held. Only uncommitted work is absent, and a
+        cycle that finished has committed and pushed already.
+
         :param request: The run.
         :returns: The conversation, or ``None`` when this executor keeps none.
         """
@@ -1275,11 +1364,14 @@ class HarnessExecutor:
         conversation_id = request.conversation_id or request.run_id()
         held = await store.load(conversation_id)
         if held is not None:
+            forgotten = forget_sandboxes(held.messages)
             LOGGER.info(
-                "the Act run for cycle %s continues conversation %s, which holds %d messages",
+                "the Act run for cycle %s continues conversation %s, which holds %d messages "
+                "and named %d sandbox(es) this run will not reattach to",
                 request.cycle_id,
                 conversation_id,
                 len(held.messages),
+                forgotten,
             )
             return held
         return Conversation(conversation_id=conversation_id)
@@ -1502,7 +1594,11 @@ class HarnessExecutor:
                 )
                 _record_attempts(request.cycle_id, events, list(captured))
                 # No model credit. A pass that raised wrote nothing that reaches a commit.
-                return _RepairOutcome(unverified=verdict, tool_calls=tool_calls_in(list(captured)))
+                return _RepairOutcome(unverified=verdict, tool_calls=_tool_calls(list(captured)))
+            finally:
+                # The repair pass builds its own capability list, so it holds a container of
+                # its own and has to remove that one too.
+                await destroy_sandboxes(self.settings, captured)
 
         elapsed = time.monotonic() - started
         usage = usage_from_run(result, model=model, seconds=elapsed)
@@ -1631,6 +1727,13 @@ class HarnessExecutor:
                 return self._stopped(
                     request, steps, events, StopReason.ERROR, str(exc), started, captured
                 )
+            finally:
+                # Nothing below this needs the container. The gate ran inside the agent run,
+                # the repair pass starts one of its own, and the commit runs in the worker
+                # through git rather than in the sandbox. A run that raised gets the same
+                # treatment, because a container nobody will reattach to is garbage however
+                # the run ended.
+                await destroy_sandboxes(self.settings, captured)
 
         elapsed = time.monotonic() - started
         conversation_id = await self.save(request, result)

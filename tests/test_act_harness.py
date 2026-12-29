@@ -24,14 +24,16 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from pydantic_ai import Agent, DeferredToolRequests
+from pydantic_ai.conversation import Conversation
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import (
     AgentInfo,
     DeltaToolCall,
     DeltaToolCalls,
     FunctionModel,
 )
+from pydantic_ai.workspaces import WorkspaceError, WorkspaceRef
 
 from sodbreak.act.checks import RepoChecks
 from sodbreak.act.harness import (
@@ -46,6 +48,8 @@ from sodbreak.act.harness import (
     StepReport,
     act_prompt,
     build_capabilities,
+    destroy_sandboxes,
+    forget_sandboxes,
     mirror_path,
     outcomes_for,
     questions_for,
@@ -251,6 +255,97 @@ def names_of(capabilities: Sequence[Any]) -> list[str]:
     :returns: The class names, in order.
     """
     return [type(capability).__name__ for capability in capabilities]
+
+
+def executor_holding(settings: Settings, held: Conversation | None) -> HarnessExecutor:
+    """Build an executor whose conversation store answers with one history.
+
+    The real store reaches the record store and the blob store, and `conversation()` only
+    asks it to load. So this stands in for the factory rather than running either store.
+
+    :param settings: The resolved settings.
+    :param held: What a load returns. ``None`` covers a first run.
+    :returns: The executor.
+    """
+
+    class FakeStore:
+        """The one method `conversation()` calls."""
+
+        async def load(self, conversation_id: str) -> Conversation | None:
+            """Answer with the prepared history.
+
+            :param conversation_id: Which conversation. This store holds only one.
+            :returns: The history, or ``None``.
+            """
+            return held
+
+    class FakeStores:
+        """The factory the executor holds."""
+
+        def for_cycle(self, cycle_id: str) -> FakeStore:
+            """Answer with the one store.
+
+            :param cycle_id: Which cycle. This factory serves every cycle alike.
+            :returns: The store.
+            """
+            return FakeStore()
+
+    return HarnessExecutor(
+        settings=settings,
+        registry=ModelRegistry.for_testing([ACTOR_ROLE], model=reporting(ActReport())),
+        capabilities=[],
+        conversations=FakeStores(),  # type: ignore[arg-type]
+    )
+
+
+def responded(ref_id: str | None, text: str = "did the work") -> ModelResponse:
+    """Build the response a saved conversation holds, with or without a sandbox reference.
+
+    A real run writes the reference itself. ``None`` covers the local sandbox, where no
+    container answers and the field stays empty.
+
+    :param ref_id: The container name, or ``None`` for a response that names none.
+    :param text: What the model said, so a test can assert the rest of the message survives.
+    :returns: The response.
+    """
+    ref = None if ref_id is None else WorkspaceRef(provider="docker", id=ref_id)
+    return ModelResponse(parts=[TextPart(content=text)], workspace_ref=ref)
+
+
+def fake_container(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    raises: Exception | None = None,
+    raise_for: str | None = None,
+) -> list[str]:
+    """Stand in for the capability that removes a container, and record what it removed.
+
+    `DockerContainer.destroy` talks to the daemon, so a test that called it would start and
+    stop real containers. This replaces the class where `destroy_sandboxes` imports it.
+
+    :param monkeypatch: The pytest patcher.
+    :param raises: Raise this instead of removing. ``None`` removes.
+    :param raise_for: Raise for this container name alone. ``None`` with `raises` set raises
+        for every name.
+    :returns: The container names removed, in call order. The list fills as the test runs.
+    """
+    removed: list[str] = []
+
+    class Fake:
+        """A capability that records a removal rather than performing one."""
+
+        async def destroy(self, ref: WorkspaceRef) -> None:
+            """Record the removal, or refuse it.
+
+            :param ref: The container to remove.
+            :raises Exception: Whatever `raises` holds, for a matching name.
+            """
+            if raises is not None and raise_for in (None, ref.id):
+                raise raises
+            removed.append(ref.id)
+
+    monkeypatch.setattr("pydantic_ai_harness.DockerContainer", Fake)
+    return removed
 
 
 def find(capabilities: Sequence[Any], name: str) -> Any:
@@ -494,6 +589,136 @@ class TestFindingTheMirror:
         """A truncated or foreign `.git` file reports nothing rather than a bad path."""
         (tmp_path / ".git").write_text("something else\n", encoding="utf-8")
         assert mirror_path(tmp_path) is None
+
+
+class TestForgettingASandbox:
+    """A saved history names the container that answered it, and a later run must not use it.
+
+    The container outlives its run and `worker.remove_workspace` deletes the worktree it
+    mounts, so the reference outlives the thing it points at.
+    """
+
+    def test_it_drops_the_reference(self) -> None:
+        held = [responded("pydantic-ai-aaaaaaaaaaaa")]
+        assert forget_sandboxes(held) == 1
+        assert held[0].workspace_ref is None
+
+    def test_it_drops_every_reference(self) -> None:
+        held = [responded("pydantic-ai-aaaaaaaaaaaa"), responded("pydantic-ai-bbbbbbbbbbbb")]
+        assert forget_sandboxes(held) == 2
+        assert [message.workspace_ref for message in held] == [None, None]
+
+    def test_it_counts_only_what_it_dropped(self) -> None:
+        """The count reaches a log line, so a run that reattached to nothing says so."""
+        held = [responded(None), responded("pydantic-ai-aaaaaaaaaaaa"), responded(None)]
+        assert forget_sandboxes(held) == 1
+
+    def test_a_history_with_no_response_is_untouched(self) -> None:
+        """A request carries no reference, and `isinstance` is what keeps it out."""
+        assert forget_sandboxes([ModelRequest(parts=[])]) == 0
+
+    def test_it_keeps_the_rest_of_the_message(self) -> None:
+        """Only the reference goes. The history is the point of re-opening a run."""
+        held = [responded("pydantic-ai-aaaaaaaaaaaa", text="parameterized the query")]
+        forget_sandboxes(held)
+        assert held[0].parts[0].content == "parameterized the query"
+
+
+class TestLoadingAConversation:
+    """A re-opened run gets the history and never the container that wrote it."""
+
+    async def test_a_loaded_history_names_no_sandbox(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """This is the fix for the turn that died on `pwd: getcwd() failed`."""
+        held = Conversation(
+            conversation_id="conv-1", messages=[responded("pydantic-ai-aaaaaaaaaaaa")]
+        )
+        loaded = await executor_holding(settings, held).conversation(act_request)
+
+        assert loaded is held
+        assert loaded.messages[0].workspace_ref is None
+
+    async def test_a_loaded_history_keeps_its_messages(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """Dropping the reference must not drop the history, which is the point of re-opening."""
+        held = Conversation(
+            conversation_id="conv-1",
+            messages=[ModelRequest(parts=[]), responded("pydantic-ai-aaaaaaaaaaaa")],
+        )
+        loaded = await executor_holding(settings, held).conversation(act_request)
+
+        assert len(loaded.messages) == 2
+
+    async def test_a_run_with_no_history_starts_one(
+        self, settings: Settings, act_request: ActRequest
+    ) -> None:
+        """A first run loads nothing, so there is no reference to drop."""
+        loaded = await executor_holding(settings, None).conversation(act_request)
+
+        assert loaded is not None
+        assert loaded.messages == []
+
+
+class TestRemovingASandbox:
+    """Every Act run leaves a container, and nothing else removes it."""
+
+    async def test_it_removes_the_container_the_run_used(
+        self, settings: Settings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        removed = fake_container(monkeypatch)
+        await destroy_sandboxes(settings, [responded("pydantic-ai-aaaaaaaaaaaa")])
+        assert removed == ["pydantic-ai-aaaaaaaaaaaa"]
+
+    async def test_it_removes_each_container_once(
+        self, settings: Settings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One container answers many responses, so the refs need collapsing."""
+        removed = fake_container(monkeypatch)
+        held = [
+            responded("pydantic-ai-aaaaaaaaaaaa"),
+            responded("pydantic-ai-aaaaaaaaaaaa"),
+            responded("pydantic-ai-bbbbbbbbbbbb"),
+        ]
+        await destroy_sandboxes(settings, held)
+        assert sorted(removed) == ["pydantic-ai-aaaaaaaaaaaa", "pydantic-ai-bbbbbbbbbbbb"]
+
+    async def test_a_run_that_started_no_container_removes_nothing(
+        self, settings: Settings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        removed = fake_container(monkeypatch)
+        await destroy_sandboxes(settings, [responded(None), ModelRequest(parts=[])])
+        assert removed == []
+
+    async def test_the_local_sandbox_removes_nothing(
+        self, settings: Settings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`LocalWorkspace` runs on the host and starts no container to remove."""
+        settings.act.sandbox = Sandbox.LOCAL
+        removed = fake_container(monkeypatch)
+        await destroy_sandboxes(settings, [responded("pydantic-ai-aaaaaaaaaaaa")])
+        assert removed == []
+
+    async def test_a_refused_removal_does_not_raise(
+        self, settings: Settings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The run has already produced its result, so housekeeping must not sink it."""
+        fake_container(monkeypatch, raises=WorkspaceError("the daemon is not listening"))
+        await destroy_sandboxes(settings, [responded("pydantic-ai-aaaaaaaaaaaa")])
+
+    async def test_a_refused_removal_still_tries_the_rest(
+        self, settings: Settings, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One container the daemon will not remove must not strand the others."""
+        removed = fake_container(
+            monkeypatch,
+            raises=WorkspaceError("gone"),
+            raise_for="pydantic-ai-aaaaaaaaaaaa",
+        )
+        held = [responded("pydantic-ai-aaaaaaaaaaaa"), responded("pydantic-ai-bbbbbbbbbbbb")]
+        await destroy_sandboxes(settings, held)
+        assert removed == ["pydantic-ai-bbbbbbbbbbbb"]
 
 
 class TestTheCapabilityList:

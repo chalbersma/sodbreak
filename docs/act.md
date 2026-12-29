@@ -160,25 +160,36 @@ one repository shares that object store, so a read only mount stops one issue fr
 corrupting the mirror that the others read.
 :::
 
-### An errand mounts the working tree read only too
+### The container does not outlive the run
 
-An ops or planning run reads the repository and changes nothing in it. See
-[four kinds of work](loop.md#four-kinds-of-work). So `sandbox_capability` and
-`build_capabilities` both take a `read_only` flag, and an errand sets it. Three things then
-change.
+`DockerContainer` keeps the container running after the agent run ends, so that a later run
+can attach to it. sodbreak does not want that, and two pieces say so.
 
-1. **Both mounts go up `:ro`.** The working tree joins the mirror.
-2. **The file tools narrow to the read tools.** A model offered a write tool the mount would
-   refuse spends its allowance finding that out, and then reports the refusal as the thing
-   that blocked it.
-3. **`RequireVerification` goes away.** The gate exists to stop a run that edited code from
-   ending with no passing check. A run that cannot edit code has nothing for it to judge, and
-   leaving it on would hand an errand two attempts at proving something it never claimed.
+A saved response names the container that answered it. `ModelResponse.workspace_ref` carries
+that name into the stored conversation, and a run that loads the conversation attaches to the
+named container rather than starting one. The container that answered a finished cycle is
+the wrong one to attach to: `worker.remove_workspace` deletes the worktree the container
+mounts, and a bind mount over a deleted directory leaves `/work` pointing at nothing. The
+failure reads strangely. `mkdir -p /work` and `cd /work` both pass, and `pwd` fails with
+`getcwd() failed: No such file or directory`, so the run dies before its first tool call.
+Every manual turn on a finished cycle failed that way.
 
-Everything else is unchanged, and that is the point. The command allowlist, the operator
-denylist, the prompt injection defender, the tool budgets, and the loop detector bound an
-errand exactly as they bound the Act run. A read only run is a narrower run, not a different
-design.
+So `HarnessExecutor.conversation` drops the reference from every response it loads, through
+`forget_sandboxes`. The run then starts a container of its own.
+`pydantic_ai.ui.UIAdapter.strip_workspace_refs` defaults to `True` for the same reason.
+
+A new container holds what the old one held. The worktree is rebuilt from the mirror at the
+branch the cycle recorded, so only uncommitted work is absent, and a cycle that finished has
+committed and pushed already.
+
+Nothing attaches to a container once the reference is gone, which makes it garbage. So
+`destroy_sandboxes` removes it. Both the Act run and the repair pass call it from a `finally`,
+because a run that raised leaves the same garbage as a run that succeeded. Nothing below that
+point needs the container: the verification gate ran inside the agent run, the repair pass
+starts a container of its own, and the commit runs in the worker through git. A removal the
+daemon refuses is logged and swallowed, because the run has already produced its result.
+One observed stack held nineteen containers, the oldest ten hours old, each one holding a
+bind mount.
 
 ## The sandbox image
 
