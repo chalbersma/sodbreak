@@ -1,0 +1,245 @@
+# Defaults for the sodbreak chart.
+#
+# Every default here is the cloud safe one. Both store emulators are off, the docker socket is
+# off, and nothing persists to a host path. `values-local.yaml` turns the local stack on, and
+# `values-eks.yaml` records the cloud shape.
+#
+# ## No credential belongs in this file, or in any file beside it
+#
+# `make deploy-local` forwards each one from the shell with
+# `--set-string secrets.values.NAME="$NAME"`. direnv fills that shell from `.envrc`, and
+# `.gitignore` covers `.envrc`. A value written here would reach a public repository.
+#
+# ## A blank value is not an override
+#
+# `templates/configmap.yaml` skips an empty value rather than emitting an empty string. The
+# reason is in that file: an empty string beats the configuration file baked into the image,
+# so a name nobody set would silently blank a setting the TOML file supplies. So leaving a key
+# out and setting it to "" mean the same thing here.
+
+# -----------------------------------------------------------------------------------------
+# Images
+#
+# docker/Dockerfile builds `web` and `worker` as separate stages, and they are not
+# interchangeable. The worker runs as root and carries the docker CLI, because the Act stage
+# starts a sandbox container through a daemon socket.
+# -----------------------------------------------------------------------------------------
+image:
+  repository: sodbreak
+  # Empty means the chart's appVersion.
+  tag: ""
+  # A digest pins the exact build and beats the tag. A real deployment sets this.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+nameOverride: ""
+fullnameOverride: ""
+
+# -----------------------------------------------------------------------------------------
+# Non secret environment
+#
+# One flat map. Every key becomes a ConfigMap entry and reaches every container through
+# envFrom. The settings loader reads the whole SODBREAK_ namespace, and a nested setting uses
+# one underscore per level: forge.mirror_root is SODBREAK_FORGE_MIRROR_ROOT.
+#
+# This file holds only what is true everywhere. A site, a project key, a forge, and the two
+# store endpoints all belong to a values file for one environment.
+# -----------------------------------------------------------------------------------------
+config:
+  SODBREAK_STORAGE_BACKEND: dynamo
+  # `sodbreak serve` binds 127.0.0.1, which refuses a connection from outside the pod. The
+  # image CMD runs gunicorn bound to 0.0.0.0, and this records the same thing for anything
+  # that reads the setting.
+  SODBREAK_WEB_HOST: 0.0.0.0
+  SODBREAK_LOGS_JSON_OUTPUT: "true"
+
+# -----------------------------------------------------------------------------------------
+# Secret environment
+#
+# `existingSecret` turns templates/secret.yaml off and points every secretRef at a Secret
+# written outside this release. That is the path for a real deployment.
+# -----------------------------------------------------------------------------------------
+secrets:
+  existingSecret: ""
+  values: {}
+
+# -----------------------------------------------------------------------------------------
+# The web process
+# -----------------------------------------------------------------------------------------
+web:
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+# -----------------------------------------------------------------------------------------
+# The worker
+#
+# ## Why it may refuse to start
+#
+# A worker with no Jira site exits 2, on purpose. compose.yaml answers that with
+# `restart: on-failure:3`, and Kubernetes has no equivalent, so a fresh install shows this pod
+# in CrashLoopBackOff until `SODBREAK_JIRA_URL` and a project key arrive. The pod log names
+# the missing setting. Set `worker.enabled: false` to install the dashboard alone.
+# -----------------------------------------------------------------------------------------
+worker:
+  enabled: true
+  replicaCount: 1
+  image:
+    # Empty means reuse image.repository, which is what a single image deployment wants.
+    repository: sodbreak-worker
+    tag: ""
+    digest: ""
+  # The image CMD already runs `sodbreak worker --text-logs`. Override it here to add a flag,
+  # such as --dry-run.
+  args: []
+  # Leave this empty. The worker resolves a relative configuration path against its working
+  # directory, and /app is where the image keeps config/sodbreak.toml. A value here moves the
+  # worker away from that file, and the only symptom is a startup refusal that says no role can
+  # reach a model backend. No cluster path needs it; compose.yaml sets `working_dir` and then
+  # mounts the host config directory back on top, which is a thing a cluster cannot do.
+  workingDir: ""
+  # The worker stage runs as root, because the docker socket on a node is root owned.
+  securityContext:
+    runAsNonRoot: false
+    runAsUser: 0
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: [ALL]
+  # Mounting the node's docker socket grants control of that node. templates/deployment-worker.yaml
+  # explains the trade in full. Off here, on in values-local.yaml.
+  dockerSocket:
+    enabled: false
+    path: /var/run/docker.sock
+  # Host directories the worker and the node's docker daemon both have to read the same way.
+  # Each entry takes {path, mountPath, readOnly, type}. mountPath defaults to path, and that
+  # default is the point: the Act sandbox mount is resolved by the daemon, not by the pod, so
+  # the two have to name one directory. See templates/deployment-worker.yaml.
+  hostPaths: []
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      memory: 2Gi
+
+# -----------------------------------------------------------------------------------------
+# The storage init container
+#
+# It creates the table, the status index, and the bucket, then exits. Both Deployments run it
+# before their own container starts. `sodbreak storage init` creates nothing that already
+# exists, so a repeat run is safe. It requests no point in time recovery and no tagging, and
+# DynamoDB Local supports neither, so the same command works locally and against real AWS.
+#
+# Turn it off where a stack or a Terraform module owns the table.
+# -----------------------------------------------------------------------------------------
+storageInit:
+  enabled: true
+  attempts: 40
+  timeoutSeconds: 20
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+# -----------------------------------------------------------------------------------------
+# DynamoDB Local. For a local run alone.
+# -----------------------------------------------------------------------------------------
+dynamodbLocal:
+  enabled: false
+  image: amazon/dynamodb-local:3.3.2
+  pullPolicy: IfNotPresent
+  port: 8000
+  persistence:
+    enabled: false
+    size: 2Gi
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      memory: 1Gi
+
+# -----------------------------------------------------------------------------------------
+# SeaweedFS, the S3 compatible blob store. For a local run alone.
+# -----------------------------------------------------------------------------------------
+seaweedfs:
+  enabled: false
+  image: chrislusf/seaweedfs:3.97
+  pullPolicy: IfNotPresent
+  s3Port: 8333
+  filerPort: 8888
+  persistence:
+    enabled: false
+    size: 5Gi
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      memory: 2Gi
+
+# -----------------------------------------------------------------------------------------
+# Networking
+# -----------------------------------------------------------------------------------------
+service:
+  type: ClusterIP
+  port: 80
+
+# The dashboard has no authentication. See templates/ingress.yaml before you turn this on.
+ingress:
+  enabled: false
+  className: ""
+  host: ""
+  annotations: {}
+  tls: []
+
+serviceAccount:
+  create: true
+  name: ""
+  # On EKS, `eks.amazonaws.com/role-arn` here is how a pod reaches DynamoDB and S3 with no key.
+  annotations: {}
+
+# -----------------------------------------------------------------------------------------
+# Scheduling and security
+# -----------------------------------------------------------------------------------------
+topologySpread:
+  enabled: false
+  topologyKey: topology.kubernetes.io/zone
+  maxSkew: 1
+  whenUnsatisfiable: ScheduleAnyway
+
+# The uid repeats what docker/Dockerfile line 169 creates, and it has to.
+#
+# `runAsNonRoot: true` alone is not enough. The image names its user `sodbreak` rather than a
+# number, and the kubelet cannot read a name, so it refuses the container with `image has non
+# numeric user (sodbreak), cannot verify user is non-root` and the pod sits in
+# CreateContainerConfigError. Naming the uid here answers the question the kubelet asks.
+#
+# `fsGroup` is what makes a PersistentVolumeClaim writable, because the volume arrives owned by
+# root. Neither store pod reads this block at all. Both run images with a user of their own, and
+# dynamodb-local.yaml records why that one needs uid 0.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

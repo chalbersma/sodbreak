@@ -29,6 +29,44 @@
     </section>
   {% endif %}
 
+  {#
+    The queue switch. One button renders at a time, because the queue is either held or it
+    is not, and a pair of buttons where one is a no-op invites a wrong press.
+  #}
+  <section class="card queue">
+    <h2>The queue</h2>
+    {% if state.queue_paused %}
+      <p>
+        <strong>The queue is paused.</strong> No worker claims a new issue, a requested Act
+        turn, a requested score, or a framework groom. A cycle that was already running when
+        the pause arrived finishes.
+      </p>
+      {% if state.paused_by %}
+        <p class="note">
+          Paused by {{ state.paused_by }}
+          {%- if state.paused_at %} at {{ state.paused_at.strftime('%Y-%m-%d %H:%M UTC') }}{% endif -%}
+          .
+        </p>
+      {% endif %}
+      <form method="post" action="{{ url_for('dashboard.pause') }}">
+        {{ pause_form.hidden_tag() }}
+        {{ pause_form.resume(class="button primary") }}
+      </form>
+    {% else %}
+      <p>
+        Work is running. A worker claims the next issue on its next poll.
+      </p>
+      <p class="note">
+        Pausing holds every new pickup. It does not stop a cycle that is already running, and
+        it takes up to one poll interval to take effect.
+      </p>
+      <form method="post" action="{{ url_for('dashboard.pause') }}">
+        {{ pause_form.hidden_tag() }}
+        {{ pause_form.pause(class="button") }}
+      </form>
+    {% endif %}
+  </section>
+
   <section>
     <h2>Bands</h2>
     <table>

@@ -71,12 +71,14 @@ def header_values() -> dict[str, Any]:
 
     The header carries the open question count, because a blocked cycle clears only when a
     person answers. It carries the worker state too, because an empty queue and a dead
-    worker look the same on every other page.
+    worker look the same on every other page. It carries the queue switch for the same
+    reason: a paused queue and an empty one also look alike, and the pause is the one the
+    person who set it has to be reminded of.
 
-    A store that cannot answer reports zero questions and an unknown worker state rather
-    than raising. An error page renders through this same processor, so a raise here would
-    turn a 500 into a second 500 and hide the first one. The unknown state is not the same
-    as ``none``, which says the store answered and holds no worker.
+    A store that cannot answer reports zero questions, an unknown worker state, and an
+    unpaused queue, rather than raising. An error page renders through this same processor,
+    so a raise here would turn a 500 into a second 500 and hide the first one. The unknown
+    state is not the same as ``none``, which says the store answered and holds no worker.
 
     :returns: The values to add to every template context.
     """
@@ -85,6 +87,11 @@ def header_values() -> dict[str, Any]:
         return {
             "open_question_count": len(reader.open_questions()),
             "worker_fleet": reader.fleet(),
+            "queue_paused": reader.project().queue_paused,
         }
     except StorageError, RuntimeError:
-        return {"open_question_count": 0, "worker_fleet": UNKNOWN_FLEET}
+        return {
+            "open_question_count": 0,
+            "worker_fleet": UNKNOWN_FLEET,
+            "queue_paused": False,
+        }

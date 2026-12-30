@@ -21,6 +21,7 @@ from flask import Flask
 from flask_smorest import Api
 
 from sodbreak.config import Settings
+from sodbreak.loop.engine import project_record
 from sodbreak.models.work import FrameworkTicket, TicketState, WorkItemStatus
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
 from sodbreak.web.api import API_NAME_PREFIX, BLUEPRINT_MODULES, CSRF_EXEMPT, register_api
@@ -38,6 +39,7 @@ from test_web_reader import (
     STANDALONE_COUNCIL_ID,
     TARGET_IDS,
     make_registry,
+    make_state,
     make_work_item,
     put_work,
     seed,
@@ -220,6 +222,25 @@ class TestProject:
         body = get(bare, "/project")
         assert body["maturity"] == 1
         assert body["proposal"] is None
+
+    def test_a_running_queue_reads_as_not_paused(self, client: FlaskClient) -> None:
+        """This field is the switch a worker reads between polls, so it is never absent."""
+        assert get(client, "/project")["queue_paused"] is False
+
+    def test_a_fresh_project_reads_as_not_paused(self, bare: FlaskClient) -> None:
+        """A store with no project record must not read as a held queue."""
+        assert get(bare, "/project")["queue_paused"] is False
+
+    def test_a_paused_queue_reads_as_paused(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """Anything outside the loop asks this route whether work is held."""
+        records.put(project_record(make_state(paused=True)))
+        body = get(client, "/project")
+        assert body["queue_paused"] is True
+        assert body["paused_by"] == "web"
 
     def test_the_bands_cover_every_maturity_the_library_uses(self, client: FlaskClient) -> None:
         """One band per maturity value, lowest first. One average would hide a promotion."""

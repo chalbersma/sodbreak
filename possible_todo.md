@@ -7,33 +7,34 @@ Nothing here is a commitment. Delete an entry that stops making sense.
 
 ## Where the build stopped
 
-The first scaffold covers phases 1 through 6 of the implementation plan. Phase 7 then changed
-shape. The plan said a Helm chart was the only stack definition and that no compose file would
-exist. The reason was drift: a service added to the chart could drift from a service added to
-compose. With no chart written, there is nothing to drift from, so the objection does not
-apply.
-
-So `docker/Dockerfile` and `compose.yaml` ship instead, and they cover the local path. See
-`docs/running-locally.md`. The cloud path waits until a cloud deployment earns its place.
+The first scaffold covers phases 1 through 6 of the implementation plan. Phase 7 shipped
+`docker/Dockerfile` and `compose.yaml` first, and `deploy/helm/sodbreak` followed. Both stack
+definitions exist now, which is the drift the plan warned about. It is accepted and bounded:
+`tests/test_compose.py` and `tests/test_chart.py` each guard their own file, and a later branch
+deletes the compose one. Every make target that drives compose says `legacy-` meanwhile. See
+`docs/deploying.md` and `docs/running-locally.md`.
 
 **What the cloud path would still need.** The application code needs no change for any of it.
 `boto3` reads `AWS_ENDPOINT_URL_DYNAMODB` and `AWS_ENDPOINT_URL_S3` from the environment, so
 unsetting those two variables is the whole switch to real AWS.
 
-- `deploy/helm/sodbreak/`. One chart, with `aws.mode: local|cloud` as the only switch. The
-  cloud path sets neither endpoint variable and annotates the ServiceAccount for EKS Pod
-  Identity. The compose file now covers what the local path of that chart would have done, so
-  the chart would need the cloud path alone.
 - `deploy/cloudformation/`. A bootstrap stack a human owns, and a deployment stack the CI
   pipeline owns. The deployment stack takes `HostedZoneId` and `Fqdn` as required parameters.
+  The chart creates no table, no index, no bucket, and no role, so this is what fills that gap.
 - `scripts/deploy.py`. Calls `deploy_cf -s <name>` once per stack, in sequence, because
   `cfn-ci-helper` does not order stacks.
 - A `docs` stage in the Dockerfile. It would load `mise.docs.toml` alone and add graphviz
   through apt. The docs build runs on the host today, so nothing needs it yet.
-- Two pre-commit hooks wait on those directories: `cfn-lint` on the templates and `helm lint`
-  on the chart.
-- `KubernetesSandbox` for the Act stage, which needs the `cluster` extra. The compose worker
-  uses `DockerContainer` through the mounted socket instead.
+- A `cfn-lint` pre-commit hook, waiting on the templates above. `make helm-lint` covers the
+  chart already.
+- Apply `values-eks.yaml` once, against a real cluster. `make helm-lint` renders it and proves
+  nothing else. Every value in it is a proposal.
+- `KubernetesSandbox` for the Act stage, which needs the `cluster` extra. This is what keeps
+  `worker.enabled: false` in `values-eks.yaml`. The worker reaches a daemon through a mounted
+  socket today, which grants control of the node, and that is a laptop trade rather than a
+  cluster one. `KubernetesSandbox` accepts no volume parameter, so the per run worktree mount
+  has no equivalent, and that branch of `sandbox_capability()` has never run. The chart waits on
+  it.
 
 **Three notes on the compose stack itself.**
 

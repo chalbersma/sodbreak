@@ -65,6 +65,11 @@ class ProjectResource(MethodView):
         A fresh install answers with maturity 1 and nothing scored, which is the truth
         rather than an error.
 
+        ``queue_paused`` here is the switch a worker reads between polls. So this route is
+        how anything outside the loop asks whether work is held. Setting it goes through the
+        dashboard form rather than through this API, because it is a human decision and a
+        form carries the CSRF token an API client cannot.
+
         :returns: The project state.
         """
         return context().reader.project()

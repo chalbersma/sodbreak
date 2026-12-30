@@ -17,7 +17,7 @@ COV_MIN ?= 85
 .PHONY: help
 help: ## Show this list
 	@grep -hE '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) \
-		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
+		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
 # ---------------------------------------------------------------------------------------
 # Setup
@@ -138,10 +138,18 @@ dev-check: ## Build the web application, print every route as JSON, and exit
 	SODBREAK_STORAGE_BACKEND=memory $(UV) run sodbreak serve --check
 
 # ---------------------------------------------------------------------------------------
-# The local stack
+# The local stack, on compose
 #
 # `make dev` above needs no container and holds nothing between runs. These targets run the
 # real stores instead, so a cycle survives a restart. See docs/running-locally.md.
+#
+# ## Why every target here says `legacy-`
+#
+# The Helm chart under deploy/helm/sodbreak is the deployment path, and `make deploy-local`
+# below runs the same five processes in a cluster. Two definitions of one stack drift, so
+# compose.yaml goes away in a later branch. The prefix says that at the command line rather
+# than in a comment nobody reads. Nothing here is broken, and nothing here is where new work
+# belongs.
 #
 # compose.yaml reads PWD from the environment, which make passes through. The worker needs
 # it to mount one path that both the worker and the host daemon read the same way.
@@ -165,6 +173,14 @@ export PWD := $(shell pwd -P)
 # daemon, so the image has to exist on the host rather than inside the worker.
 SANDBOX_IMAGE ?= sodbreak-sandbox:local
 
+# This target carries no `legacy-` prefix, and that is deliberate. The chart needs this image
+# too. The worker reaches the host daemon through a mounted socket under compose and under the
+# chart alike, so the image has to exist on that daemon either way. Only the build definition
+# lives in compose.yaml, which is one definition rather than two.
+#
+# Three other places quote the name `make sandbox-build` to a person who hit a missing image:
+# src/sodbreak/act/sandbox.py, the `act.container_image` description in src/sodbreak/config.py,
+# and tests/test_act_sandbox.py asserts on it. Renaming it breaks that message.
 .PHONY: sandbox-build
 sandbox-build: ## Build the Act sandbox image the worker starts for each Act run
 	# `act.container_image` names this image. Every name in `act.allowed_commands` has to
@@ -175,37 +191,235 @@ sandbox-build: ## Build the Act sandbox image the worker starts for each Act run
 	# starts one from it per Act run and removes it afterward.
 	$(COMPOSE) --profile sandbox build sandbox
 
-.PHONY: stack-up
-stack-up: sandbox-build ## Build the images and start the local stack on port 8000
+.PHONY: legacy-stack-up
+legacy-stack-up: sandbox-build ## Build the images and start the compose stack on port 8000
 	$(COMPOSE) up -d --build
 	@echo
 	@echo "  dashboard      http://127.0.0.1:8000"
 	@echo "  api            http://127.0.0.1:8000/api/v1/openapi.json"
 	@echo "  blob browser   http://127.0.0.1:8888"
 	@echo
-	@echo "  follow the logs with: make stack-logs"
+	@echo "  follow the logs with: make legacy-stack-logs"
 
-.PHONY: stack-down
-stack-down: ## Stop the local stack and keep the stored records
+.PHONY: legacy-stack-down
+legacy-stack-down: ## Stop the compose stack and keep the stored records
 	$(COMPOSE) down
 
-.PHONY: stack-reset
-stack-reset: ## Stop the local stack and discard every stored record
+.PHONY: legacy-stack-reset
+legacy-stack-reset: ## Stop the compose stack and discard every stored record
 	$(COMPOSE) down --volumes
 
-.PHONY: stack-logs
-stack-logs: ## Follow the logs from every service
+.PHONY: legacy-stack-logs
+legacy-stack-logs: ## Follow the logs from every compose service
 	$(COMPOSE) logs --follow
 
-.PHONY: stack-ps
-stack-ps: ## Show what the local stack is running
+.PHONY: legacy-stack-ps
+legacy-stack-ps: ## Show what the compose stack is running
 	$(COMPOSE) ps
 
-.PHONY: stack-config
-stack-config: ## Resolve compose.yaml and print it. It prints your real tokens.
+.PHONY: legacy-stack-config
+legacy-stack-config: ## Resolve compose.yaml and print it. It prints your real tokens.
 	# Every ${VAR} resolves here, so a token direnv exported appears in this output. Read it
 	# at your terminal. Never paste it into an issue, a chat, or a log.
 	$(COMPOSE) config
+
+# ---------------------------------------------------------------------------------------
+# The cluster
+#
+# The same five processes, in Kubernetes, from deploy/helm/sodbreak. This is the deployment
+# path. See docs/deploying.md.
+#
+# Every target here needs `make tools-deploy` first, which installs helm, kubectl, and k3d
+# from mise.deploy.toml.
+#
+# ## Why cluster-up forwards two host paths into the node
+#
+# A k3d node is itself a container, and it runs containerd rather than Docker. So there is no
+# docker socket on the node and no checkout on it either. `--volume` forwards both from the
+# host, and the worker pod then hostPath mounts them off the node. The daemon the worker
+# reaches is therefore the one on your laptop, which is the same daemon `make sandbox-build`
+# built the image into.
+#
+# The checkout path repeats itself on both sides for the reason compose.yaml gives: the Act
+# sandbox mount is `--volume <root>:/work` resolved by that daemon, and git records an
+# absolute path in a worktree, so a mismatch reports `not a git repository` rather than an
+# empty directory.
+# ---------------------------------------------------------------------------------------
+
+CHART        := deploy/helm/sodbreak
+RELEASE      ?= sodbreak
+NAMESPACE    ?= sodbreak
+CLUSTER      ?= sodbreak
+KUBE_CONTEXT ?= k3d-$(CLUSTER)
+WEB_IMAGE    ?= sodbreak:local
+WORKER_IMAGE ?= sodbreak-worker:local
+
+# Every tool below comes from mise.deploy.toml, and that file is an MISE_ENV config rather than
+# the default one. So a bare `k3d` on your PATH resolves to nothing, and a bare `helm` resolves
+# to whatever version a machine happens to carry. The second one is the quiet failure: the chart
+# renders under Helm 4.3.1 exactly as it does under the pinned 4.3.3, and 4.3.1 is missing
+# security fixes. Running each command through `mise exec` picks the pinned version instead.
+MISE_DEPLOY  := MISE_ENV=deploy mise exec --
+HELM         := $(MISE_DEPLOY) helm
+K3D          := $(MISE_DEPLOY) k3d
+KUBECTL      := $(MISE_DEPLOY) kubectl --context $(KUBE_CONTEXT) --namespace $(NAMESPACE)
+
+.PHONY: cluster-up
+cluster-up: ## Create the local k3d cluster the chart installs into
+	$(K3D) cluster create $(CLUSTER) \
+		--volume /var/run/docker.sock:/var/run/docker.sock \
+		--volume $(PWD)/var:$(PWD)/var \
+		--wait
+	@echo
+	@echo "  next: make image-load && make deploy-local"
+
+.PHONY: cluster-down
+cluster-down: ## Delete the local k3d cluster and everything in it
+	$(K3D) cluster delete $(CLUSTER)
+
+.PHONY: image-load
+image-load: sandbox-build ## Build the images and import them into the k3d cluster
+	# `sandbox-build` first, and not for the cluster. The worker starts the Act sandbox through
+	# the host daemon, so that image has to exist there rather than in the node.
+	$(COMPOSE) build web worker
+	$(K3D) image import $(WEB_IMAGE) $(WORKER_IMAGE) --cluster $(CLUSTER)
+
+.PHONY: helm-lint
+helm-lint: ## Lint the chart and render every values file
+	$(HELM) lint $(CHART)
+	@for values in $(CHART)/values-*.yaml; do \
+		echo "== helm template --values $$values"; \
+		$(HELM) template $(RELEASE) $(CHART) --values "$$values" >/dev/null; \
+	done
+	@echo "== helm template with the chart defaults"
+	@$(HELM) template $(RELEASE) $(CHART) >/dev/null
+
+# Forward one variable from the shell to helm, by name.
+#
+# Each one reads the value make imported from the environment, and emits nothing at all when
+# that variable is unset. So a name direnv did not export is absent from the release rather
+# than present and empty, which is the rule templates/configmap.yaml keeps on the other side.
+#
+# The placeholder below is lowercase on purpose. tests/test_chart.py reads every real call out
+# of this file by name, so an uppercase one in a comment reads as a name to forward.
+#
+# The `$$` is a literal dollar sign in the recipe. make writes `--set-string ...="$NAME"` and
+# the shell expands it, so the value passes from the environment to helm without make ever
+# holding it in an expansion a `make -n` would print.
+#
+# ## Why the name is an argument rather than written out
+#
+# Spelling each pair out puts the name of a credential, an equals sign, and a dollar sign into
+# a tracked file, one line per name. `sodbreak-env-assignment` and `sodbreak-provider-key` in
+# .gitleaks.toml both read that as a named credential assigned a value, because the value class
+# accepts any run of non space characters and a shell expansion is one. Eight findings, every
+# one of them the name of a variable rather than anybody's secret.
+#
+# Neither rule may be loosened to fix that. The forwarding pattern is what keeps credentials
+# out of this file, so a scan that fails on it is a scan a person learns to skip. Passing the
+# name as an argument removes the `NAME=` text instead, and the detector stays strict.
+define forward-secret
+$(if $($(1)),--set-string secrets.values.$(1)="$$$(1)")
+endef
+
+# The same, for a value that is not a secret and belongs in the ConfigMap.
+define forward-config
+$(if $($(1)),--set-string config.$(1)="$$$(1)")
+endef
+
+.PHONY: deploy-local
+deploy-local: ## Install or upgrade the release in the local cluster
+	# Every credential comes from the shell direnv loaded, through --set-string, so no value
+	# below reaches a tracked file. A name your shell does not set is simply absent, and
+	# templates/configmap.yaml skips an empty value for the same reason compose.yaml uses the
+	# bare `NAME:` form. The two `forward-` functions above carry one name each.
+	#
+	# The four PWD values are the ones only make knows. values-local.yaml explains them.
+	#
+	# `worker.workingDir` is deliberately not one of them, even though compose.yaml sets
+	# `working_dir: ${PWD}` on the same service. Compose can only do that because it also mounts
+	# the host config directory at the matching path. A cluster has no host checkout to mount,
+	# so moving the worker out of /app would leave it reading no configuration file at all.
+	#
+	# The `@` matters. make echoes a recipe line before it runs, and this one carries every
+	# token in plain text. Without it a terminal, a CI log, and a screen share all get the
+	# values, which is the same mistake `legacy-stack-config` makes on purpose and this target
+	# has no reason to repeat.
+	@$(HELM) upgrade --install $(RELEASE) $(CHART) \
+		--kube-context $(KUBE_CONTEXT) --namespace $(NAMESPACE) --create-namespace \
+		--values $(CHART)/values-local.yaml --wait --timeout 10m \
+		--set-string worker.hostPaths[0].path="$(PWD)/var" \
+		--set-string worker.hostPaths[0].mountPath="$(PWD)/var" \
+		--set-string config.SODBREAK_FORGE_MIRROR_ROOT="$(PWD)/var/mirrors" \
+		--set-string config.SODBREAK_FORGE_WORKTREE_ROOT="$(PWD)/var/worktrees" \
+		$(call forward-secret,SODBREAK_WEB_SECRET_KEY) \
+		$(call forward-config,SODBREAK_JIRA_URL) \
+		$(call forward-config,SODBREAK_JIRA_PROJECT_KEY) \
+		$(call forward-config,SODBREAK_JIRA_EPIC) \
+		$(call forward-config,SODBREAK_JIRA_FRAMEWORK_TYPE) \
+		$(call forward-config,SODBREAK_JIRA_AUTO_FILE_FRAMEWORK) \
+		$(call forward-config,SODBREAK_JIRA_MAX_FRAMEWORK_ISSUES) \
+		$(call forward-config,SODBREAK_JIRA_REFILE_AFTER_DAYS) \
+		$(call forward-secret,SODBREAK_JIRA_USER) \
+		$(call forward-secret,SODBREAK_JIRA_TOKEN) \
+		$(call forward-config,SODBREAK_FORGE_KIND) \
+		$(call forward-config,SODBREAK_FORGE_ORG) \
+		$(call forward-config,SODBREAK_FORGE_REPO) \
+		$(call forward-config,SODBREAK_FORGE_BASE_URL) \
+		$(call forward-config,SODBREAK_FORGE_REPO_URL) \
+		$(call forward-secret,SODBREAK_GITHUB_TOKEN) \
+		$(call forward-secret,SODBREAK_BITBUCKET_TOKEN) \
+		$(call forward-secret,ANTHROPIC_API_KEY) \
+		$(call forward-secret,FIREWORKS_API_KEY) \
+		$(call forward-config,FIREWORKS_BASE_URL) \
+		$(call forward-secret,OLLAMA_API_KEY) \
+		$(call forward-config,OLLAMA_BASE_URL) \
+		$(call forward-secret,LITELLM_API_KEY) \
+		$(call forward-config,LITELLM_API_BASE) \
+		$(call forward-secret,AWS_BEARER_TOKEN_BEDROCK)
+	# The upgrade alone does not roll a pod after `make image-load`. The tag stays
+	# `:local` and the pull policy is `Never`, so the pod spec is identical and Kubernetes
+	# has nothing to replace. The checksum annotations roll a pod when the ConfigMap or the
+	# Secret changed, and a rebuilt image changes neither. Without this line a developer
+	# rebuilds, deploys, reads `Upgrade complete`, and then tests the old code.
+	#
+	# Only the web deployment restarts here. A worker restart kills the cycle it is running,
+	# which leaves the issue leased with nothing behind it. Pause the queue first, wait for
+	# the cycle to end, and then run `make restart-worker`.
+	$(KUBECTL) rollout restart deploy/$(RELEASE)-web
+	$(KUBECTL) rollout status deploy/$(RELEASE)-web --timeout=5m
+	@echo
+	@echo "  reach the dashboard with: make port-forward"
+	@echo "  the worker still runs the old image. See: make restart-worker"
+
+.PHONY: restart-worker
+restart-worker: ## Replace the worker pod, which ends the cycle it is running
+	# `deploy-local` leaves this to you on purpose. The worker deployment uses the
+	# `Recreate` strategy, so this stops the running pod before it starts the new one, and
+	# a cycle in flight dies with it. The issue keeps its lease until the lease expires.
+	#
+	# Pause the queue from the dashboard and wait for the worker to read `paused` before
+	# running this. The badge in the page header says when it has.
+	$(KUBECTL) rollout restart deploy/$(RELEASE)-worker
+	$(KUBECTL) rollout status deploy/$(RELEASE)-worker --timeout=5m
+
+.PHONY: undeploy-local
+undeploy-local: ## Remove the release and keep the stored records
+	# The two PersistentVolumeClaims outlive the release, which is what `legacy-stack-down`
+	# did. Delete the namespace to discard every record.
+	$(HELM) uninstall $(RELEASE) --kube-context $(KUBE_CONTEXT) --namespace $(NAMESPACE)
+
+.PHONY: port-forward
+port-forward: ## Serve the dashboard on http://127.0.0.1:8000
+	$(KUBECTL) port-forward svc/$(RELEASE) 8000:80
+
+.PHONY: k8s-logs
+k8s-logs: ## Follow the logs from every pod in the release
+	$(KUBECTL) logs -l app.kubernetes.io/name=sodbreak --all-containers --tail=200 --prefix --follow
+
+.PHONY: k8s-ps
+k8s-ps: ## Show what the release is running
+	$(KUBECTL) get pods,svc,pvc
 
 # ---------------------------------------------------------------------------------------
 # Models
@@ -215,14 +429,14 @@ stack-config: ## Resolve compose.yaml and print it. It prints your real tokens.
 # ask the process instead. See docs/configuration.md.
 # ---------------------------------------------------------------------------------------
 
-# Which compose service `make stack-models` reads. `worker` is the one that carries a model
-# credential.
+# Which compose service `make legacy-stack-models` reads. `worker` is the one that carries a
+# model credential.
 MODEL_SERVICE ?= worker
 
 .PHONY: list-set-models
 list-set-models: ## Show every role, the model it reaches, and whether that model can start
 	# This reads your own shell, which direnv fills from .envrc. A key you never exported
-	# reads as unset here. Run `make stack-models` to read the container instead.
+	# reads as unset here. Run `make legacy-stack-models` to read the container instead.
 	#
 	# Nothing below prints a credential. Each line names the variable and its state only.
 	@echo
@@ -246,8 +460,8 @@ list-set-models: ## Show every role, the model it reaches, and whether that mode
 	@echo
 	@$(UV) run sodbreak llm check
 
-.PHONY: stack-models
-stack-models: ## Read the role table inside the worker container, to compare with the host
+.PHONY: legacy-stack-models
+legacy-stack-models: ## Read the role table inside the worker container, against the host
 	# The container resolves its own values. compose.yaml forwards a named list of variables
 	# rather than the whole environment, so the host and the container can disagree. `web`
 	# receives no model credential and `worker` receives every one, so this reads `worker`.

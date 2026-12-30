@@ -1,4 +1,4 @@
-# The local sodbreak stack.
+# The local sodbreak stack, on compose.
 #
 #   docker compose up -d --build     start everything
 #   docker compose logs -f web       follow one service
@@ -8,6 +8,14 @@
 # Five services run. DynamoDB Local holds the records, SeaweedFS holds the transcripts, a
 # one shot job creates the table and the bucket, and then the web process and the worker
 # start.
+#
+# ## This file is on its way out
+#
+# `deploy/helm/sodbreak` runs the same five processes in a cluster, and it is the deployment
+# path. Two definitions of one stack drift, so a later branch deletes this file. Every make
+# target that drives it says `legacy-` for that reason: `make legacy-stack-up`,
+# `make legacy-stack-logs`, and so on. Nothing here is broken today. New work belongs in the
+# chart.
 #
 # ## No secret appears in this file
 #
@@ -303,7 +311,7 @@ services:
     # Three tries, then stop. `unless-stopped` here produces a log loop, because a worker
     # with no Jira site refuses to start and exits 2. That refusal is correct, and the stack
     # starts with no Jira site at all. So the policy stops rather than retries, and the one
-    # line explaining why stays readable in `make stack-logs`.
+    # line explaining why stays readable in `make legacy-stack-logs`.
     restart: on-failure:3
 
   # -------------------------------------------------------------------------------------
@@ -311,14 +319,16 @@ services:
   #
   # `profiles` keeps it out of `docker compose up`. The worker starts a container from this
   # image per Act run, through the host daemon, and removes it afterward. A long lived
-  # container here would do nothing and confuse `make stack-ps`.
+  # container here would do nothing and confuse `make legacy-stack-ps`.
   #
   # It still belongs in this file rather than in a bare `docker build` line. One build
   # definition means the image cannot drift from the Dockerfile the other services read, and
   # `make sandbox-build` then names a service instead of repeating a build command.
   #
   # The image has to exist on the host daemon, because the worker runs `docker run` against
-  # the mounted socket. `make stack-up` depends on `sandbox-build` for that reason.
+  # the mounted socket. `make legacy-stack-up` depends on `sandbox-build` for that reason, and
+  # so does `make image-load`, which is the chart's equivalent. `sandbox-build` therefore keeps
+  # its name while every other compose target carries the prefix.
   # -------------------------------------------------------------------------------------
   sandbox:
     profiles: ["sandbox"]

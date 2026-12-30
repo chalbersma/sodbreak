@@ -34,14 +34,15 @@ A stale record drops rather than raising
 ## The header says whether a worker runs
 
 Every page header carries one badge beside the project name. It reads `worker: running`,
-`worker: idle`, `worker: down`, `worker: none`, or `worker: unknown`. Hovering it shows the
-worker id and either the issue it holds or how long ago it last wrote.
+`worker: idle`, `worker: paused`, `worker: waiting`, `worker: down`, `worker: none`, or
+`worker: unknown`. Hovering it shows the worker id and either the issue it holds or how long
+ago it last wrote.
 
 The badge is there because an empty queue and a dead worker look the same on every other
 page. A work item sitting at `queued` tells you nothing about whether anything will pick it
 up.
 
-The five words mean five different things.
+The seven words mean seven different things.
 
 `running`
 : A worker wrote recently, and it holds an issue or a cycle.
@@ -49,6 +50,18 @@ The five words mean five different things.
 `idle`
 : A worker wrote recently, and it holds nothing. The queue is empty or everything in it is
   held.
+
+`paused`
+: Every worker that wrote recently is holding, because a person paused the queue. See
+  [the queue switch](#a-person-can-pause-the-queue). One worker running outvotes this,
+  because a pause never stops a cycle that already started.
+
+`waiting`
+: A worker wrote recently, and Jira did not answer its queue poll. The worker is waiting out
+  its backoff and will ask again. The tooltip carries which try it is on and what Jira said.
+  See [a Jira outage](loop.md#a-jira-outage-does-not-end-the-worker). A paused queue outvotes
+  this, because a person held the queue and that explains the rest of the page. This outvotes
+  `idle`, because an idle badge beside a Jira that answers nothing is the wrong answer.
 
 `down`
 : A worker wrote once and then stopped writing. The tooltip carries the age and the reason,
@@ -61,9 +74,60 @@ The five words mean five different things.
 : The record store did not answer. This is not the same as `none`.
 
 The badge is a liveness signal rather than a health check. It proves a worker wrote
-recently. It does not prove the worker reaches Jira, and it does not prove a cycle makes
-progress. See [the worker heartbeat](loop.md#the-worker-heartbeat) for what the worker
-writes and when.
+recently. It says one thing about Jira, which is that `waiting` means the last queue poll
+went unanswered. Any other word proves nothing about Jira, because a worker holding a cycle
+polls no queue. And no word proves a cycle makes progress. See
+[the worker heartbeat](loop.md#the-worker-heartbeat) for what the worker writes and when.
+
+## A person can pause the queue
+
+The dashboard carries one button that holds every new pickup. The queue card sits at the top
+of the page, above the bands, because a person who needs it needs it now. The settings page
+carries the same control under `The worker queue`, beside what the worker last said about
+itself.
+
+One route serves both. The form names the page to come back to, as a key rather than as a
+URL, and `RETURN_PAGES` in `sodbreak.web.views.dashboard` maps the key to an endpoint. A
+redirect target a person can edit is an open redirect, which the
+`owasp-a01-broken-access-control` target scores.
+
+A pause stops four things. No worker claims a new work item, a requested Act turn, a
+requested score, or a framework groom. It stops nothing else. The worker keeps polling and
+keeps writing its heartbeat, so the page still reports a live worker.
+
+A cycle that was already running when the pause arrived runs to the end. The switch is read
+between polls rather than inside a cycle, so there is no point at which a pause can interrupt
+one. That is the whole reason this exists rather than scaling the deployment to nothing: a
+killed pod leaves a lease held, a branch half written, and a Jira issue in `running` with no
+worker behind it.
+
+The pause takes up to one poll interval to take effect. `worker.poll_seconds` sets that
+interval.
+
+### Nothing on the page reaches a worker
+
+The toggle writes `queue_paused` onto the project record. The worker reads that field on
+every poll, through the same `project_state()` call it already made once a cycle.
+
+So neither process needs a network route to the other. This is the heartbeat in reverse. The
+worker writes a heartbeat and the web process reads it; here the web process writes the switch
+and the worker reads it. Both travel through the record store the two already share.
+
+A worker that cannot read the store treats the queue as running. The reason is that every
+queue the loop polls lives in that same store, so a store a worker cannot read is a worker
+that can do no work anyway. Holding there would report a pause nobody asked for.
+
+### Where to read it
+
+`GET /api/v1/project` carries `queue_paused`, `paused_at`, and `paused_by`. That is how
+anything outside the loop asks whether work is held.
+
+Setting it goes through the dashboard form rather than through the API. It is a human
+decision, and a form carries the CSRF token an API client does not have. See
+[the writes a person makes](#ten-writes-a-person-makes).
+
+The header carries a second badge, `queue: paused`, on every page while the queue is held. It
+renders only when paused, because a running queue is the normal case and needs no badge.
 
 ## The dashboard plots a band, not an average
 
@@ -138,9 +202,9 @@ and Jinja escapes the result as ordinary text. No template on the transcript pag
 
 The API serves no twin of this page. `possible_todo.md` records it.
 
-## Nine writes a person makes
+## Ten writes a person makes
 
-The loop and the worker own almost every write to the store. Nine decisions belong to a
+The loop and the worker own almost every write to the store. Ten decisions belong to a
 person, and the loop cannot make any of them.
 
 A maturity change
@@ -188,7 +252,12 @@ A maturity goal
   from 1 to 10 that writes it. The promotion rule in the engine still moves this number on
   its own, so a person sets the goal and the rule walks it.
 
-Six of the nine arrive as a form post alone. A form carries a CSRF token, a token belongs
+A paused queue
+: Nothing in the loop decides to stop working. The dashboard carries a button that holds
+  every new pickup, and a worker reads the switch between polls. See
+  [the queue switch](#a-person-can-pause-the-queue).
+
+Seven of the ten arrive as a form post alone. A form carries a CSRF token, a token belongs
 to a session, and a session belongs to a browser. The API has no way to carry one. A `POST`
 to any read endpoint answers 405.
 
@@ -488,9 +557,20 @@ shell answers the same question with four commands. `sodbreak llm list` names th
 run can start, and `sodbreak config show` prints the resolved values. A person who watches a
 stuck loop in a browser has no shell, so the page gathers all four.
 
-The page reads and writes nothing. A change goes in `config/sodbreak.toml` or in the
+The page edits no configuration. A change goes in `config/sodbreak.toml` or in the
 environment, and the process restarts. See [Configuration](configuration.md) for the
 `[providers]` section the page reports on.
+
+It does carry one control. The worker queue section holds the same switch the dashboard
+holds, because this is the page a person opens to ask what the worker is doing, and holding
+the worker is the next thing they want. That is not a configuration write. The switch lives
+on the project record and a worker reads it from there, so it needs neither the
+authentication nor the record decision a configuration write still needs.
+
+Reading the switch is the one store read on this page, and it is guarded. A person reads
+this page to work out why something is broken, and a record store that does not answer is
+one of the things that can be broken. So a failed read renders the section as unavailable,
+offers no button, and leaves the backend table rendering.
 
 Two rules keep a credential off the page.
 

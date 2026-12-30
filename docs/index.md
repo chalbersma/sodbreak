@@ -70,6 +70,7 @@ jira
 web
 cli
 running-locally
+deploying
 development
 ```
 

@@ -584,11 +584,12 @@ class TestTheActSandbox:
     def test_the_sandbox_image_exists_before_the_stack_starts(self) -> None:
         """The worker runs `docker run` against the host daemon, so the host needs the image.
 
-        An image built only inside the worker would not be there. `stack-up` therefore depends
-        on `sandbox-build`, and dropping that makes the first Act run fail on a missing image.
+        An image built only inside the worker would not be there. `legacy-stack-up` therefore
+        depends on `sandbox-build`, and dropping that makes the first Act run fail on a missing
+        image.
         """
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-        assert "stack-up: sandbox-build" in makefile
+        assert "legacy-stack-up: sandbox-build" in makefile
 
     def test_every_allowed_command_has_a_source(
         self, dockerfile: str, mise_tools: set[str], allowed: list[str]

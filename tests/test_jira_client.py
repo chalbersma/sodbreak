@@ -33,6 +33,7 @@ from sodbreak.jira.client import (
     JiraClient,
     JiraError,
     JiraNotFoundError,
+    JiraUnavailableError,
     looks_like_cloud,
     plain_text,
     raise_for_status,
@@ -323,6 +324,27 @@ class RecordingAdapter(BaseAdapter):
         :returns: The request.
         """
         return self.requests[-1]
+
+
+class TimingOutAdapter(BaseAdapter):
+    """A ``requests`` transport adapter that never answers.
+
+    The failure that ended one real worker was a read timeout, and no status code arrives
+    from one. So the status answering adapter above cannot reach that path.
+    """
+
+    def send(self, request: requests.PreparedRequest, *args: Any, **kwargs: Any) -> Any:
+        """Raise the failure a site that stopped answering raises.
+
+        :param request: The prepared request.
+        :param args: Ignored. The base class passes positional options.
+        :param kwargs: Ignored. The base class passes keyword options.
+        :raises ReadTimeout: Always.
+        """
+        raise requests.exceptions.ReadTimeout("Read timed out. (read timeout=75)")
+
+    def close(self) -> None:
+        """Release nothing. The adapter holds no resource."""
 
 
 def a_client(api: FakeApi, *, cloud: bool = False, **changes: Any) -> JiraClient:
@@ -798,6 +820,13 @@ class TestCreatingAnIssue:
         with pytest.raises(JiraError, match=DC_URL):
             a_client(api).create_issue(a_draft())
 
+    def test_an_unreachable_site_reads_as_unavailable(self) -> None:
+        """No answer arrived at all, so the same call may work on the next try."""
+        api = FakeApi()
+        api.create_raises = requests.ConnectionError("no route to host")
+        with pytest.raises(JiraUnavailableError):
+            a_client(api).create_issue(a_draft())
+
     def test_an_answer_with_no_key_raises(self) -> None:
         """Say where to look.
 
@@ -1112,9 +1141,17 @@ class TestTheStatusMapping:
         with pytest.raises(JiraNotFoundError):
             raise_for_status(404, "gone", what="A read")
 
+    @pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+    def test_a_site_that_could_not_serve_raises_the_unavailable_error(self, status: int) -> None:
+        """The worker waits on this class and ends the run on every other one."""
+        with pytest.raises(JiraUnavailableError) as caught:
+            raise_for_status(status, "boom", what="A read")
+        assert str(status) in str(caught.value)
+
     def test_another_failure_raises_the_base_error(self) -> None:
+        """A 400 is the caller's own fault, so no wait would ever fix it."""
         with pytest.raises(JiraError) as caught:
-            raise_for_status(500, "boom", what="A read")
+            raise_for_status(400, "bad JQL", what="A read")
         assert type(caught.value) is JiraError
 
     def test_a_long_body_gets_truncated(self) -> None:
@@ -1237,11 +1274,32 @@ class TestAFailingTransport:
         with pytest.raises(JiraAuthError):
             client.remove_attachment("901")
 
-    def test_a_server_failure_stays_the_base_error(self) -> None:
+    def test_a_server_failure_reads_as_unavailable(self) -> None:
+        """The site answered, and the answer was that it could not serve the call."""
         client = self._client(500, {"message": "boom"})
+        with pytest.raises(JiraUnavailableError):
+            client.get_issue("SOD-1")
+
+    def test_a_rejected_call_stays_the_base_error(self) -> None:
+        """A 400 names a call that was wrong, and retrying a wrong call changes nothing."""
+        client = self._client(400, {"message": "bad JQL"})
         with pytest.raises(JiraError) as caught:
             client.get_issue("SOD-1")
         assert type(caught.value) is JiraError
+
+    def test_a_read_timeout_reads_as_unavailable(self) -> None:
+        """This is the failure that ended one real worker, so it has a test of its own."""
+        session = requests.Session()
+        session.mount("https://", TimingOutAdapter())
+        client = JiraClient(
+            url=DC_URL,
+            user=SecretStr("person@example.invalid"),
+            token=SecretStr("not-a-real-token"),
+            cloud=False,
+            session=session,
+        )
+        with pytest.raises(JiraUnavailableError, match="Read timed out"):
+            client.get_issue("SOD-1")
 
 
 class TestTheProtocol:

@@ -483,12 +483,24 @@ class WorkerSettings(BaseModel):
     :attr:`heartbeat_fraction` sets how often the worker renews its lease, as a share of
     ``jira.lease_seconds``. A long Act run outlives one lease period, and a lapsed lease
     lets a second worker claim the issue the first one is still working on.
+
+    :attr:`jira_backoff_seconds` is how long the worker waits after a queue poll Jira did
+    not answer. The list is the whole schedule, so its length is also the number of retries.
+    The default waits 30, then 30, then 90, then 200 seconds, which covers about six minutes
+    of a site that is slow or restarting. A fifth failure in a row ends the run.
+
+    An empty list restores the behaviour this setting replaced, where one read timeout ended
+    the worker. A value of ``0.0`` retries at once, which only a test wants.
     """
 
     poll_seconds: float = Field(
         default=30.0,
         gt=0.0,
         description="How long to wait after a poll that claimed nothing.",
+    )
+    jira_backoff_seconds: list[float] = Field(
+        default_factory=lambda: [30.0, 30.0, 90.0, 200.0],
+        description="Wait these many seconds after each queue poll Jira did not answer.",
     )
     max_cycles: int = Field(
         default=0,
@@ -505,6 +517,23 @@ class WorkerSettings(BaseModel):
         default=True,
         description="Remove the worktree once a cycle finishes. A long lived worker needs this.",
     )
+
+    @field_validator("jira_backoff_seconds")
+    @classmethod
+    def _backoff_is_not_negative(cls, value: list[float]) -> list[float]:
+        """Refuse a negative wait.
+
+        ``asyncio.sleep`` takes a negative delay and returns at once, so a typed minus sign
+        would turn the whole schedule into a tight retry loop against a site that is already
+        struggling. That is the one failure mode here worth refusing at startup.
+
+        :param value: The configured schedule.
+        :raises ValueError: An entry is negative.
+        :returns: The unchanged list.
+        """
+        if any(delay < 0.0 for delay in value):
+            raise ValueError("every jira_backoff_seconds entry must be zero or more")
+        return value
 
 
 class ActSettings(BaseModel):

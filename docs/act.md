@@ -130,6 +130,29 @@ path. The two paths differ, so `sandbox_capability` returns the one `FileSystem`
 `DockerContainer` exposes no mount parameter, so the bind mount goes through `docker_args`.
 That is the documented route.
 
+### A worker in a pod still reaches a daemon
+
+The Helm chart runs the worker in Kubernetes, and a pod has no docker daemon. So
+`worker.dockerSocket.enabled` mounts the node's `/var/run/docker.sock` into the worker
+container, and `make cluster-up` forwards your own socket into the k3d node. The daemon the
+worker reaches is therefore the one on your machine, and the sandbox container appears beside
+the pod rather than inside it.
+
+The mount rule above becomes a deployment rule there. The daemon resolves every path in
+`docker_args`, and that daemon shares nothing with the pod filesystem. So the chart mounts the
+host checkout at the identical path on both sides, and `make deploy-local` is what knows the
+path. [Deploying](deploying.md) covers the pairing.
+
+A process that reaches that socket can start a privileged container, so it holds root on the
+node in practice. The sandbox exists because the allowlist is best effort, and the socket works
+against that reason. The chart defaults it off, `values-local.yaml` turns it on, and a shared
+cluster should leave it off.
+
+`act.sandbox = "kubernetes"` is the answer for a cluster, and it is still unused.
+`KubernetesSandbox` claims a pod from a warm pool and needs no socket. It also accepts no volume
+parameter, so the two mounts below have no equivalent, and that branch of `sandbox_capability`
+has never run. Until it does, `values-eks.yaml` installs the dashboard alone.
+
 ### The mirror needs a mount of its own
 
 A sandbox takes two mounts, and the second one is easy to miss. The working tree is a
@@ -221,8 +244,8 @@ with `make sandbox-build`.
 $ make sandbox-build
 ```
 
-`make stack-up` runs that target first, so a normal local start needs no extra step. The
-image has to exist on the host daemon rather than inside the worker. The worker runs
+`make legacy-stack-up` runs that target first, so a normal local start needs no extra step.
+The image has to exist on the host daemon rather than inside the worker. The worker runs
 `docker run` against the mounted socket, so the host is where the daemon looks.
 
 ### The worker reads the image before it polls

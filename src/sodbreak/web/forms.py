@@ -16,7 +16,14 @@ not be. ``possible_todo.md`` records the authentication work that exemption stil
 from __future__ import annotations
 
 from flask_wtf import FlaskForm
-from wtforms import BooleanField, SelectField, StringField, SubmitField, TextAreaField
+from wtforms import (
+    BooleanField,
+    HiddenField,
+    SelectField,
+    StringField,
+    SubmitField,
+    TextAreaField,
+)
 from wtforms.fields.choices import SelectChoice
 from wtforms.validators import DataRequired, Length
 
@@ -29,6 +36,7 @@ __all__ = [
     "AnswerForm",
     "MaturityGoalForm",
     "ProposalForm",
+    "QueuePauseForm",
     "ReleaseWaitForm",
     "RequestTicketForm",
     "RequeueForm",
@@ -69,6 +77,28 @@ class ProposalForm(FlaskForm):
 
     confirm = SubmitField("Confirm the change")
     reject = SubmitField("Leave the maturity alone")
+
+
+class QueuePauseForm(FlaskForm):
+    """Hold every new pickup, or let them resume.
+
+    Two submit fields rather than one checkbox, for the reason :class:`ProposalForm` gives.
+    The pressed button names the decision, so a replayed post cannot resume a queue somebody
+    paused on purpose.
+
+    The page renders one button at a time, because the queue is either held or it is not.
+    Both fields exist on the class so the view can read which one arrived.
+
+    Two pages carry this form, so it names the one to come back to. The field holds a key
+    rather than a URL, and
+    :data:`~sodbreak.web.views.dashboard.RETURN_PAGES` maps the key to an endpoint. A field a
+    person can edit must not decide where a redirect lands, and an unknown key returns to the
+    dashboard rather than refusing, because the write already happened by then.
+    """
+
+    pause = SubmitField("Pause the queue")
+    resume = SubmitField("Resume the queue")
+    back = HiddenField(default="dashboard")
 
 
 class SayForm(FlaskForm):

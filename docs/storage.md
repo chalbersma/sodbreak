@@ -24,7 +24,7 @@ every ballot of one council, with no join and no second call.
 
 | Partition key | Sort key | Holds |
 | --- | --- | --- |
-| `PROJECT#<id>` | `META` | The project and its maturity |
+| `PROJECT#<id>` | `META` | The project, its maturity, and the queue switch |
 | `PROJECT#<id>` | `TARGET#<target_id>` | One target's state and last score |
 | `PROJECT#<id>` | `TICKET#<target_id>` | The Jira issue sodbreak drafted for that target |
 | `PROJECT#<id>` | `SCORE#<target_id>` | One council run a person asked for |

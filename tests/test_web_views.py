@@ -217,6 +217,19 @@ def page(client: FlaskClient, path: str, **query: Any) -> str:
     return response.text
 
 
+def _refuse_get(pk: str, sk: str) -> Any:
+    """Stand in for :meth:`MemoryRecordStore.get` on a store that does not answer.
+
+    Every page that reads one record by key goes through ``get``, so this is the narrowest
+    way to make a store quiet without touching the queries a listing runs.
+
+    :param pk: The partition key, which this never reads.
+    :param sk: The sort key, which this never reads.
+    :raises StorageError: Always.
+    """
+    raise StorageError("the table is gone")
+
+
 class TestEveryPageRenders:
     @pytest.mark.parametrize("path", PAGES)
     def test_a_seeded_page_renders(self, client: FlaskClient, path: str) -> None:
@@ -358,6 +371,165 @@ class TestTheWorkerBadge:
         body = page(client, "/")
         assert "worker: unknown" in body
         assert 'class="tag warn"' in body
+
+
+class TestTheQueueSwitch:
+    """The one control that stops the loop without stopping a process.
+
+    A person who has to stop the work has two other options, and both are worse. Scaling the
+    deployment to nothing kills a cycle in the middle, and waiting for a cycle to end gives
+    no guarantee the next one will not start first. So this toggle has to hold, and the page
+    has to say plainly what it holds and what it does not.
+    """
+
+    def test_the_dashboard_offers_the_pause(self, client: FlaskClient) -> None:
+        assert "Pause the queue" in page(client, "/")
+
+    def test_a_running_queue_offers_no_resume(self, client: FlaskClient) -> None:
+        """A button that changes nothing is a button that confuses somebody."""
+        assert "Resume the queue" not in page(client, "/")
+
+    def test_the_page_says_a_running_cycle_finishes(self, client: FlaskClient) -> None:
+        """A person pressing this needs to know what it does not stop before pressing it."""
+        assert "does not stop a cycle that is already running" in page(client, "/")
+
+    def test_a_pause_lands_on_the_project(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """The worker reads the record. Nothing on this page reaches a worker directly."""
+        response = client.post("/project/pause", data={"pause": "Pause the queue"})
+        assert response.status_code == 302
+        reader = StoreReader(records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID)
+        assert reader.project().queue_paused is True
+
+    def test_a_pause_says_so(self, client: FlaskClient) -> None:
+        """The redirect is the only answer a form gets, so the flash carries the outcome."""
+        client.post("/project/pause", data={"pause": "Pause the queue"})
+        assert "the queue is paused" in page(client, "/")
+
+    def test_a_paused_dashboard_offers_the_resume(self, client: FlaskClient) -> None:
+        client.post("/project/pause", data={"pause": "Pause the queue"})
+        body = page(client, "/")
+        assert "Resume the queue" in body
+        assert "Pause the queue" not in body
+
+    def test_a_paused_dashboard_names_who_paused_it(self, client: FlaskClient) -> None:
+        """A queue that stopped working needs an account of who stopped it."""
+        client.post("/project/pause", data={"pause": "Pause the queue"})
+        assert "Paused by web" in page(client, "/")
+
+    def test_a_resume_clears_the_switch(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        client.post("/project/pause", data={"pause": "Pause the queue"})
+        client.post("/project/pause", data={"resume": "Resume the queue"})
+        reader = StoreReader(records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID)
+        assert reader.project().queue_paused is False
+
+    def test_a_resume_says_so(self, client: FlaskClient) -> None:
+        client.post("/project/pause", data={"pause": "Pause the queue"})
+        client.post("/project/pause", data={"resume": "Resume the queue"})
+        assert "the queue is running" in page(client, "/")
+
+    def test_a_post_that_names_no_button_changes_nothing(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A replayed form with no button value must not stop the work."""
+        client.post("/project/pause", data={})
+        reader = StoreReader(records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID)
+        assert reader.project().queue_paused is False
+
+    def test_a_pause_with_no_project_record_still_holds(self, bare: FlaskClient) -> None:
+        """A person may stop a new install before its first cycle has ever run."""
+        bare.post("/project/pause", data={"pause": "Pause the queue"})
+        assert "Resume the queue" in page(bare, "/")
+
+    def test_the_pause_leaves_the_proposal_alone(self, client: FlaskClient) -> None:
+        """Holding the queue is not a decision about the maturity."""
+        client.post("/project/pause", data={"pause": "Pause the queue"})
+        assert "Confirm the change" in page(client, "/")
+
+    def test_a_lost_race_reaches_the_page(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A cycle writing in the same moment carries streaks this write would drop.
+
+        A person then has to learn that the switch did not move. A silent redirect to a page
+        still reading `Pause the queue` would read as a page that did not refresh.
+        """
+        records.put_if_unchanged = lambda *_args: False  # type: ignore[method-assign]
+        client.post("/project/pause", data={"pause": "Pause the queue"})
+        assert "another writer changed the project" in page(client, "/")
+
+    def test_a_stale_form_changes_nothing(
+        self,
+        records: MemoryRecordStore,
+        blobs: MemoryBlobStore,
+        registry: TargetRegistry,
+        no_config_file: Any,
+    ) -> None:
+        """Two layers guard this write, and this test removes the outer one.
+
+        ``CSRFProtect`` refuses the request before the handler runs. Exempting the route
+        proves the handler's own check still refuses, and that stopping the whole queue
+        cannot happen on a form with no token.
+        """
+        seed(records, blobs)
+        app = make_app(records, blobs, registry)
+        app.config.update(WTF_CSRF_ENABLED=True)
+        app.extensions["csrf"].exempt("sodbreak.web.views.dashboard.pause")
+        response = app.test_client().post(
+            "/project/pause",
+            data={"pause": "Pause the queue"},
+            follow_redirects=True,
+        )
+        assert "that form is stale" in response.text
+        reader = StoreReader(records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID)
+        assert reader.project().queue_paused is False
+
+
+class TestThePausedBadge:
+    """The header badge, because a paused queue looks exactly like an empty one.
+
+    Every other page shows work items sitting at ``queued`` and a worker reading ``idle``.
+    Neither says whether anything will ever take them. This badge is the only place that
+    distinction appears away from the dashboard.
+    """
+
+    @pytest.mark.parametrize(
+        "path",
+        ["/", "/targets/", "/cycles/", "/work/", "/questions/", "/settings/"],
+    )
+    def test_every_page_carries_the_badge(self, client: FlaskClient, path: str) -> None:
+        """A person reading the work list should not have to visit the dashboard to learn it."""
+        client.post("/project/pause", data={"pause": "Pause the queue"})
+        assert "queue: paused" in page(client, path)
+
+    def test_a_running_queue_shows_no_badge(self, client: FlaskClient) -> None:
+        """The normal case is the quiet one. A badge on every page would read as noise."""
+        assert "queue: paused" not in page(client, "/")
+
+    def test_a_resumed_queue_drops_the_badge(self, client: FlaskClient) -> None:
+        client.post("/project/pause", data={"pause": "Pause the queue"})
+        client.post("/project/pause", data={"resume": "Resume the queue"})
+        assert "queue: paused" not in page(client, "/")
+
+    def test_a_store_that_does_not_answer_shows_no_badge(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """An error page renders through the same processor, so a raise would hide the first."""
+        records.get = _refuse_get  # type: ignore[method-assign]
+        assert "queue: paused" not in page(client, "/settings/")
 
 
 class TestProposalDecision:
@@ -2274,8 +2446,9 @@ class TestAnswerAQuestion:
 class TestSettings:
     """Cover the settings page.
 
-    The page reads the resolved configuration and writes nothing. So the tests assert on
-    what it shows, and one test asserts on what it must never show.
+    The page reads the resolved configuration and edits none of it. So most of the tests
+    assert on what it shows, and one asserts on what it must never show. The queue switch is
+    the one write, and :class:`TestTheQueueSwitchOnTheSettingsPage` covers it.
     """
 
     def test_it_names_every_shipped_backend(self, client: FlaskClient) -> None:
@@ -2461,6 +2634,125 @@ class TestSettings:
         assert settings_view._argument(arg, ())["default"] == ""
 
 
+class TestTheQueueSwitchOnTheSettingsPage:
+    """The same control, on the page a person opens to ask what the worker is doing.
+
+    One route serves both pages, so these tests cover what is different here. The redirect
+    comes back to the settings page, and the section survives a record store that does not
+    answer, because this is the page a person reads when something is broken.
+    """
+
+    def test_the_section_is_there(self, client: FlaskClient) -> None:
+        body = page(client, "/settings/")
+        assert "The worker queue" in body
+        assert "Pause the queue" in body
+
+    def test_it_names_the_worker_beside_the_button(self, client: FlaskClient) -> None:
+        """Deciding whether to hold the queue needs to know whether anything is running."""
+        assert "is waiting for work" in page(client, "/settings/")
+
+    def test_a_pause_lands_on_the_project(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        client.post("/project/pause", data={"pause": "Pause the queue", "back": "settings"})
+        reader = StoreReader(records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID)
+        assert reader.project().queue_paused is True
+
+    def test_a_pause_comes_back_to_the_settings_page(self, client: FlaskClient) -> None:
+        """A person who paused from here has lost their place on the dashboard."""
+        response = client.post(
+            "/project/pause",
+            data={"pause": "Pause the queue", "back": "settings"},
+        )
+        assert response.headers["Location"] == "/settings/"
+
+    def test_a_resume_comes_back_to_the_settings_page(self, client: FlaskClient) -> None:
+        response = client.post(
+            "/project/pause",
+            data={"resume": "Resume the queue", "back": "settings"},
+        )
+        assert response.headers["Location"] == "/settings/"
+
+    def test_the_page_then_offers_the_resume(self, client: FlaskClient) -> None:
+        client.post("/project/pause", data={"pause": "Pause the queue", "back": "settings"})
+        body = page(client, "/settings/")
+        assert "Resume the queue" in body
+        assert "Pause the queue" not in body
+
+    def test_the_form_carries_the_return_page(self, client: FlaskClient) -> None:
+        """``hidden_tag`` has to render the field, or the redirect lands on the dashboard."""
+        assert 'name="back"' in page(client, "/settings/")
+        assert 'value="settings"' in page(client, "/settings/")
+
+    def test_the_dashboard_form_carries_its_own(self, client: FlaskClient) -> None:
+        """The default is the dashboard, so that page posts the key it was built with."""
+        assert 'value="dashboard"' in page(client, "/")
+
+    def test_a_name_the_table_does_not_hold_returns_to_the_dashboard(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A redirect target a person can edit is an open redirect.
+
+        The field holds a key rather than a URL, and an unknown key falls back rather than
+        refusing, because the write has already happened by the time the redirect is built.
+        """
+        response = client.post(
+            "/project/pause",
+            data={"pause": "Pause the queue", "back": "https://example.invalid/"},
+        )
+        assert response.headers["Location"] == "/"
+        reader = StoreReader(records=records, blobs=MemoryBlobStore(), project_id=PROJECT_ID)
+        assert reader.project().queue_paused is True
+
+    def test_a_post_with_no_return_page_goes_to_the_dashboard(self, client: FlaskClient) -> None:
+        """A form field a post omits reads as empty rather than as the default."""
+        response = client.post("/project/pause", data={"pause": "Pause the queue"})
+        assert response.headers["Location"] == "/"
+
+    def test_the_page_renders_when_the_store_does_not_answer(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """This is the page a person opens to work out why something is broken.
+
+        A record store that does not answer is one of the things that can be broken, so the
+        read is guarded. A 500 here would hide the backend table, which is the whole reason
+        the page exists.
+        """
+        records.get = _refuse_get  # type: ignore[method-assign]
+        body = page(client, "/settings/")
+        assert "did not answer" in body
+        assert "Model backends" in body
+
+    def test_it_offers_no_button_it_cannot_write(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+    ) -> None:
+        """A control that cannot reach its record should not render as if it can."""
+        records.get = _refuse_get  # type: ignore[method-assign]
+        body = page(client, "/settings/")
+        assert "Pause the queue" not in body
+        assert "Resume the queue" not in body
+
+    def test_a_failed_read_reaches_the_log(
+        self,
+        client: FlaskClient,
+        records: MemoryRecordStore,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The page says the store is quiet. The log says what the store said."""
+        records.get = _refuse_get  # type: ignore[method-assign]
+        with caplog.at_level("WARNING"):
+            page(client, "/settings/")
+        assert "could not read the queue switch" in caplog.text
+
+
 class TestCsrf:
     @pytest.fixture
     def guarded(
@@ -2496,6 +2788,7 @@ class TestCsrf:
             (f"/targets/{TARGET_IDS[1]}/score", {"score": "Score this target"}),
             ("/targets/score", {"score": "Score every active target"}),
             ("/targets/maturity", {"maturity": "5"}),
+            ("/project/pause", {"pause": "Pause the queue"}),
         ],
     )
     def test_a_post_with_no_token_is_refused(

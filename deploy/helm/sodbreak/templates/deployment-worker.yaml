@@ -1,0 +1,125 @@
+{{/*
+The queue poller. It claims a Jira issue and runs one cycle against it.
+
+## One replica, and Recreate
+
+The lease in the queue admits a second worker, so more than one is correct. One is the shape
+every local run wants, and `Recreate` keeps two workers from overlapping across an upgrade.
+Raise `worker.replicaCount` when a board needs the throughput.
+
+## No probe
+
+The worker serves no port. compose.yaml gives it `restart: on-failure:3`, because a worker
+with no Jira site refuses to start and exits 2. That refusal is correct, and a fresh install
+has no Jira site at all. Kubernetes has no "three tries then stop", so a fresh install shows
+this pod in CrashLoopBackOff. Read the pod log: it names the missing setting. See
+`worker.enabled` in values.yaml.
+
+## The docker socket grants control of the node
+
+The Act stage starts a sandbox container per run, and `DockerContainer` does that by running
+the `docker` executable. So the worker needs a daemon. A process that reaches the socket can
+start a privileged container, so it holds root on the node in practice.
+
+The sandbox exists because the harness documentation says its own allowlists are best effort
+and not a security boundary. Mounting the socket here works against that reason, and this
+comment records the choice rather than hiding it. `worker.dockerSocket.enabled` is false by
+default for that reason, and `values-local.yaml` turns it on.
+
+`act.sandbox = "kubernetes"` is the answer that needs no socket. `KubernetesSandbox` claims a
+pod from an agent-sandbox warm pool, and it accepts no volume parameter, so the per run
+worktree mount below has no equivalent yet. That branch of `sandbox_capability()` in
+src/sodbreak/act/harness.py is still unused.
+
+## Why worker.hostPaths repeats one path on both sides
+
+The sandbox mount is `--volume <root>:/work`, and the daemon that owns the socket resolves
+`<root>`. A path such as /app/var means nothing to that daemon and it would mount an empty
+directory. Binding the host path at the identical path inside the pod makes the two agree.
+
+git turns a mismatch into a failure rather than into an empty directory. A worktree records
+an absolute path in two files, so a `gitdir:` pointer written under one path is unreadable
+under the other. The next cycle then reports `not a git repository` and refuses the worktree
+it wrote itself.
+*/}}
+{{- if .Values.worker.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sodbreak.fullname" . }}-worker
+  labels:
+    {{- include "sodbreak.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  replicas: {{ .Values.worker.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "sodbreak.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        {{- include "sodbreak.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: worker
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      {{- include "sodbreak.podCommon" . | nindent 6 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.worker.dockerSocket.enabled }}
+        - name: docker-socket
+          hostPath:
+            path: {{ .Values.worker.dockerSocket.path }}
+            type: Socket
+        {{- end }}
+        {{- range $index, $mount := .Values.worker.hostPaths }}
+        - name: host-{{ $index }}
+          hostPath:
+            path: {{ $mount.path }}
+            type: {{ $mount.type | default "DirectoryOrCreate" }}
+        {{- end }}
+      {{- if .Values.storageInit.enabled }}
+      initContainers:
+        {{- include "sodbreak.storageInit" . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: worker
+          image: {{ include "sodbreak.workerImage" . }}
+          {{- include "sodbreak.containerCommon" . | nindent 10 }}
+          # The worker stage runs as root, because the docker socket on the node is root
+          # owned and the Act stage has to reach it. `worker.securityContext` is therefore its
+          # own value rather than the shared `containerSecurityContext`.
+          securityContext:
+            {{- toYaml .Values.worker.securityContext | nindent 12 }}
+          {{- with .Values.worker.workingDir }}
+          # Setting this is a trap, and the chart leaves it empty for that reason. The worker
+          # resolves a relative configuration path against its working directory, so moving it
+          # away from /app moves it away from the config/sodbreak.toml the image carries. The
+          # worker then starts on the model defaults alone and reports that no role can reach
+          # a backend, which names nothing about a directory. compose.yaml survives the same
+          # move only because it mounts the host checkout's config directory back on top.
+          workingDir: {{ . | quote }}
+          {{- end }}
+          {{- with .Values.worker.args }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            {{- include "sodbreak.tmpMount" . | nindent 12 }}
+            {{- if .Values.worker.dockerSocket.enabled }}
+            - name: docker-socket
+              mountPath: {{ .Values.worker.dockerSocket.path }}
+            {{- end }}
+            {{- range $index, $mount := .Values.worker.hostPaths }}
+            - name: host-{{ $index }}
+              mountPath: {{ $mount.mountPath | default $mount.path }}
+              readOnly: {{ $mount.readOnly | default false }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+{{- end }}

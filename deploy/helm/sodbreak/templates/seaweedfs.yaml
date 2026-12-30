@@ -1,0 +1,106 @@
+{{/*
+The blob store, for a local run alone. It holds one JSON Lines transcript per council, and
+one patch per plan step. Real S3 needs none of this.
+
+## Why this is not MinIO
+
+MinIO gates its container image behind a registry login, on Docker Hub and on quay.io. A
+stack that needs a login is not a stack you can start from a clean clone. SeaweedFS is public
+and maintained.
+
+`server -s3` starts four components in one container: a master, a volume server, a filer, and
+the S3 gateway. Startup takes about 40 seconds, which is why the storage init container
+retries rather than probes.
+*/}}
+{{- if .Values.seaweedfs.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sodbreak.fullname" . }}-seaweedfs
+  labels:
+    {{- include "sodbreak.labels" . | nindent 4 }}
+    app.kubernetes.io/component: seaweedfs
+spec:
+  replicas: 1
+  strategy:
+    # One data directory on one volume, as with the record store.
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "sodbreak.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: seaweedfs
+  template:
+    metadata:
+      labels:
+        {{- include "sodbreak.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: seaweedfs
+    spec:
+      containers:
+        - name: seaweedfs
+          image: {{ .Values.seaweedfs.image }}
+          imagePullPolicy: {{ .Values.seaweedfs.pullPolicy }}
+          args: ["server", "-s3", "-dir=/data"]
+          ports:
+            # The S3 API. boto3 talks to this one.
+            - name: s3
+              containerPort: 8333
+            # The filer browser, for reading a stored transcript by hand.
+            - name: filer
+              containerPort: 8888
+          readinessProbe:
+            tcpSocket: {port: s3}
+            # The four components take about 40 seconds to come up together.
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 24
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            {{- toYaml .Values.seaweedfs.resources | nindent 12 }}
+      volumes:
+        - name: data
+          {{- if .Values.seaweedfs.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "sodbreak.fullname" . }}-seaweedfs
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "sodbreak.fullname" . }}-seaweedfs
+  labels:
+    {{- include "sodbreak.labels" . | nindent 4 }}
+    app.kubernetes.io/component: seaweedfs
+spec:
+  selector:
+    {{- include "sodbreak.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: seaweedfs
+  ports:
+    - name: s3
+      port: {{ .Values.seaweedfs.s3Port }}
+      targetPort: s3
+    - name: filer
+      port: {{ .Values.seaweedfs.filerPort }}
+      targetPort: filer
+{{- if .Values.seaweedfs.persistence.enabled }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "sodbreak.fullname" . }}-seaweedfs
+  labels:
+    {{- include "sodbreak.labels" . | nindent 4 }}
+    app.kubernetes.io/component: seaweedfs
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.seaweedfs.persistence.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.seaweedfs.persistence.size }}
+{{- end }}
+{{- end }}

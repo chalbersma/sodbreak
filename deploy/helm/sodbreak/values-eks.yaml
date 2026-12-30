@@ -1,0 +1,98 @@
+# The cloud shape, on EKS, against real DynamoDB and real S3.
+#
+# ## This file has never been applied
+#
+# No cluster has installed it. `make helm-lint` renders it, which proves the templates accept
+# it and nothing more. Read every value below as a proposal.
+#
+# ## The switch to real AWS is the absence of two variables
+#
+# The application never passes endpoint_url to boto3. It reads AWS_ENDPOINT_URL_DYNAMODB and
+# AWS_ENDPOINT_URL_S3 from the environment instead, and boto3 reaches real AWS when neither is
+# set. Both emulators are off below, and templates/configmap.yaml emits those two keys only
+# when an emulator is on. So this file sets no endpoint at all, and the application code needs
+# no change.
+#
+# ## The worker is off, and that is the open item
+#
+# The Act stage starts a sandbox container per run through a docker daemon. The only way to
+# reach one from a pod is to mount the node's socket, which grants control of that node. That
+# is an acceptable trade on a laptop and not on a cluster.
+#
+# `act.sandbox = "kubernetes"` is the answer. `KubernetesSandbox` claims a pod from an
+# agent-sandbox warm pool and needs no socket. It also accepts no volume parameter, so the per
+# run worktree mount has no equivalent yet, and that branch of `sandbox_capability()` in
+# src/sodbreak/act/harness.py has never run. Until it does, this file installs the dashboard
+# and the read only API alone.
+
+image:
+  repository: ""          # the ECR repository, such as 123456789012.dkr.ecr.us-east-1.amazonaws.com/sodbreak
+  tag: ""
+  digest: ""              # pin the exact build here rather than moving a tag
+  pullPolicy: IfNotPresent
+
+# See the note above.
+worker:
+  enabled: false
+
+# A CloudFormation stack or a Terraform module owns the table, the index, and the bucket. A
+# pod that creates them needs write access to the control plane, which is a larger grant than
+# the records need.
+storageInit:
+  enabled: false
+
+dynamodbLocal:
+  enabled: false
+
+seaweedfs:
+  enabled: false
+
+config:
+  SODBREAK_STORAGE_BACKEND: dynamo
+  SODBREAK_WEB_HOST: 0.0.0.0
+  SODBREAK_LOGS_JSON_OUTPUT: "true"
+  AWS_REGION: us-east-1
+  AWS_DEFAULT_REGION: us-east-1
+  # No AWS_ACCESS_KEY_ID and no AWS_SECRET_ACCESS_KEY. The ServiceAccount below carries the
+  # identity instead, and a key in a Secret is the thing that replaces.
+
+# Every credential arrives from an External Secrets operator, a sealed secret, or whatever
+# writes this Secret. The chart writes none of them.
+secrets:
+  existingSecret: sodbreak-env
+
+serviceAccount:
+  create: true
+  annotations: {}
+    # IRSA reads this one:
+    # eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/sodbreak
+    #
+    # EKS Pod Identity reads nothing from here. It needs a PodIdentityAssociation created
+    # outside the chart, against this account's name. Either way the role needs
+    # dynamodb:* on the one table and s3:* on the one bucket, and nothing else.
+
+# The dashboard has no authentication. Put an authenticating proxy in front of this host.
+# templates/ingress.yaml says the same thing.
+ingress:
+  enabled: true
+  className: alb
+  host: ""
+  annotations: {}
+  tls: []
+
+web:
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 2Gi
+
+# Two replicas across two zones. matchLabelKeys keeps a rolling update from counting its own
+# surge pod, which templates/deployment-web.yaml explains.
+topologySpread:
+  enabled: true
+  topologyKey: topology.kubernetes.io/zone
+  maxSkew: 1
+  whenUnsatisfiable: ScheduleAnyway

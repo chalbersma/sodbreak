@@ -20,6 +20,11 @@ local developer and every Docker image, so the two cannot drift.
 | `mise.docs.toml` | `MISE_ENV=docs` | `java`, PlantUML |
 | `mise.deploy.toml` | `MISE_ENV=deploy` | `helm`, `kubectl`, `k3d`, `aws-cli`, `yq` |
 
+`make tools-deploy` installs the last one. `make helm-lint`, `make cluster-up`,
+`make image-load` and `make deploy-local` need it, and each one runs its tool through
+`mise exec` with that environment selected. A bare `helm` on your path is a version nobody
+pinned. See [Deploying](deploying.md).
+
 Each overlay extends `mise.toml` rather than replacing it. `MISE_ENV=sandbox mise install`
 installs python, uv, gitleaks, ripgrep, and the linters together. The Act stage checks its
 own work by running a `make` target inside the sandbox, so every linter that a target may
@@ -108,22 +113,22 @@ The web UI needs no cluster
 
 The real stores need containers
 : A cycle that survives a restart needs DynamoDB and S3 rather than the memory backend.
-  `compose.yaml` runs DynamoDB Local, SeaweedFS, the web process, and the worker. `make stack-up`
-  starts it. See [running locally](running-locally.md).
+  `compose.yaml` runs DynamoDB Local, SeaweedFS, the web process, and the worker.
+  `make legacy-stack-up` starts it. See [running locally](running-locally.md).
 
 ## Everyday commands
 
 ```console
 $ make help        # list every target
-$ make lint        # ruff check and ruff format --check
-$ make format      # fix what ruff can fix
-$ make test        # pytest with coverage, failing under 85 percent
-$ make dev         # serve the dashboard and the API on port 8000, memory backend
-$ make stack-up    # run the real stores and the worker in containers
-$ make stack-down  # stop them, and keep the stored records
-$ make secrets     # gitleaks across the history and the working tree
-$ make docs        # sphinx-build -W, so a warning fails the build
-$ make check       # everything CI runs
+$ make lint                # ruff check and ruff format --check
+$ make format              # fix what ruff can fix
+$ make test                # pytest with coverage, failing under 85 percent
+$ make dev                 # serve the dashboard and the API on port 8000, memory backend
+$ make legacy-stack-up     # run the real stores and the worker in containers
+$ make legacy-stack-down   # stop them, and keep the stored records
+$ make secrets             # gitleaks across the history and the working tree
+$ make docs                # sphinx-build -W, so a warning fails the build
+$ make check               # everything CI runs
 ```
 
 ## Secrets

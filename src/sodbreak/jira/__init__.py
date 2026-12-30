@@ -26,6 +26,7 @@ from sodbreak.jira.client import (
     JiraClient,
     JiraError,
     JiraNotFoundError,
+    JiraUnavailableError,
     looks_like_cloud,
     plain_text,
 )
@@ -50,6 +51,7 @@ __all__ = [
     "JiraClient",
     "JiraError",
     "JiraNotFoundError",
+    "JiraUnavailableError",
     "WorkQueue",
     "answer_pattern",
     "epic_queue",

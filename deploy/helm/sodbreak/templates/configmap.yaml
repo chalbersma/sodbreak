@@ -1,0 +1,49 @@
+{{/*
+Every non secret environment variable, as one flat map.
+
+## A blank value never reaches a container
+
+compose.yaml explains the rule this template keeps. It forwards a private name in the bare
+`NAME:` form rather than as `${NAME:-}`, because the second form sends an empty string, and
+an empty string beats the mounted configuration file. A Jira site in config/sodbreak.toml
+would then lose to a variable nobody set, and the worker would refuse to start for a reason
+no file explains.
+
+`if not (empty $value)` keeps the same property here. A key left blank in a values file is
+absent from the container environment rather than present and empty. So
+`--set-string config.SODBREAK_JIRA_URL=""` is a no-op rather than an override, which is what
+a Makefile that forwards an unset shell variable produces.
+
+Note that `empty` treats the number 0 and the boolean false as empty. No setting in this map
+takes either: a boolean arrives as the string "true" or "false", which the settings loader
+parses, and both are non empty strings.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "sodbreak.fullname" . }}
+  labels:
+    {{- include "sodbreak.labels" . | nindent 4 }}
+{{/*
+The entries accumulate into a dict rather than printing one line each, so an empty set
+renders `{}` rather than a bare `data:` the API reads as null.
+
+The two endpoint variables are the whole local switch, and only the chart knows the Service
+names behind them. So they are derived here rather than written into a values file. The
+application never passes endpoint_url to boto3, which is why the identical code reaches real
+AWS with both unset.
+*/}}
+{{- $out := dict }}
+{{- range $key, $value := .Values.config }}
+{{- if not (empty $value) }}
+{{- $_ := set $out $key ($value | toString) }}
+{{- end }}
+{{- end }}
+{{- if .Values.dynamodbLocal.enabled }}
+{{- $_ := set $out "AWS_ENDPOINT_URL_DYNAMODB" (printf "http://%s-dynamodb:%v" (include "sodbreak.fullname" .) .Values.dynamodbLocal.port) }}
+{{- end }}
+{{- if .Values.seaweedfs.enabled }}
+{{- $_ := set $out "AWS_ENDPOINT_URL_S3" (printf "http://%s-seaweedfs:%v" (include "sodbreak.fullname" .) .Values.seaweedfs.s3Port) }}
+{{- end }}
+data:
+  {{- toYaml $out | nindent 2 }}

@@ -39,10 +39,21 @@ class WorkerState(enum.StrEnum):
     ``STOPPED`` is the only state a worker writes on purpose as it leaves. A worker that
     dies without writing leaves its last state behind, so a reader has to test the age
     rather than trust the word.
+
+    ``PAUSED`` is a live worker that is holding. It reads as its own word rather than as
+    ``IDLE``, because an empty queue and a held queue need different answers from a person.
+
+    ``WAITING`` is a live worker that cannot reach Jira. It reads as its own word for the
+    same reason ``PAUSED`` does. An ``IDLE`` badge beside a Jira that answers nothing is the
+    wrong answer, and the backoff can run for minutes. The note on the heartbeat carries
+    which try it is on and what Jira said. See
+    :data:`~sodbreak.config.WorkerSettings.jira_backoff_seconds`.
     """
 
     IDLE = "idle"
     RUNNING = "running"
+    PAUSED = "paused"
+    WAITING = "waiting"
     STOPPED = "stopped"
 
 
@@ -130,11 +141,22 @@ class WorkerFleet(BaseModel):
     def of(cls, beats: list[WorkerHeartbeat], now: datetime) -> WorkerFleet:
         """Reduce every heartbeat to one word.
 
-        Four outcomes. No record at all means nobody has ever run, which reads differently
+        Six outcomes. No record at all means nobody has ever run, which reads differently
         from a worker that ran and died. A fresh record that names an issue reads
-        ``running``. A fresh record that names none reads ``idle``. Every record stale
-        reads ``down``, and the detail then carries the age and the last refusal, because
-        that is what an operator needs to act.
+        ``running``. Every fresh record holding reads ``paused``. Any fresh record that
+        cannot reach Jira reads ``waiting``. A fresh record that names none reads ``idle``.
+        Every record stale reads ``down``, and the detail then carries the age and the last
+        refusal, because that is what an operator needs to act.
+
+        ``running`` wins over ``paused``, and that order is the honest one. A pause stops
+        the next pickup and never stops the cycle already running, so a worker finishing
+        its last issue is working rather than holding.
+
+        ``paused`` wins over ``waiting``, because a person held the queue and that one fact
+        explains everything else the page shows. ``waiting`` then wins over ``idle``, and it
+        needs only one worker rather than all of them. A worker that cannot reach Jira is
+        the thing worth saying, and a fleet where one worker reads ``idle`` beside it is
+        reporting an empty queue it could not actually read.
 
         :param beats: Every heartbeat the store holds, in any order.
         :param now: The current time.
@@ -162,6 +184,22 @@ class WorkerFleet(BaseModel):
                 label="running",
                 tone="ok",
                 detail=f"{busy[0].worker_id} is working on {on}.",
+            )
+        if all(beat.state is WorkerState.PAUSED for beat in fresh):
+            return cls(
+                beats=ordered,
+                label="paused",
+                tone="warn",
+                detail=f"{fresh[0].worker_id} is holding. The queue is paused.",
+            )
+        stalled = [beat for beat in fresh if beat.state is WorkerState.WAITING]
+        if stalled:
+            said = f" It said {stalled[0].note!r}." if stalled[0].note else ""
+            return cls(
+                beats=ordered,
+                label="waiting",
+                tone="warn",
+                detail=f"{stalled[0].worker_id} cannot reach Jira.{said}",
             )
         return cls(
             beats=ordered,
