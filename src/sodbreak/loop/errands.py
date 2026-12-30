@@ -515,6 +515,11 @@ class ErrandContext:
         """
         if self.client is None or self.dry_run:
             return
+        from sodbreak.act.redaction import Redactor
+
+        # A Jira comment is the one record a run writes that leaves the platform, so it is
+        # redacted on the way out whatever the guardrail already caught.
+        body = Redactor.from_settings(self.settings).text(body)
         try:
             self.client.add_comment(issue_key, body)
         except JiraError as exc:
@@ -644,10 +649,12 @@ class OpsRun:
 
     context: ErrandContext
 
-    async def run(self, item: WorkItem) -> ErrandResult:
+    async def run(self, item: WorkItem, *, instruction: str = "") -> ErrandResult:
         """Run the errand for one claimed issue.
 
         :param item: The claimed work item.
+        :param instruction: What a person asked, when a cycle page rather than a Jira label
+            started this errand. It narrows the task. Empty runs the issue as written.
         :raises ActError: The role is not configured, or the working tree is absent.
         :raises GitError: git refused to build the working tree.
         :returns: What the run produced.
@@ -663,7 +670,9 @@ class OpsRun:
                 item,
                 root,
                 instructions=OPS_INSTRUCTIONS,
-                prompt=ops_prompt(item, rules=shell_rules(self.context.settings)),
+                prompt=ops_prompt(
+                    item, rules=shell_rules(self.context.settings), instruction=instruction
+                ),
                 output_type=OpsReport,
             )
         finally:
@@ -704,10 +713,12 @@ class PlanningRun:
         """
         return self.kind is WorkKind.TICKET
 
-    async def run(self, item: WorkItem) -> ErrandResult:
+    async def run(self, item: WorkItem, *, instruction: str = "") -> ErrandResult:
         """Run the errand for one claimed issue.
 
         :param item: The claimed work item.
+        :param instruction: What a person asked, when a cycle page rather than a Jira label
+            started this errand. It narrows the task. Empty runs the issue as written.
         :raises ActError: The role is not configured, or the working tree is absent.
         :raises GitError: git refused to build the working tree.
         :returns: What the run produced.
@@ -729,6 +740,7 @@ class PlanningRun:
                     files_issues=self.files_issues,
                     max_issues=ceiling,
                     rules=shell_rules(self.context.settings),
+                    instruction=instruction,
                 ),
                 output_type=TicketPlan if self.files_issues else ReportPlan,
             )
@@ -836,7 +848,11 @@ class PlanningRun:
         :param markdown: What the model wrote.
         :param result: What the run produced. This sets its report key or appends a note.
         """
-        body = markdown.strip()
+        from sodbreak.act.redaction import Redactor
+
+        # The report is model text over a tree the sandbox read, so it gets the same
+        # redaction every Act record gets before anything durable holds it.
+        body = Redactor.from_settings(self.context.settings).text(markdown.strip())
         if not body:
             result.notes.append("the run wrote an empty report, so nothing was stored")
             return

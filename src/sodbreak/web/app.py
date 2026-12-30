@@ -7,16 +7,21 @@ production alone.
 
 The factory takes the stores as arguments rather than building them from the settings
 alone. That is what lets a test pass the memory implementation without patching a factory
-function, and it keeps boto3 out of the import path of every web test.
+function, and it keeps boto3 out of the import path of every web test. It takes the identity
+provider the same way, so a test logs in through a fake and no test reaches a provider.
 
 :class:`~sodbreak.web.context.WebContext` holds what the handlers need, and
 :func:`~sodbreak.web.context.context` reads it back.
+
+Every request passes :func:`sodbreak.web.security.install_gate`. A route declares what it
+needs, and a route that declares nothing is refused. See that module for the rules.
 
 :var SECRET_KEY_LENGTH: How many bytes a generated session key holds.
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import secrets
 from typing import TYPE_CHECKING, Any
@@ -26,19 +31,24 @@ from flask_smorest import Api
 from flask_wtf import CSRFProtect
 from flask_wtf.csrf import CSRFError
 
+from sodbreak.auth.identity import OidcProvider
+from sodbreak.auth.principal import PrincipalResolver
+from sodbreak.auth.sessions import SessionStore
+from sodbreak.auth.tokens import DiscoveryKeySource, ExternalVerifier
+from sodbreak.auth.users import UserDirectory
 from sodbreak.config import load_settings
-from sodbreak.jira.feedback import FeedbackChannel
-from sodbreak.jira.groom import GroomChannel
 from sodbreak.logging import get_logger
-from sodbreak.storage import blob_store, record_store
+from sodbreak.projects.catalog import ProjectCatalog, ProjectError
+from sodbreak.storage import StorageError, blob_store, record_store
 from sodbreak.targets.registry import load_registry
 from sodbreak.web.api import register_api
 from sodbreak.web.context import EXTENSION_KEY, WebContext
 from sodbreak.web.reader import StoreReader
+from sodbreak.web.security import install_gate
 from sodbreak.web.views import register_views
-from sodbreak.web.writer import StoreWriter
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
+    from sodbreak.auth.identity import IdentityProvider
     from sodbreak.config import Settings
     from sodbreak.storage import BlobStore, RecordStore
     from sodbreak.targets.registry import TargetRegistry
@@ -50,8 +60,10 @@ LOGGER = get_logger(__name__)
 #: How many bytes a generated session key holds.
 SECRET_KEY_LENGTH = 32
 
-#: The HTTP status codes that get a rendered page rather than the Flask default.
-_ERROR_CODES = (404, 500)
+#: The HTTP status codes that get a rendered page rather than the Flask default. The two
+#: refusals and the 503 are here because flask-smorest's own handler would turn a page
+#: refusal into JSON.
+_ERROR_CODES = (401, 403, 404, 500, 503)
 
 
 def create_app(
@@ -61,6 +73,7 @@ def create_app(
     blobs: BlobStore | None = None,
     registry: TargetRegistry | None = None,
     config_file: str | None = None,
+    identity: IdentityProvider | None = None,
 ) -> Flask:
     """Build the application.
 
@@ -70,6 +83,8 @@ def create_app(
     :param registry: The target library. ``None`` loads the shipped one.
     :param config_file: A TOML file to load settings from. Ignored when ``settings`` holds
         a value.
+    :param identity: The OIDC provider the login uses. ``None`` builds one from ``auth`` when
+        an issuer is configured, and otherwise leaves the login off.
     :returns: The configured application.
     """
     resolved = settings if settings is not None else load_settings(config_file=config_file)
@@ -79,28 +94,87 @@ def create_app(
     store = records if records is not None else record_store(resolved)
     bucket = blobs if blobs is not None else blob_store(resolved)
     library = registry if registry is not None else load_registry()
-    # No queue, so the channel writes a record and reaches no Jira board. The web process
-    # holds no Jira credential, and `tests/test_compose.py` enforces that.
-    groom = GroomChannel.from_settings(resolved, records=store, targets=library)
+    catalog = ProjectCatalog(records=store, settings=resolved, library=library)
+    _seed(catalog)
+    users = UserDirectory(records=store)
+    sessions = SessionStore(records=store, lifetime=dt.timedelta(hours=resolved.auth.session_hours))
+    verifier = None
+    if resolved.auth.issuers:
+        verifier = ExternalVerifier(issuers=resolved.auth.issuers, key_source=DiscoveryKeySource())
+    resolver = PrincipalResolver(
+        users=users,
+        sessions=sessions,
+        catalog=catalog,
+        token_key=resolved.token_signing_key(),
+        verifier=verifier,
+        dev_user=resolved.auth.dev_user,
+    )
     app.extensions[EXTENSION_KEY] = WebContext(
         settings=resolved,
+        records=store,
+        blobs=bucket,
         reader=StoreReader.from_settings(resolved, records=store, blobs=bucket),
         registry=library,
-        feedback=FeedbackChannel.from_settings(resolved, records=store),
-        groom=groom,
-        writer=StoreWriter(records=store, project_id=resolved.project.id, groom=groom),
+        catalog=catalog,
+        users=users,
+        sessions=sessions,
+        resolver=resolver,
+        identity=identity if identity is not None else _identity(resolved),
     )
 
     csrf = CSRFProtect(app)
     api = Api(app)
     register_api(api, prefix=resolved.web.api_prefix, csrf=csrf)
     register_views(app)
+    install_gate(app)
     _register_error_pages(app, api, resolved.web.api_prefix)
+    login = "provider" if resolved.auth.enabled else "dev" if resolved.auth.dev_user else "off"
     LOGGER.info(
         "built the web application",
-        extra={"project": resolved.project.id, "api_prefix": resolved.web.api_prefix},
+        extra={
+            "project": resolved.project.id,
+            "api_prefix": resolved.web.api_prefix,
+            "login": login,
+        },
     )
     return app
+
+
+def _seed(catalog: ProjectCatalog) -> None:
+    """Write the first project from the settings, when the store holds none.
+
+    A store that does not answer is not a reason to refuse to start. The health endpoint has
+    to report it, and every page renders its error state. So a failed seed logs and moves on.
+
+    :param catalog: The catalog over the record store.
+    """
+    try:
+        catalog.seed_from_settings(by="web")
+    except (StorageError, ProjectError) as exc:
+        LOGGER.warning("the first project could not be seeded", extra={"reason": str(exc)})
+    except Exception as exc:
+        # A missing AWS credential surfaces as a botocore error, not as a StorageError, and
+        # `sodbreak serve --check` builds the application with no store at all. The seed is a
+        # convenience, so nothing it raises may stop the build.
+        LOGGER.warning("the first project could not be seeded", extra={"reason": repr(exc)})
+
+
+def _identity(settings: Settings) -> IdentityProvider | None:
+    """Build the OIDC provider the settings name, or none.
+
+    :param settings: The resolved settings.
+    :returns: The provider, or ``None`` when no issuer and client id are configured.
+    """
+    auth = settings.auth
+    if not auth.enabled:
+        return None
+    secret = settings.oidc_client_secret
+    return OidcProvider(
+        issuer=auth.issuer,
+        client_id=auth.client_id,
+        client_secret=secret.get_secret_value() if secret is not None else "",
+        scopes=tuple(auth.scopes),
+    )
 
 
 def _configure(app: Flask, settings: Settings) -> None:
@@ -109,11 +183,19 @@ def _configure(app: Flask, settings: Settings) -> None:
     flask-smorest reads its options from ``app.config`` rather than from a constructor
     argument, so this runs before :class:`flask_smorest.Api` sees the application.
 
+    The session cookie is HTTP only and same site by default. ``Secure`` follows
+    ``web.secure_cookies``, which derives from whether a real login is configured, because a
+    secure cookie over plain HTTP never reaches the server and every form then fails.
+
     :param app: The application.
     :param settings: The resolved settings.
     """
     app.config.update(
         SECRET_KEY=_secret_key(settings),
+        PERMANENT_SESSION_LIFETIME=dt.timedelta(hours=settings.auth.session_hours),
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=settings.web.cookies_are_secure(settings.auth.enabled),
         API_TITLE=settings.web.api_title,
         API_VERSION=settings.web.api_version,
         OPENAPI_VERSION=settings.web.openapi_version,
@@ -122,13 +204,12 @@ def _configure(app: Flask, settings: Settings) -> None:
         API_SPEC_OPTIONS={
             "info": {
                 "description": (
-                    "Read what the sodbreak loop recorded. Every endpoint is a read, "
-                    "except two. POST /work/{issue_key}/requeue returns a failed issue "
-                    "to the queue, and the worker then runs a new cycle. POST "
-                    "/work/{issue_key}/start drops the start delay on one issue, so the "
-                    "worker claims it on the next poll. Neither route carries "
-                    "authentication in this build. Read possible_todo.md before any "
-                    "deployment leaves the loopback address."
+                    "Read what the sodbreak loop recorded, and make the few writes a person "
+                    "makes. Every endpoint except /health, /status, and this document needs "
+                    "an Authorization: Bearer header carrying either a token sodbreak minted "
+                    "on the profile page or a token a configured external issuer signed. A "
+                    "read needs the watcher role on the project, and a write needs the actor "
+                    "role."
                 )
             }
         },

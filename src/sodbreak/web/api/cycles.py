@@ -15,8 +15,11 @@ from typing import TYPE_CHECKING, Any
 from flask.views import MethodView
 from flask_smorest import Blueprint, abort
 
-from sodbreak.web.api.args import CycleListArgs, StageArgs
+from sodbreak.loop.continuations import ContinuationError
+from sodbreak.models.auth import Role
+from sodbreak.web.api.args import AskArgs, CycleListArgs, StageArgs
 from sodbreak.web.api.schemas import (
+    AskSchema,
     BandSchema,
     CycleSchema,
     CycleSummarySchema,
@@ -25,11 +28,12 @@ from sodbreak.web.api.schemas import (
     ScorecardSchema,
     VerdictSchema,
 )
-from sodbreak.web.context import context
+from sodbreak.web.scope import scope
+from sodbreak.web.security import actor, requires
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.models.council import Verdict
-    from sodbreak.models.cycle import Cycle
+    from sodbreak.models.cycle import Continuation, Cycle
     from sodbreak.models.score import ProjectState
     from sodbreak.web.reader import MaturityBand
 
@@ -48,7 +52,7 @@ def _cycle(cycle_id: str) -> Cycle:
     :param cycle_id: The cycle id.
     :returns: The cycle.
     """
-    found = context().reader.cycle(cycle_id)
+    found = scope().reader.cycle(cycle_id)
     if found is None:
         abort(404, message=f"no cycle {cycle_id!r} is recorded")
     return found
@@ -57,6 +61,8 @@ def _cycle(cycle_id: str) -> Cycle:
 @blp.route("/project")
 class ProjectResource(MethodView):
     """Where the project stands."""
+
+    decorators = (requires(Role.WATCHER),)
 
     @blp.response(200, ProjectStateSchema)
     def get(self) -> ProjectState:
@@ -72,12 +78,14 @@ class ProjectResource(MethodView):
 
         :returns: The project state.
         """
-        return context().reader.project()
+        return scope().reader.project()
 
 
 @blp.route("/project/bands")
 class BandList(MethodView):
     """The project score, one maturity band at a time."""
+
+    decorators = (requires(Role.WATCHER),)
 
     @blp.response(200, BandSchema(many=True))
     def get(self) -> list[MaturityBand]:
@@ -88,13 +96,15 @@ class BandList(MethodView):
 
         :returns: One band per maturity value the library uses, lowest first.
         """
-        ctx = context()
+        ctx = scope()
         return ctx.reader.bands(ctx.registry)
 
 
 @blp.route("/cycles")
 class CycleList(MethodView):
     """List the recorded cycles."""
+
+    decorators = (requires(Role.WATCHER),)
 
     @blp.arguments(CycleListArgs, location="query")
     @blp.response(200, CycleSummarySchema(many=True))
@@ -107,12 +117,14 @@ class CycleList(MethodView):
         :param args: The query arguments.
         :returns: The cycles, newest first.
         """
-        return context().reader.cycles(status=args.get("status"), limit=args["limit"])
+        return scope().reader.cycles(status=args.get("status"), limit=args["limit"])
 
 
 @blp.route("/cycles/<cycle_id>")
 class CycleDetail(MethodView):
     """One cycle, with its stage records."""
+
+    decorators = (requires(Role.WATCHER),)
 
     @blp.response(200, CycleSchema)
     def get(self, cycle_id: str) -> Cycle:
@@ -124,9 +136,55 @@ class CycleDetail(MethodView):
         return _cycle(cycle_id)
 
 
+@blp.route("/cycles/<cycle_id>/asks")
+class CycleAsks(MethodView):
+    """Ask one cycle for something, or list what people asked it for."""
+
+    decorators = (requires(Role.ACTOR),)
+
+    @blp.response(200, AskSchema(many=True))
+    @blp.alt_response(404, description="No cycle carries that id.")
+    def get(self, cycle_id: str) -> list[Continuation]:
+        """List every ask made of one cycle, newest first.
+
+        :param cycle_id: The cycle id.
+        :returns: The asks.
+        """
+        ctx = scope()
+        if ctx.reader.cycle(cycle_id) is None:
+            abort(404, message=f"no cycle {cycle_id!r} is recorded")
+        return ctx.writer.said(cycle_id)
+
+    @blp.arguments(AskArgs, location="json")
+    @blp.response(202, AskSchema)
+    @blp.alt_response(404, description="No cycle carries that id.")
+    @blp.alt_response(409, description="An ask already waits on this cycle.")
+    def post(self, args: dict[str, Any], cycle_id: str) -> Continuation:
+        """Queue one ask on one cycle.
+
+        The request queues the ask and answers 202, because a worker runs it and a request
+        cannot wait minutes. The kind says what the worker does. See
+        :class:`~sodbreak.models.cycle.AskKind`. One cycle holds one waiting ask, so a second
+        one answers 409 until the first has run.
+
+        :param args: The request body.
+        :param cycle_id: The cycle id.
+        :returns: The queued ask.
+        """
+        ctx = scope()
+        if ctx.reader.cycle(cycle_id) is None:
+            abort(404, message=f"no cycle {cycle_id!r} is recorded")
+        try:
+            return ctx.writer.say(cycle_id, args["message"], by=actor(), kind=args["kind"])
+        except ContinuationError as exc:
+            abort(409, message=str(exc))
+
+
 @blp.route("/cycles/<cycle_id>/scorecard")
 class CycleScorecard(MethodView):
     """The scorecard of one scoring stage."""
+
+    decorators = (requires(Role.WATCHER),)
 
     @blp.arguments(StageArgs, location="query")
     @blp.response(200, ScorecardSchema)
@@ -138,7 +196,7 @@ class CycleScorecard(MethodView):
         :returns: The scorecard.
         """
         cycle = _cycle(cycle_id)
-        found = context().reader.scorecard(cycle, args["stage"])
+        found = scope().reader.scorecard(cycle, args["stage"])
         if found is None:
             abort(404, message=f"the {args['stage']} stage of {cycle_id!r} recorded no verdict")
         return found
@@ -147,6 +205,8 @@ class CycleScorecard(MethodView):
 @blp.route("/cycles/<cycle_id>/verdicts")
 class CycleVerdicts(MethodView):
     """Every verdict one scoring stage wrote."""
+
+    decorators = (requires(Role.WATCHER),)
 
     @blp.arguments(StageArgs, location="query")
     @blp.response(200, VerdictSchema(many=True))
@@ -157,12 +217,14 @@ class CycleVerdicts(MethodView):
         :param cycle_id: The cycle id.
         :returns: The verdicts, in target id order.
         """
-        return context().reader.verdicts(cycle_id, args["stage"])
+        return scope().reader.verdicts(cycle_id, args["stage"])
 
 
 @blp.route("/cycles/<cycle_id>/plan")
 class CyclePlan(MethodView):
     """The plan the meta council wrote."""
+
+    decorators = (requires(Role.WATCHER),)
 
     @blp.response(200, PlanSchema)
     def get(self, cycle_id: str) -> Any:
@@ -171,7 +233,7 @@ class CyclePlan(MethodView):
         :param cycle_id: The cycle id.
         :returns: The plan.
         """
-        found = context().reader.plan(cycle_id)
+        found = scope().reader.plan(cycle_id)
         if found is None:
             abort(404, message=f"the Plan stage of {cycle_id!r} recorded no plan")
         return found

@@ -473,7 +473,7 @@ label is a `cycle`, which is what every issue was before the kinds existed.
 | `ticket` | `sb:ticket` | One agent | One Jira issue per decision |
 | `report` | `sb:report` | One agent | One markdown report |
 
-{meth}`~sodbreak.worker.runner.Worker.run_item` is the one branch. A cycle calls the engine as
+{meth}`~sodbreak.worker.runner.ProjectWorker.run_item` is the one branch. A cycle calls the engine as
 it always did. The other three call a runner in {mod}`sodbreak.loop.errands`. Everything
 around the branch is shared on purpose: one lease, one heartbeat, one set of status
 transitions, and one `except` that fails the item. A second loop for errands would be the one
@@ -548,10 +548,21 @@ key would send a reader after a report that is not there yet.
 
 ## The worker
 
-The worker holds six jobs. It claims one issue, it runs the right thing for that issue, it
-reports the outcome back to the queue, it tells the issue what the run delivered, it runs the
-Act turns people ask for, and it runs the scores people ask for. Every collaborator arrives
-already built, so the loop holds no construction logic and no stage logic.
+One process serves every enabled project. `sodbreak worker` builds a fleet, and the fleet
+holds one project worker per project that names a Jira site and an epic, built from that
+project's own settings and its overlaid target registry. Each poll of the fleet visits the
+projects round robin, and the first project that claims a turn or an issue ends the poll.
+The fleet re-reads the catalog on a schedule, rebuilds a project whose configuration or
+secrets changed, and drops a disabled one, so an owner's edit reaches the next cycle with no
+restart. [Projects](projects.md#the-fleet) covers the fleet. The rest of this section covers
+one project worker.
+
+The project worker holds six jobs. It claims one issue, it runs the right thing for that
+issue, it reports the outcome back to the queue, it tells the issue what the run delivered,
+it runs the asks people make, and it runs the scores people ask for. Every collaborator
+arrives already built, so the loop holds no construction logic and no stage logic. Its
+queues are bound to its project: the status index is shared, and a turn or a score another
+project asked for is not this worker's to run.
 
 Ten behaviours are decisions rather than details.
 
@@ -560,10 +571,13 @@ Ten behaviours are decisions rather than details.
    stops a new issue, a requested turn, a requested score, and the groom together. A cycle
    already running is not in that branch at all, because the loop reaches a poll only after
    the last one returned. See [the queue switch](web.md#a-person-can-pause-the-queue).
-2. **A requested turn runs before a new issue.** A person who asked a cycle to fix something
-   is waiting, and a new issue is not. So each poll checks `ContinuationQueue` first and
-   takes an issue only when no turn is ready. A turn on a cycle another worker still runs
-   stays queued, because a turn and a cycle work in one worktree.
+2. **An ask runs before a new issue.** A person who asked a cycle for something is waiting,
+   and a new issue is not. So each poll checks `ContinuationQueue` first and takes an issue
+   only when no ask is ready. An ask on a cycle another worker still runs stays queued,
+   because a turn and a cycle work in one worktree. The worker dispatches on the ask's kind:
+   a turn or a pull request turn continues the Act conversation, a report, tickets, or ops
+   ask runs the matching errand over the issue, and a rebase moves the branch. See
+   [asks](asks.md).
 3. **A label decides what a claimed issue runs.** See
    [four kinds of work](#four-kinds-of-work). The lease, the heartbeat, and the status
    transitions cover every kind, because none of those depends on what the run did.
@@ -581,9 +595,10 @@ Ten behaviours are decisions rather than details.
 8. **A Jira that does not answer gets a few more tries.** See
    [a Jira outage](#a-jira-outage-does-not-end-the-worker).
 9. **A failed summary never fails a cycle.** A delivered cycle adds itself to the weekly
-   comment on its issue. That comment reports work that already shipped, so a model that
-   refuses, a Jira that rejects the edit, and a chart that does not render are each a
-   cosmetic loss. The worker catches all of them and returns the cycle result anyway. See
+   comment on its issue, and so do a failed cycle, a rejection, an ask, and a rebase, each as
+   its own row. That comment reports work that already happened, so a model that refuses, a
+   Jira that rejects the edit, and a chart that does not render are each a cosmetic loss. The
+   worker catches all of them and returns the result anyway. See
    [the weekly executive summary](jira.md#the-weekly-executive-summary).
 10. **The worker says whether it runs.** See
     [the worker heartbeat](#the-worker-heartbeat).
@@ -698,8 +713,9 @@ land in the pull request the cycle opened.
 $ sodbreak worker --once --max-cycles 1 --dry-run
 ```
 
-The worker needs a Jira site, so it refuses rather than polling nothing when `jira.url` is
-empty. `--once` stops on the first empty poll. `--max-cycles` and `--max-polls` bound a
+The worker needs a Jira site, so it refuses rather than polling nothing when no enabled
+project names one. The global `--project` flag pins it to one project. `--once` stops on the
+first empty poll. `--max-cycles` and `--max-polls` bound a
 first run. The worker refuses an approval request rather than deferring it, because nobody
 watches an unattended run.
 
@@ -714,9 +730,11 @@ watches an unattended run.
 | `CYCLE#<cycle id>` | `META` | the engine, on every stage boundary |
 | `CYCLE#<cycle id>` | `STAGE#<n>#<stage>` | the engine, appended |
 | `CYCLE#<cycle id>` | `VERDICT#<target id>` | the scoring stages |
-| `CYCLE#<cycle id>` | `CONTINUATION#<id>` | the web process, claimed by the worker |
+| `CYCLE#<cycle id>` | `CONTINUATION#<id>` | the web process or the command line, claimed by the worker |
+| `CYCLE#<cycle id>` | `STAGE#<n>#rebase` | the worker, for a rebase ask |
 | `CYCLE#<cycle id>` | `CONVERSATION#<id>` | the conversation store, on every Act run |
 | `WORK#<issue key>` | `META` | the queue |
 | `WORK#<issue key>` | `QUESTION#<id>` | the feedback channel |
+| `WORK#<issue key>` | `REJECTION#<cycle id>` | the web process or the command line, read by the next cycle |
 
 See [storage](storage.md) for the key design and the status index.

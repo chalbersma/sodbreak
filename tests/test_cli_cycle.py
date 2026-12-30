@@ -1396,3 +1396,58 @@ class TestReport:
         code, out, _ = run(capsys, "report", "--cycle", CYCLE_ID)
         assert code == EXIT_OK
         assert f"{TARGET_ID:<35}     2  fail     -" in out
+
+
+class TestAsk:
+    """``ask`` queues one typed ask for the worker, the way the cycle page does."""
+
+    def test_an_ask_is_queued_with_its_kind(
+        self, seeded: MemoryRecordStore, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from sodbreak.loop.continuations import ContinuationQueue
+        from sodbreak.models.cycle import AskKind
+
+        code, out, _ = run(
+            capsys, "ask", "--cycle", CYCLE_ID, "--kind", "report", "--message", "write it up"
+        )
+        assert code == EXIT_OK
+        assert "report ask" in out
+        found = ContinuationQueue(records=seeded).for_cycle(CYCLE_ID)
+        assert len(found) == 1
+        assert found[0].kind is AskKind.REPORT
+        assert found[0].asked_by.startswith("cli:")
+
+    def test_the_kind_defaults_to_a_turn(
+        self, seeded: MemoryRecordStore, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from sodbreak.loop.continuations import ContinuationQueue
+        from sodbreak.models.cycle import AskKind
+
+        run(capsys, "ask", "--cycle", CYCLE_ID, "--message", "fix it")
+        assert ContinuationQueue(records=seeded).for_cycle(CYCLE_ID)[0].kind is AskKind.TURN
+
+    def test_an_unknown_kind_is_refused_at_parse_time(self, no_config_file: Path) -> None:
+        with pytest.raises(SystemExit):
+            cycle_cmd.get_argparse().parse_args(["ask", "--cycle", "x", "--kind", "dance"])
+
+    def test_a_second_waiting_ask_is_one_line(
+        self, seeded: MemoryRecordStore, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        run(capsys, "ask", "--cycle", CYCLE_ID, "--message", "one")
+        code, _, err = run(capsys, "ask", "--cycle", CYCLE_ID, "--message", "two")
+        assert code == EXIT_USAGE
+        assert "already waits" in err
+
+    def test_an_unknown_cycle_is_one_line(
+        self, seeded: MemoryRecordStore, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, _, err = run(capsys, "ask", "--cycle", "cy-404", "--message", "x")
+        assert code == EXIT_USAGE
+        assert "no cycle" in err
+
+    def test_ask_without_a_message_is_refused(
+        self, no_config_file: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, _, err = run(capsys, "ask", "--cycle", CYCLE_ID)
+        assert code == EXIT_USAGE
+        assert "needs --message" in err

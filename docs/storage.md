@@ -24,24 +24,40 @@ every ballot of one council, with no join and no second call.
 
 | Partition key | Sort key | Holds |
 | --- | --- | --- |
-| `PROJECT#<id>` | `META` | The project, its maturity, and the queue switch |
+| `PROJECT#<id>` | `META` | The project state: its maturity and the queue switch |
+| `PROJECT#<id>` | `CONFIG` | The project configuration an owner edits, with its ACL and overrides |
+| `PROJECT#<id>` | `SECRET#<name>` | One encrypted project secret |
+| `PROJECT#<id>` | `TARGETDEF#<target_id>` | One target the project supplies or replaces |
 | `PROJECT#<id>` | `TARGET#<target_id>` | One target's state and last score |
 | `PROJECT#<id>` | `TICKET#<target_id>` | The Jira issue sodbreak drafted for that target |
 | `PROJECT#<id>` | `SCORE#<target_id>` | One council run a person asked for |
 | `CYCLE#<cycle_id>` | `META` | The cycle record |
-| `CYCLE#<cycle_id>` | `STAGE#<n>#<stage>` | One stage record |
+| `CYCLE#<cycle_id>` | `STAGE#<n>#<stage>` | One stage record, including the `rebase` an ask ran |
+| `CYCLE#<cycle_id>` | `CONTINUATION#<id>` | One ask a person made of the cycle |
 | `CYCLE#<cycle_id>` | `VERDICT#<target_id>` | One verdict |
 | `CYCLE#<cycle_id>` | `PLAN` | The plan the meta council wrote |
 | `COUNCIL#<id>` | `META` | One council run |
 | `COUNCIL#<id>` | `BALLOT#<round>#<member>` | One ballot |
 | `WORK#<issue_key>` | `META` | The Jira issue, its lease, and its branch |
 | `WORK#<issue_key>` | `QUESTION#<id>` | One question for a human |
-| `WORK#<issue_key>` | `SUMMARY#<iso_week>` | One week of delivered work, and its comment |
+| `WORK#<issue_key>` | `SUMMARY#<iso_week>` | One week of work, and its comment |
+| `WORK#<issue_key>` | `REJECTION#<cycle_id>` | A person sent one delivered cycle back, with a note |
+| `USER#<id>` | `META` | One user, with the admin flag and the pinned subject |
+| `USER#<id>` | `SESSION#<sid>` | One open session |
+| `USER#<id>` | `TOKEN#<jti>` | One API token's id, name, and expiry. Never its value |
 | `WORKER` | `WORKER#<worker_id>` | One worker's own heartbeat |
 
 One query over `PROJECT#<id>` therefore reads the project, every target state, every
 framework ticket, and every score still waiting, together. The target index page reads the
 whole ticket column that way.
+
+`CONFIG` is a sibling of `META`, not an extension of it. The engine writes `META` every
+cycle and the queue switch writes it too, and an owner's edit to the configuration must not
+race either. The status index lists every project with two queries, on `enabled` and
+`disabled`, and every user with two more, on `active` and `disabled`. Every work item, ask,
+question, and council run carries a `project_id` in its payload, because its key names no
+project, and the project bound reader drops a row whose project differs. See
+[projects](projects.md).
 
 A score request sits beside the target state it will overwrite, and the target id is the
 whole sort key suffix. So one target holds one request at a time, and a person who presses

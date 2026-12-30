@@ -83,6 +83,13 @@ class RecordKind(enum.StrEnum):
     SUMMARY = "summary"
     TICKET = "ticket"
     SCORE_REQUEST = "score_request"
+    PROJECT_CONFIG = "project_config"
+    SECRET = "secret"
+    TARGET_OVERRIDE = "target_override"
+    USER = "user"
+    SESSION = "session"
+    API_TOKEN = "api_token"
+    REJECTION = "rejection"
 
 
 class Record(BaseModel):

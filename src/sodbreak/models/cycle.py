@@ -27,6 +27,7 @@ __all__ = [
     "STAGE_ORDER",
     "TOKEN_LIMIT_SHARE",
     "ActUnverified",
+    "AskKind",
     "Continuation",
     "ContinuationStatus",
     "Cycle",
@@ -38,12 +39,18 @@ __all__ = [
 
 
 class Stage(enum.StrEnum):
-    """One of the four stages of a cycle."""
+    """One of the four stages of a cycle, or the one step a person asks for afterwards.
+
+    ``REBASE`` is not in :data:`STAGE_ORDER`. No cycle runs it on its own. A person asks a
+    finished cycle for it, and the worker records what happened as a stage record so the
+    cycle page shows it beside the four stages that ran.
+    """
 
     IMPROVE = "improve"
     PLAN = "plan"
     ACT = "act"
     OBSERVE = "observe"
+    REBASE = "rebase"
 
 
 #: The stages in the order they run. The engine walks this tuple.
@@ -101,6 +108,34 @@ class ContinuationStatus(enum.StrEnum):
     FAILED = "failed"
 
 
+class AskKind(enum.StrEnum):
+    """What a person asked one cycle for.
+
+    Every kind travels as one :class:`Continuation`, because every kind is a person asking a
+    worker to do one thing on one cycle and read the answer on the cycle page. The worker
+    dispatches on the kind. ``TURN`` runs one more Act turn in the saved conversation, and
+    it is what the ask meant before kinds existed. ``PR`` runs a turn framed to finish the
+    work and deliver a pull request. ``REPORT``, ``TICKETS``, and ``OPS`` run the three
+    errands over the cycle's issue, narrowed to what the person asked. ``REBASE`` rebases the
+    work branch onto the default branch and resolves what conflicts.
+    """
+
+    TURN = "turn"
+    PR = "pr"
+    REPORT = "report"
+    TICKETS = "tickets"
+    OPS = "ops"
+    REBASE = "rebase"
+
+    @property
+    def runs_an_errand(self) -> bool:
+        """Report whether the worker answers this ask with an errand rather than a turn.
+
+        :returns: True for a report, a tickets, and an ops ask.
+        """
+        return self in (AskKind.REPORT, AskKind.TICKETS, AskKind.OPS)
+
+
 class Continuation(BaseModel):
     """What a person told one cycle to do, and whether a worker has run it.
 
@@ -109,14 +144,40 @@ class Continuation(BaseModel):
     on its next poll, and the page polls until the status moves.
 
     :attr:`turn` records which turn the worker ran, so the page can link the transcript the
-    turn wrote. It stays at zero until a worker finishes the run.
+    turn wrote. It stays at zero until a worker finishes the run. An errand ask runs no
+    turn, and records what it delivered on :attr:`result_key`, :attr:`filed_issue_keys`,
+    and :attr:`result_text` instead.
     """
 
     id: str = Field(min_length=1)
     cycle_id: str = Field(min_length=1)
+    project_id: str = Field(
+        default="",
+        description=(
+            "The project the cycle belongs to, copied from the cycle so a worker filters the "
+            "waiting turns without a second read. Empty means an older record."
+        ),
+    )
+    kind: AskKind = Field(
+        default=AskKind.TURN,
+        description="What the person asked for. A record from before kinds existed is a turn.",
+    )
     message: str = Field(min_length=1, description="What the person told the Act run to do.")
+    result_key: str = Field(
+        default="", description="The blob key of the report a report ask wrote, when one did."
+    )
+    filed_issue_keys: list[str] = Field(
+        default_factory=list, description="The Jira issues a tickets ask filed."
+    )
+    result_text: str = Field(
+        default="", description="What an errand ask concluded, in the model's one sentence."
+    )
     status: ContinuationStatus = ContinuationStatus.QUEUED
     asked_by: str = Field(default="web", description="Who asked. It goes into the log line.")
+    claimed_by: str = Field(
+        default="",
+        description="The worker that claimed it. Empty until one does, so a page can say who.",
+    )
     turn: int = Field(default=0, ge=0, description="Which turn ran it. Zero means none yet.")
     error: str | None = Field(default=None, description="Why the turn failed, when it did.")
     created_at: datetime | None = None
@@ -286,6 +347,14 @@ class Cycle(BaseModel):
         description="This cycle threw the branch away, so every push it makes needs a lease.",
     )
     pull_request_url: str | None = None
+    rejected_at: datetime | None = Field(
+        default=None,
+        description=(
+            "When a person rejected what this cycle delivered. The next cycle on the issue "
+            "then starts from the default branch and reads the rejection note."
+        ),
+    )
+    rejected_by: str = Field(default="", description="Who rejected it.")
     created_at: datetime | None = None
     finished_at: datetime | None = None
 

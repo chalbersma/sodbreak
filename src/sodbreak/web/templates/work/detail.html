@@ -267,6 +267,58 @@
     </ul>
   </section>
 
+  {% if rejections %}
+  <section>
+    <h2>Rejected cycles</h2>
+    <p class="note">
+      A person sent these cycles back. Each note reached the planning council and the agent
+      of the cycle that followed, so a later run reads why the earlier one was wrong.
+    </p>
+    <table>
+      <thead>
+        <tr><th>When</th><th>Cycle</th><th>By</th><th>Note</th></tr>
+      </thead>
+      <tbody>
+        {% for rejection in rejections %}
+          <tr>
+            <td>{{ rejection.at }}</td>
+            <td><a href="{{ url_for('cycles.detail', cycle_id=rejection.cycle_id) }}">{{ rejection.cycle_id }}</a></td>
+            <td>{{ rejection.by }}</td>
+            <td>{{ rejection.note or '(no note)' }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+  {% endif %}
+
+  {% if item.status == 'done' and item.cycle_ids %}
+  <section>
+    <h2>Reject the delivered cycle</h2>
+    <p class="note">
+      The latest cycle delivered and its pull request is open. If what it delivered is wrong,
+      say so here. The issue returns to the queue, the next cycle starts from the default
+      branch and force pushes with a lease, and both the planning council and the agent read
+      your note before they start. sodbreak closes no pull request. The forced push replaces
+      its content.
+    </p>
+    <p class="note warn">
+      A rejection discards every commit on the branch. If you want no rerun at all, label the
+      issue <code>sb:wait</code> or pause the queue instead.
+    </p>
+    <form method="post" action="{{ url_for('work.reject', issue_key=item.key) }}">
+      {{ reject_form.hidden_tag() }}
+      <input type="hidden" name="cycle_id" value="{{ item.cycle_ids[-1] }}">
+      <p class="field">
+        {{ reject_form.note.label }}
+        {{ reject_form.note(rows=4) }}
+        <span class="meta">{{ reject_form.note.description }}</span>
+      </p>
+      {{ reject_form.reject(class="button") }}
+    </form>
+  </section>
+  {% endif %}
+
   <section>
     <h2>Questions</h2>
     {% include "questions/_table.html" %}

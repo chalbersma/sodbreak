@@ -150,6 +150,54 @@ def credential_helper(username: str) -> str:
 _FIELD_SEPARATOR = "\x1f"
 _RECORD_SEPARATOR = "\x1e"
 
+#: The ``git log`` format every commit read shares: sha, author name, subject, body, each
+#: behind a separator no message holds, and one record separator at the end.
+_COMMIT_TEMPLATE = (
+    f"%H{_FIELD_SEPARATOR}%an{_FIELD_SEPARATOR}%s{_FIELD_SEPARATOR}%b{_RECORD_SEPARATOR}"
+)
+
+
+#: The line starts git writes into a file it could not merge.
+_CONFLICT_MARKERS = ("<<<<<<< ", "=======", ">>>>>>> ")
+
+
+def _holds_conflict_markers(path: Path) -> bool:
+    """Report whether a file still carries the markers git wrote for a conflict.
+
+    :param path: The file.
+    :returns: True when any line starts with a marker. A missing or binary file reads as
+        clean, because git itself will refuse it on the continue.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError, UnicodeDecodeError:
+        return False
+    return any(line.startswith(_CONFLICT_MARKERS) for line in text.splitlines())
+
+
+def _parse_commits(output: str) -> list[Commit]:
+    """Turn the output of a ``git log`` in :data:`_COMMIT_TEMPLATE` into commits.
+
+    One trap sits in the parse. Python counts the separator characters as whitespace, so
+    any bare ``strip`` or ``rstrip`` eats a separator. A commit with no message body then
+    arrives short by a field, because the trailing separator went with the newline. So this
+    reads the record with ``partition``, which gives an empty string for an absent field
+    instead of raising.
+
+    :param output: What ``git log`` printed.
+    :returns: The commits, in the order git printed them.
+    """
+    found: list[Commit] = []
+    for record in output.split(_RECORD_SEPARATOR):
+        cleaned = record.strip("\n")
+        if _FIELD_SEPARATOR not in cleaned:
+            continue
+        sha, _, rest = cleaned.partition(_FIELD_SEPARATOR)
+        author, _, rest = rest.partition(_FIELD_SEPARATOR)
+        subject, _, body = rest.partition(_FIELD_SEPARATOR)
+        found.append(Commit(sha=sha, author=author, subject=subject, body=body.strip("\n")))
+    return found
+
 
 class GitError(ForgeError):
     """A git command failed.
@@ -169,6 +217,13 @@ class Commit(BaseModel):
     sha: str = Field(min_length=7)
     subject: str = ""
     body: str = ""
+    author: str = Field(
+        default="",
+        description=(
+            "Who wrote it, as git records the author name. A foreign commit a person "
+            "pushed by hand names that person, and the weekly summary says so."
+        ),
+    )
 
     def short_sha(self) -> str:
         """Return the abbreviated commit id.
@@ -789,13 +844,11 @@ class WorkspaceManager:
         :raises GitError: The branch holds no commit.
         :returns: The commit.
         """
-        template = f"%H{_FIELD_SEPARATOR}%s{_FIELD_SEPARATOR}%b"
-        output = run_git(["log", "-1", f"--format={template}"], cwd=workspace.path)
-        sha, _, rest = output.partition(_FIELD_SEPARATOR)
-        subject, _, body = rest.partition(_FIELD_SEPARATOR)
-        if not sha:  # pragma: no cover - git exits non-zero first, so run_git raises instead
+        output = run_git(["log", "-1", f"--format={_COMMIT_TEMPLATE}"], cwd=workspace.path)
+        found = _parse_commits(output)
+        if not found:  # pragma: no cover - git exits non-zero first, so run_git raises instead
             raise GitError(f"the branch {workspace.branch} holds no commit")
-        return Commit(sha=sha, subject=subject, body=body.strip("\n"))
+        return found[0]
 
     def _origin_sha(self, branch: str) -> str | None:
         """Read the commit origin held for one branch when the mirror last fetched.
@@ -862,20 +915,172 @@ class WorkspaceManager:
         :param workspace: The workspace to read.
         :returns: The commits, oldest first.
         """
-        template = f"%H{_FIELD_SEPARATOR}%s{_FIELD_SEPARATOR}%b{_RECORD_SEPARATOR}"
         output = run_git(
-            ["log", "--reverse", f"--format={template}", f"{self.base_ref()}..HEAD"],
+            ["log", "--reverse", f"--format={_COMMIT_TEMPLATE}", f"{self.base_ref()}..HEAD"],
             cwd=workspace.path,
         )
-        found: list[Commit] = []
-        for record in output.split(_RECORD_SEPARATOR):
-            cleaned = record.strip("\n")
-            if _FIELD_SEPARATOR not in cleaned:
-                continue
-            sha, _, rest = cleaned.partition(_FIELD_SEPARATOR)
-            subject, _, body = rest.partition(_FIELD_SEPARATOR)
-            found.append(Commit(sha=sha, subject=subject, body=body.strip("\n")))
-        return found
+        return _parse_commits(output)
+
+    # --- the rebase --------------------------------------------------------------------
+
+    def foreign_commits(self, workspace: Workspace) -> list[Commit]:
+        """List the commits origin holds on the work branch that the worktree lacks.
+
+        A person who cloned the repository, committed on the work branch, and pushed left
+        commits the worktree never saw. The mirror fetched them into
+        ``refs/remotes/origin/``, and this reads what sits there beyond the local tip. The
+        rebase ask reports each one by author, so the weekly summary can say a person's
+        own commit rode along.
+
+        Call :meth:`refresh` first, or this reads what the mirror held at its last fetch.
+
+        :param workspace: The workspace holding the branch.
+        :returns: The commits, oldest first. Empty when origin holds no such branch or
+            nothing beyond the worktree.
+        """
+        ref = f"refs/remotes/origin/{workspace.branch}"
+        if not self._ref_exists(ref):
+            return []
+        output = run_git(
+            ["log", "--reverse", f"--format={_COMMIT_TEMPLATE}", f"HEAD..{ref}"],
+            cwd=workspace.path,
+        )
+        return _parse_commits(output)
+
+    def fast_forward(self, workspace: Workspace) -> str | None:
+        """Move the work branch forward onto the commit origin holds, keeping local commits.
+
+        This differs from :meth:`refresh_branch` in one way that matters for a rebase. The
+        refresh resets hard, so a local commit origin lacks would be thrown away. This
+        merges fast forward only, so a worktree that holds a commit origin lacks refuses
+        rather than losing it. A rebase that found such a worktree has nothing safe to do,
+        and the refusal says so.
+
+        :param workspace: The workspace holding the branch.
+        :raises ProtectedBranchError: The branch is the default branch or misses the prefix.
+        :raises GitError: The worktree holds a commit origin lacks, so no fast forward
+            exists, or git refused.
+        :returns: The new short sha, or ``None`` when origin holds no such branch.
+        """
+        branch = guard_branch(workspace.branch, self.ref)
+        ref = f"refs/remotes/origin/{branch}"
+        if not self._ref_exists(ref):
+            return None
+        try:
+            run_git(["merge", "--ff-only", ref], cwd=workspace.path)
+        except GitError as exc:
+            raise GitError(
+                f"the worktree of {branch} holds a commit origin lacks, so it cannot fast "
+                f"forward onto what origin holds. Push or discard that commit first. {exc}"
+            ) from exc
+        sha = run_git(["rev-parse", "--short", "HEAD"], cwd=workspace.path)
+        LOGGER.info("the branch %s fast forwarded to %s, which is what origin holds", branch, sha)
+        return sha
+
+    def rebase_onto_base(self, workspace: Workspace) -> list[str]:
+        """Start rebasing the work branch onto the default branch.
+
+        A clean rebase finishes here. One that conflicts stops at the first conflicting
+        commit and returns the files in conflict, with the rebase left in progress for
+        :meth:`rebase_continue` or :meth:`rebase_abort` to finish. No editor opens, because
+        the rebase keeps every message as it is.
+
+        :param workspace: The workspace holding the branch.
+        :raises ProtectedBranchError: The branch is the default branch or misses the prefix.
+        :raises GitError: git refused for a reason other than a conflict.
+        :returns: The conflicted files, in name order. Empty means the rebase finished.
+        """
+        guard_branch(workspace.branch, self.ref)
+        self.ensure_mirror()
+        return self._rebase_step(workspace, ["rebase", self.base_ref()])
+
+    def conflicted_files(self, workspace: Workspace) -> list[str]:
+        """List the files a rebase in progress left in conflict.
+
+        :param workspace: The workspace holding the branch.
+        :returns: The paths, relative to the worktree, in name order.
+        """
+        output = run_git(["diff", "--name-only", "--diff-filter=U"], cwd=workspace.path)
+        return sorted(line for line in output.splitlines() if line.strip())
+
+    def rebase_in_progress(self, workspace: Workspace) -> bool:
+        """Report whether the worktree sits in the middle of a rebase.
+
+        :param workspace: The workspace holding the branch.
+        :returns: True while a rebase waits on a continue or an abort.
+        """
+        for name in ("rebase-merge", "rebase-apply"):
+            path = run_git(["rev-parse", "--git-path", name], cwd=workspace.path)
+            if (workspace.path / path).exists():
+                return True
+        return False
+
+    def rebase_continue(self, workspace: Workspace) -> list[str]:
+        """Stage every resolution and carry the rebase on to the next commit.
+
+        A conflict marker left in a file refuses the continue here, before anything is
+        staged. ``git add`` would otherwise take the marked file as resolved and the rebase
+        would commit the markers, which is the one outcome worse than an abandoned rebase.
+
+        :param workspace: The workspace holding the branch.
+        :raises GitError: A conflicted file still holds a marker, or git refused for a
+            reason other than a further conflict.
+        :returns: The files the next commit left in conflict. Empty means the rebase
+            finished.
+        """
+        marked = [
+            path
+            for path in self.conflicted_files(workspace)
+            if _holds_conflict_markers(workspace.path / path)
+        ]
+        if marked:
+            raise GitError(f"conflict markers remain in {', '.join(marked)}")
+        run_git(["add", "--all"], cwd=workspace.path)
+        return self._rebase_step(workspace, ["rebase", "--continue"])
+
+    def rebase_abort(self, workspace: Workspace) -> None:
+        """Abandon a rebase in progress and put the branch back where it was.
+
+        :param workspace: The workspace holding the branch.
+        :raises GitError: No rebase is in progress, or git refused.
+        """
+        run_git(["rebase", "--abort"], cwd=workspace.path)
+        LOGGER.info("the rebase of %s was abandoned, and the branch is as it was", workspace.branch)
+
+    def _rebase_step(self, workspace: Workspace, arguments: list[str]) -> list[str]:
+        """Run one rebase command and read what it left in conflict.
+
+        The identity and the hook path travel the way :meth:`commit` sends them, because a
+        rebase rewrites every commit and git needs a committer for each. The editor is
+        ``true``, so no message prompt can hang an unattended worker.
+
+        :param workspace: The workspace holding the branch.
+        :param arguments: The git arguments, starting with ``rebase``.
+        :raises GitError: git refused for a reason other than a conflict.
+        :returns: The conflicted files. Empty means the rebase finished.
+        """
+        command = [
+            "-c",
+            f"user.name={self.committer_name}",
+            "-c",
+            f"user.email={self.committer_email}",
+            "-c",
+            "core.hooksPath=/dev/null",
+            *arguments,
+        ]
+        try:
+            run_git(command, cwd=workspace.path, env={"GIT_EDITOR": "true"})
+        except GitError:
+            conflicts = self.conflicted_files(workspace)
+            if conflicts or self.rebase_in_progress(workspace):
+                LOGGER.info(
+                    "the rebase of %s stopped on %d conflicted file(s)",
+                    workspace.branch,
+                    len(conflicts),
+                )
+                return conflicts or ["(a commit stopped the rebase with no file in conflict)"]
+            raise
+        return []
 
     def diff(self, workspace: Workspace) -> str:
         """Return the change the work branch made, as a patch.

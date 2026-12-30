@@ -15,4 +15,8 @@ Submodules
    sodbreak.loop.budget
    sodbreak.loop.continuations
    sodbreak.loop.engine
+   sodbreak.loop.errands
+   sodbreak.loop.rebase
+   sodbreak.loop.rejections
+   sodbreak.loop.scoring_requests
    sodbreak.loop.stages

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import SecretStr
@@ -1173,3 +1174,145 @@ class TestBuildingFromSettings:
         manager = WorkspaceManager.from_settings(settings, token=SecretStr("passed-in"))
         assert manager.token is not None
         assert manager.token.get_secret_value() == "passed-in"
+
+
+@requires_git
+class TestTheRebase:
+    """The platform rebases, the agent only edits, and the push carries a lease."""
+
+    @staticmethod
+    def diverge(manager: WorkspaceManager, upstream: Path) -> Any:
+        """Put one commit on the work branch and move main past it, with no conflict.
+
+        :param manager: The workspace manager.
+        :param upstream: The stand-in forge.
+        :returns: The workspace.
+        """
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "feature.txt", "feature\n", "feat: add the feature")
+        manager.push(workspace)
+        commit_file(upstream, "README.md", "# upstream\n\nmore\n", "docs: more on main")
+        manager.refresh()
+        return workspace
+
+    def test_commits_carry_their_author(self, manager: WorkspaceManager) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "a.txt", "a\n", "feat: a")
+        assert manager.head(workspace).author == "sodbreak agent"
+        assert manager.commits(workspace)[0].author == "sodbreak agent"
+
+    def test_a_clean_rebase_moves_the_branch_onto_main(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        workspace = self.diverge(manager, upstream)
+        assert manager.rebase_onto_base(workspace) == []
+        assert not manager.rebase_in_progress(workspace)
+        parent = git("rev-parse", "HEAD~1", cwd=workspace.path)
+        assert parent == git("rev-parse", "refs/heads/main", cwd=upstream)
+        assert (workspace.path / "feature.txt").read_text(encoding="utf-8") == "feature\n"
+
+    def test_a_conflict_stops_with_the_files_named(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "README.md", "# branch\n", "feat: branch readme")
+        commit_file(upstream, "README.md", "# main\n", "docs: main readme")
+        manager.refresh()
+        assert manager.rebase_onto_base(workspace) == ["README.md"]
+        assert manager.rebase_in_progress(workspace)
+        assert manager.conflicted_files(workspace) == ["README.md"]
+        assert "<<<<<<<" in (workspace.path / "README.md").read_text(encoding="utf-8")
+
+    def test_a_resolution_continues_and_finishes(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "README.md", "# branch\n", "feat: branch readme")
+        commit_file(upstream, "README.md", "# main\n", "docs: main readme")
+        manager.refresh()
+        manager.rebase_onto_base(workspace)
+        (workspace.path / "README.md").write_text("# resolved\n", encoding="utf-8")
+        assert manager.rebase_continue(workspace) == []
+        assert not manager.rebase_in_progress(workspace)
+        assert manager.head(workspace).subject == "feat: branch readme"
+        assert (workspace.path / "README.md").read_text(encoding="utf-8") == "# resolved\n"
+
+    def test_a_marker_left_behind_refuses_the_continue(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """Git add would take the marked file as resolved and commit the markers."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "README.md", "# branch\n", "feat: branch readme")
+        commit_file(upstream, "README.md", "# main\n", "docs: main readme")
+        manager.refresh()
+        manager.rebase_onto_base(workspace)
+        with pytest.raises(GitError, match=r"conflict markers remain in README\.md"):
+            manager.rebase_continue(workspace)
+        assert manager.rebase_in_progress(workspace)
+
+    def test_an_abort_puts_the_branch_back(self, manager: WorkspaceManager, upstream: Path) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "README.md", "# branch\n", "feat: branch readme")
+        before = git("rev-parse", "HEAD", cwd=workspace.path)
+        commit_file(upstream, "README.md", "# main\n", "docs: main readme")
+        manager.refresh()
+        manager.rebase_onto_base(workspace)
+        manager.rebase_abort(workspace)
+        assert not manager.rebase_in_progress(workspace)
+        assert git("rev-parse", "HEAD", cwd=workspace.path) == before
+        assert (workspace.path / "README.md").read_text(encoding="utf-8") == "# branch\n"
+
+    def test_foreign_commits_name_what_a_person_pushed(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "a.txt", "a\n", "feat: a")
+        manager.push(workspace)
+        assert manager.foreign_commits(workspace) == []
+        push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        manager.refresh()
+        found = manager.foreign_commits(workspace)
+        assert [commit.subject for commit in found] == ["fix: by hand"]
+        assert found[0].author == "sodbreak test"
+
+    def test_no_origin_branch_means_no_foreign_commit(self, manager: WorkspaceManager) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        assert manager.foreign_commits(workspace) == []
+        assert manager.fast_forward(workspace) is None
+
+    def test_a_fast_forward_takes_the_pushed_commit(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "a.txt", "a\n", "feat: a")
+        manager.push(workspace)
+        sha = push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        manager.refresh()
+        assert manager.fast_forward(workspace) == sha
+        assert (workspace.path / "fix.txt").exists()
+
+    def test_a_diverged_worktree_refuses_the_fast_forward(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """A local commit origin lacks has no safe fate, so nothing moves."""
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "a.txt", "a\n", "feat: a")
+        manager.push(workspace)
+        commit_file_in(workspace.path, "b.txt", "b\n", "feat: b, unpushed")
+        push_to_origin(upstream, "sodbreak/sod-1", "fix.txt", "by hand\n", "fix: by hand")
+        manager.refresh()
+        before = git("rev-parse", "HEAD", cwd=workspace.path)
+        with pytest.raises(GitError, match=r"cannot fast forward"):
+            manager.fast_forward(workspace)
+        assert git("rev-parse", "HEAD", cwd=workspace.path) == before
+
+    def test_the_rebased_branch_pushes_with_a_lease(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        workspace = self.diverge(manager, upstream)
+        manager.rebase_onto_base(workspace)
+        with pytest.raises(GitError):
+            manager.push(workspace)
+        assert manager.push(workspace, force=True) == "sodbreak/sod-1"
+        parent = git("rev-parse", "refs/heads/sodbreak/sod-1~1", cwd=upstream)
+        assert parent == git("rev-parse", "refs/heads/main", cwd=upstream)

@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     EnvSettingsSource,
@@ -43,6 +43,8 @@ from pydantic_settings import (
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from collections.abc import Iterator, Mapping
 
+    from sodbreak.models.project import ProjectConfig
+
 # autodoc documents the names listed here and nothing else. Without the list it would also
 # document every imported name, such as pydantic's Field, and then try to resolve that
 # library's own forward references. That fails and raises a warning, which fails the docs
@@ -51,17 +53,21 @@ __all__ = [
     "DEFAULT_CONFIG_PATHS",
     "DEFAULT_TIMEZONE",
     "ISSUE_KEY_PATTERN",
+    "PROJECT_SECRET_FIELDS",
     "SECRET_FIELD_NAMES",
     "ActSettings",
     "Aggregator",
+    "AuthSettings",
     "BudgetSettings",
     "CouncilShape",
     "ElectionStrategy",
+    "ExternalIssuer",
     "ForgeSettings",
     "GoldenSettings",
     "JiraSettings",
     "LoggingSettings",
     "PermissionsMode",
+    "ProjectRules",
     "ProjectSettings",
     "ProviderKind",
     "ProviderSettings",
@@ -104,8 +110,22 @@ SECRET_FIELD_NAMES: frozenset[str] = frozenset(
         "github_token",
         "bitbucket_token",
         "web_secret_key",
+        "oidc_client_secret",
+        "api_token_key",
+        "secrets_key",
     }
 )
+
+#: The project secret names that replace a global credential, mapped to the field each one
+#: fills. :meth:`Settings.for_project` reads a project's secret store through this table, so
+#: a project with its own ``JIRA_TOKEN`` reaches its own Jira site and every other project
+#: keeps the one the environment supplies.
+PROJECT_SECRET_FIELDS: dict[str, str] = {
+    "JIRA_USER": "jira_user",
+    "JIRA_TOKEN": "jira_token",
+    "GITHUB_TOKEN": "github_token",
+    "BITBUCKET_TOKEN": "bitbucket_token",
+}
 
 
 class Aggregator(enum.StrEnum):
@@ -166,8 +186,8 @@ class ProviderKind(enum.StrEnum):
     OPENAI_COMPATIBLE = "openai-compatible"
 
 
-class ProjectSettings(BaseModel):
-    """The project under development, and the rule that raises its maturity.
+class ProjectRules(BaseModel):
+    """The maturity a project holds, and the rule that raises it.
 
     A target becomes active when its ``maturity`` value is at or below
     :attr:`maturity`. So a project at maturity 1 scores against a handful of targets,
@@ -175,9 +195,12 @@ class ProjectSettings(BaseModel):
 
     The promotion rule is a quorum with hysteresis, not a unanimity requirement. A
     unanimity requirement lets one hard target freeze the project forever.
+
+    This carries no id. :class:`ProjectSettings` adds one for the TOML file, and
+    :class:`~sodbreak.models.project.ProjectConfig` holds these rules beside its own id for
+    every project the store knows.
     """
 
-    id: str = "sodbreak"
     maturity: int = Field(default=1, ge=1, le=10)
     pass_level: int = Field(
         default=4,
@@ -210,6 +233,17 @@ class ProjectSettings(BaseModel):
         ge=1,
         description="Consecutive cycles below the quorum that raise a demotion proposal.",
     )
+
+
+class ProjectSettings(ProjectRules):
+    """The project the TOML file describes.
+
+    On a fresh store this seeds the first project record. After that the record is the
+    truth, and a change here reaches nothing until ``sodbreak project seed`` or a new store
+    reads it. See :mod:`sodbreak.projects.catalog`.
+    """
+
+    id: str = "sodbreak"
 
 
 class CouncilShape(BaseModel):
@@ -491,12 +525,23 @@ class WorkerSettings(BaseModel):
 
     An empty list restores the behaviour this setting replaced, where one read timeout ended
     the worker. A value of ``0.0`` retries at once, which only a test wants.
+
+    :attr:`catalog_refresh_polls` is how often the fleet re-reads the project catalog. One
+    worker serves every enabled project, and an owner enables, disables, or reconfigures a
+    project from a page. The fleet notices on the next refresh, so a new project waits at
+    most this many polls before its first claim. Every poll costs one status index query,
+    which is why the default is ten rather than one.
     """
 
     poll_seconds: float = Field(
         default=30.0,
         gt=0.0,
         description="How long to wait after a poll that claimed nothing.",
+    )
+    catalog_refresh_polls: int = Field(
+        default=10,
+        ge=1,
+        description="Re-read the project catalog every this many polls.",
     )
     jira_backoff_seconds: list[float] = Field(
         default_factory=lambda: [30.0, 30.0, 90.0, 200.0],
@@ -670,6 +715,16 @@ class BudgetSettings(BaseModel):
     )
     repair_request_limit: int = Field(default=40, gt=0)
     repair_tool_calls_limit: int = Field(default=60, gt=0)
+    rebase_run_usd: float = Field(
+        default=2.0,
+        ge=0.0,
+        description=(
+            "Dollars one rebase ask may spend resolving conflicts. 0.0 lets a clean rebase "
+            "through and aborts one that conflicts rather than asking a model."
+        ),
+    )
+    rebase_request_limit: int = Field(default=40, gt=0)
+    rebase_tool_calls_limit: int = Field(default=80, gt=0)
     summary_run_usd: float = Field(
         default=0.10,
         ge=0.0,
@@ -733,6 +788,195 @@ class WebSettings(BaseModel):
             "is right for the same origin default and wrong for a CDN."
         ),
     )
+    secure_cookies: bool | None = Field(
+        default=None,
+        description=(
+            "Mark the session cookie Secure, so a browser sends it over HTTPS alone. None "
+            "derives it: on when a real login is configured, off for a dev shell on plain "
+            "HTTP, where a Secure cookie never arrives and every form then fails."
+        ),
+    )
+
+    def cookies_are_secure(self, login_enabled: bool) -> bool:
+        """Report whether the session cookie carries the ``Secure`` flag.
+
+        :param login_enabled: Whether an identity provider is configured.
+        :returns: The configured value, or ``login_enabled`` when none is set.
+        """
+        if self.secure_cookies is not None:
+            return self.secure_cookies
+        return login_enabled
+
+
+class ExternalIssuer(BaseModel):
+    """One OIDC issuer whose tokens the API accepts beside sodbreak's own.
+
+    A GitHub Actions run or a Bitbucket pipeline can mint an OIDC token that names the
+    repository, the branch, and the workflow in its claims. This entry says which issuer to
+    trust, which audience the token has to name, which further claims it has to carry, and
+    which service principal it acts as.
+
+    :attr:`required_claims` maps a claim name to one value or to a list of accepted values. A
+    token claim that is itself a list matches when the two share a value. Every entry has to
+    match, so ``{"repository": "org/repo", "ref": "refs/heads/main"}`` admits a run from one
+    branch of one repository and nothing else.
+
+    The issuer and the audience are both checked before the required claims. An entry with
+    no audience accepts any audience, which is right only when the issuer's tokens are
+    scoped some other way.
+    """
+
+    issuer: str = Field(
+        min_length=1, description="The iss claim, which is also the discovery base."
+    )
+    audience: str = Field(default="", description="The aud the token must carry. Empty skips it.")
+    required_claims: dict[str, str | list[str]] = Field(
+        default_factory=dict,
+        description="Claims the token must carry, each with one value or a list of values.",
+    )
+    user_id: str = Field(
+        min_length=1,
+        description="The service principal a matching token acts as, such as svc:ci.",
+    )
+
+    @field_validator("issuer")
+    @classmethod
+    def _issuer_is_https(cls, value: str) -> str:
+        """Refuse an issuer that is not an HTTPS URL.
+
+        Discovery reads ``<issuer>/.well-known/openid-configuration``, and a key set fetched
+        over plain HTTP is a key set anyone on the path chose.
+
+        :param value: The configured issuer.
+        :raises ValueError: The value does not start with ``https://``.
+        :returns: The issuer with no trailing slash.
+        """
+        stripped = value.strip().rstrip("/")
+        if not stripped.startswith("https://"):
+            raise ValueError(f"an external issuer must be an https URL, got {value!r}")
+        return stripped
+
+    @field_validator("user_id")
+    @classmethod
+    def _one_spelling(cls, value: str) -> str:
+        """Normalize the principal id the way the user store does.
+
+        :param value: The configured id.
+        :returns: The normalized id.
+        """
+        from sodbreak.models.auth import normalize_user_id
+
+        return normalize_user_id(value)
+
+
+class AuthSettings(BaseModel):
+    """Who may log in, how long a session lasts, and which tokens the API accepts.
+
+    :attr:`issuer` is the OIDC provider that owns the password, the second factor, and the
+    lockout. sodbreak owns the session alone. An empty issuer means no login page works, and
+    the web gate then answers every page request with a refusal, unless :attr:`dev_user` is
+    set.
+
+    :attr:`dev_user` signs every page request in as that user, as a platform admin, with no
+    provider. ``make dev`` and the test suite use it. It refuses to coexist with an issuer,
+    so a deployment cannot carry both by accident.
+
+    :attr:`admins` lists the email addresses that become platform admins on their first
+    login. That is how the first admin exists on a fresh store. ``sodbreak user grant`` is the
+    other way.
+
+    :attr:`issuers` is keyed by a name the operator chose, exactly like ``providers``. So its
+    environment variables need the double underscore, such as
+    ``SODBREAK_AUTH__ISSUERS__GITHUB__AUDIENCE``.
+
+    The two credentials sit on :class:`Settings` itself, as ``oidc_client_secret`` and
+    ``api_token_key``, so :class:`SecretDeniedTomlSource` keeps them out of a file.
+    """
+
+    issuer: str = Field(default="", description="The OIDC issuer URL. Empty turns login off.")
+    client_id: str = ""
+    scopes: list[str] = Field(default_factory=lambda: ["openid", "email", "profile"])
+    admins: list[str] = Field(
+        default_factory=list,
+        description="Email addresses that become platform admins on first login.",
+    )
+    session_hours: int = Field(default=12, ge=1, le=24 * 30)
+    token_max_days: int = Field(
+        default=90,
+        ge=1,
+        description="The longest life an API token may be minted with.",
+    )
+    dev_user: str = Field(
+        default="",
+        description="Sign every page request in as this admin, with no provider. Dev only.",
+    )
+    issuers: dict[str, ExternalIssuer] = Field(
+        default_factory=dict,
+        description="External OIDC issuers whose tokens the API accepts.",
+    )
+
+    @field_validator("issuer")
+    @classmethod
+    def _issuer_is_https_or_empty(cls, value: str) -> str:
+        """Refuse a provider that is not an HTTPS URL.
+
+        :param value: The configured issuer.
+        :raises ValueError: The value is set and does not start with ``https://``.
+        :returns: The issuer with no trailing slash, or an empty string.
+        """
+        stripped = value.strip().rstrip("/")
+        if stripped and not stripped.startswith("https://"):
+            raise ValueError(f"auth.issuer must be an https URL, got {value!r}")
+        return stripped
+
+    @field_validator("admins")
+    @classmethod
+    def _admins_are_user_ids(cls, value: list[str]) -> list[str]:
+        """Normalize every admin address, so a login matches it whatever the case.
+
+        :param value: The configured addresses.
+        :returns: The normalized, de-duplicated list.
+        """
+        from sodbreak.models.auth import normalize_user_id
+
+        return sorted({normalize_user_id(address) for address in value})
+
+    @field_validator("dev_user")
+    @classmethod
+    def _dev_user_is_a_user_id(cls, value: str) -> str:
+        """Normalize the dev user, or leave it empty.
+
+        :param value: The configured id.
+        :returns: The normalized id, or an empty string.
+        """
+        from sodbreak.models.auth import normalize_user_id
+
+        return normalize_user_id(value) if value.strip() else ""
+
+    @model_validator(mode="after")
+    def _one_identity_source(self) -> AuthSettings:
+        """Refuse a dev user beside a real provider.
+
+        The dev user bypasses the provider. A deployment that set both would carry a door
+        that needs no key, and nothing on a page would say so.
+
+        :raises ValueError: Both are set.
+        :returns: The unchanged settings.
+        """
+        if self.dev_user and self.issuer:
+            raise ValueError(
+                "auth.dev_user and auth.issuer cannot both be set. The dev user signs every "
+                "request in with no provider, so it belongs to a development shell alone"
+            )
+        return self
+
+    @property
+    def enabled(self) -> bool:
+        """Report whether a login through a provider can work.
+
+        :returns: True when an issuer and a client id are both set.
+        """
+        return bool(self.issuer and self.client_id)
 
 
 class ForgeSettings(BaseModel):
@@ -829,12 +1073,31 @@ class ProviderSettings(BaseModel):
         match the entry key. Required for an ``openai-compatible`` entry.
     :ivar api_key_var: The variable that holds the credential. Empty means the backend needs
         none, which a self hosted server usually does not.
+    :ivar credentials: How a backend with no key signs its requests. Only ``bedrock`` reads
+        it, and the one value is ``chain``, which opts into the boto3 credential chain.
+        Bedrock is off until either this says ``chain`` or ``AWS_BEARER_TOKEN_BEDROCK`` holds
+        a token, because a local stack exports throwaway AWS keys for its own DynamoDB and
+        the chain would otherwise pick those up and call Bedrock reachable.
     """
 
     kind: ProviderKind = ProviderKind.BUILT_IN
     base_url: str = ""
     model: str = ""
     api_key_var: str = ""
+    credentials: str = ""
+
+    @field_validator("credentials")
+    @classmethod
+    def _credentials_is_a_known_word(cls, value: str) -> str:
+        """Refuse anything but the one opt-in word.
+
+        :param value: The configured value.
+        :raises ValueError: The value is neither empty nor ``chain``.
+        :returns: The unchanged value.
+        """
+        if value not in ("", "chain"):
+            raise ValueError(f"credentials takes chain or nothing, not {value!r}")
+        return value
 
     @model_validator(mode="after")
     def _custom_entry_is_complete(self) -> ProviderSettings:
@@ -1053,6 +1316,7 @@ class Settings(BaseSettings):
     budget: BudgetSettings = Field(default_factory=BudgetSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     web: WebSettings = Field(default_factory=WebSettings)
+    auth: AuthSettings = Field(default_factory=AuthSettings)
     logs: LoggingSettings = Field(default_factory=LoggingSettings)
     golden: GoldenSettings = Field(default_factory=GoldenSettings)
 
@@ -1068,6 +1332,19 @@ class Settings(BaseSettings):
     github_token: SecretStr | None = None
     bitbucket_token: SecretStr | None = None
     web_secret_key: SecretStr | None = None
+    # The OIDC client secret, for the login code exchange.
+    oidc_client_secret: SecretStr | None = None
+    # Signs the API tokens sodbreak mints. Unset falls back to web_secret_key.
+    api_token_key: SecretStr | None = None
+    # Encrypts the per project secret store. One Fernet key, or several joined by a comma
+    # with the newest first, which is how a rotation works. Unset refuses every secret write.
+    secrets_key: SecretStr | None = None
+    # The project secrets marked for the Act sandbox, by name. A private attribute rather
+    # than a field, so no file, no variable, and no dump ever carries it. Only `for_project`
+    # fills it, from the project's secret store, through `with_sandbox`. Each value reaches
+    # the container as an environment variable and every record the run writes is redacted
+    # against it.
+    _sandbox_env: dict[str, SecretStr] = PrivateAttr(default_factory=dict)
 
     @classmethod
     def settings_customise_sources(
@@ -1142,6 +1419,85 @@ class Settings(BaseSettings):
         :returns: A JSON ready dictionary holding no credential.
         """
         return self.model_dump(mode="json")
+
+    def token_signing_key(self) -> str | None:
+        """Return the key that signs an API token.
+
+        ``api_token_key`` wins when set. The web secret key stands in otherwise, so a
+        deployment that set one key still mints tokens. ``None`` means neither is set, and
+        the API then accepts no minted token.
+
+        :returns: The key, or ``None``.
+        """
+        for candidate in (self.api_token_key, self.web_secret_key):
+            if candidate is not None and candidate.get_secret_value():
+                return candidate.get_secret_value()
+        return None
+
+    def sandbox_values(self) -> dict[str, str]:
+        """Reveal the secrets marked for the Act sandbox.
+
+        Two callers read this, and nothing else should. :func:`sodbreak.act.harness
+        .sandbox_capability` hands each value to the container as an environment variable,
+        and :class:`sodbreak.act.redaction.Redactor` learns what to strip from every record.
+
+        :returns: The values, by secret name. Empty for a process that runs no project.
+        """
+        return {name: value.get_secret_value() for name, value in self._sandbox_env.items()}
+
+    def with_sandbox(self, values: Mapping[str, str]) -> Settings:
+        """Return a copy of these settings that hands the given secrets to the sandbox.
+
+        This is the one way the sandbox secrets are set. :meth:`for_project` calls it with
+        what the project's owner marked, and a test calls it directly.
+
+        :param values: The secrets, by name. An empty value is dropped.
+        :returns: A copy carrying the values. The original is unchanged.
+        """
+        copy = self.model_copy()
+        copy._sandbox_env = {name: SecretStr(value) for name, value in values.items() if value}
+        return copy
+
+    def for_project(
+        self,
+        config: ProjectConfig,
+        secrets: Mapping[str, str] | None = None,
+        *,
+        sandbox: Mapping[str, str] | None = None,
+    ) -> Settings:
+        """Return a copy of these settings that describes one project.
+
+        Every consumer below the worker takes a :class:`Settings` and reads ``project``,
+        ``jira``, ``forge``, ``models``, and ``budget`` from it. So a project record becomes
+        a settings object, and the engine, the stages, the groom, the feedback channel, and
+        the budget all run unchanged against it.
+
+        Four things change. The three project tables come from the record. The model and
+        budget overlays lay over the global tables, key by key. A credential the project's
+        secret store holds under one of the names in :data:`PROJECT_SECRET_FIELDS` replaces
+        the one the environment supplied, and every other secret stays. And the secrets the
+        owner marked for the sandbox travel on the result, through :meth:`with_sandbox`,
+        which is the only way they are ever set.
+
+        Validation runs again on the result, so an epic from the wrong project fails here
+        the same way it fails at startup.
+
+        :param config: The project record.
+        :param secrets: The project's decrypted secrets, by name. ``None`` means none.
+        :param sandbox: The subset of those the Act sandbox may see, by name. ``None`` means
+            none, and a cycle then runs with no project value in its container.
+        :returns: A new settings object.
+        """
+        data = self.model_dump()
+        data["project"] = {"id": config.id, **config.rules.model_dump()}
+        data["jira"] = config.jira.model_dump()
+        data["forge"] = config.forge.model_dump()
+        data["models"] = {**self.models, **config.models}
+        data["budget"] = {**self.budget.model_dump(), **config.budget}
+        for name, field in PROJECT_SECRET_FIELDS.items():
+            if secrets and secrets.get(name):
+                data[field] = SecretStr(secrets[name])
+        return Settings(**data).with_sandbox(sandbox or {})
 
 
 def default_config_paths() -> tuple[Path, ...]:

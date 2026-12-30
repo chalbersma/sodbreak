@@ -1,0 +1,304 @@
+{#
+  The project settings page. Every section is one form, and every form posts to its own
+  route, so a refused value comes back as one sentence beside the thing it refused.
+
+  No secret value renders here. The secrets table shows names, kinds, and notes.
+#}
+{% extends "base.html" %}
+{% block title %}Project settings{% endblock %}
+{% block heading %}{{ config.title() }}: settings{% endblock %}
+
+{% macro field(f, size=40) %}
+  <p class="field">
+    {{ f.label }} {{ f(size=size) if f.type in ('StringField', 'PasswordField') else f() }}
+    {% if f.description %}<span class="meta">{{ f.description }}</span>{% endif %}
+    {% for error in f.errors %}<span class="meta warn">{{ error }}</span>{% endfor %}
+  </p>
+{% endmacro %}
+
+{% block content %}
+  <p class="lead">
+    What this project is, who may touch it, and what it overrides. Every change here reaches
+    the next request and the worker's next poll, with no restart.
+  </p>
+
+  <h2>The worker queue</h2>
+  <div class="card">
+    <dl class="pairs">
+      <dt>worker</dt>
+      <dd>
+        <span class="tag {{ worker_fleet.tone }}">{{ worker_fleet.label }}</span>
+        {{ worker_fleet.detail }}
+      </dd>
+    </dl>
+    {% if queue is none %}
+      <p class="warn">The record store did not answer, so this page cannot read the queue switch.</p>
+    {% elif queue.queue_paused %}
+      <p>
+        <strong>The queue is paused.</strong> No worker claims a new issue, a requested Act
+        turn, a requested score, or a framework groom for this project.
+        {% if queue.paused_by %}Paused by {{ queue.paused_by }}.{% endif %}
+      </p>
+      <form method="post" action="{{ url_for('dashboard.pause') }}">
+        {{ pause_form.hidden_tag() }}
+        {{ pause_form.resume(class="button primary") }}
+      </form>
+    {% else %}
+      <p class="note">Work is running. Pausing holds every new pickup and stops no running cycle.</p>
+      <form method="post" action="{{ url_for('dashboard.pause') }}">
+        {{ pause_form.hidden_tag() }}
+        {{ pause_form.pause(class="button") }}
+      </form>
+    {% endif %}
+  </div>
+
+  <h2>The project</h2>
+  <div class="card">
+    <dl class="pairs">
+      <dt>id</dt><dd>{{ config.id }}</dd>
+      <dt>enabled</dt><dd>{{ 'yes' if config.enabled else 'no' }}</dd>
+      <dt>can run</dt><dd>{{ 'yes, a worker polls it' if config.can_run() else 'no, it needs a Jira site and an epic' }}</dd>
+      <dt>created</dt><dd>{{ config.created_by }}{% if config.created_at %} at {{ config.created_at.strftime('%Y-%m-%d %H:%M UTC') }}{% endif %}</dd>
+      <dt>last change</dt><dd>{{ config.updated_by }}{% if config.updated_at %} at {{ config.updated_at.strftime('%Y-%m-%d %H:%M UTC') }}{% endif %}</dd>
+    </dl>
+    <form method="post" action="{{ url_for('project_settings.save_project') }}">
+      {{ project_form.hidden_tag() }}
+      {{ field(project_form.name) }}
+      <h3>Jira</h3>
+      {{ field(project_form.jira_url) }}
+      {{ field(project_form.jira_project_key, 12) }}
+      {{ field(project_form.jira_epic, 12) }}
+      {{ field(project_form.jira_framework_type, 20) }}
+      {{ field(project_form.jira_cloud) }}
+      <h3>Repository</h3>
+      {{ field(project_form.forge_kind) }}
+      {{ field(project_form.forge_base_url) }}
+      {{ field(project_form.forge_org, 24) }}
+      {{ field(project_form.forge_repo, 24) }}
+      {{ field(project_form.forge_repo_url) }}
+      {{ field(project_form.forge_default_branch, 16) }}
+      {{ field(project_form.forge_branch_prefix, 16) }}
+      <h3>The maturity rule</h3>
+      <p class="note">The maturity itself moves on the targets page and through the promotion rule.</p>
+      {{ field(project_form.pass_level) }}
+      {{ field(project_form.promote_quorum, 6) }}
+      {{ field(project_form.promote_cycles) }}
+      {{ field(project_form.promote_blocking_fail) }}
+      {{ field(project_form.promote_confirm) }}
+      {{ field(project_form.demote_cycles) }}
+      {{ project_form.save(class="button primary") }}
+    </form>
+  </div>
+
+  <h2>Members</h2>
+  <div class="card">
+    <p class="note">
+      A watcher reads. An actor runs things: a requeue, an ask, a score, an answer. An owner
+      configures the project as well. A platform admin needs no entry here.
+    </p>
+    <table>
+      <thead><tr><th>User</th><th>Role</th><th></th></tr></thead>
+      <tbody>
+        {% for user_id, role in members %}
+          <tr>
+            <td>{{ user_id }}</td>
+            <td>{{ role }}</td>
+            <td>
+              <form method="post" action="{{ url_for('project_settings.revoke') }}">
+                {{ revoke_form.hidden_tag() }}
+                <input type="hidden" name="user_id" value="{{ user_id }}">
+                {{ revoke_form.revoke(class="button") }}
+              </form>
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="3">Nobody holds a role here yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <form method="post" action="{{ url_for('project_settings.grant') }}">
+      {{ member_form.hidden_tag() }}
+      {{ field(member_form.user_id) }}
+      {{ field(member_form.role) }}
+      {{ member_form.grant(class="button primary") }}
+    </form>
+  </div>
+
+  <h2>Targets</h2>
+  <div class="card">
+    <p class="note">
+      The shipped library applies unless a row below says otherwise. Paste a target file to
+      replace a shipped target or add one of your own. Turn a shipped target off to leave it
+      out of every council.
+    </p>
+    <table>
+      <thead><tr><th>Target</th><th>Maturity</th><th>Source</th><th>State</th><th></th></tr></thead>
+      <tbody>
+        {% for target in shipped %}
+          <tr class="{{ 'inactive' if target.id in disabled_targets }}">
+            <td>{{ target.id }}</td>
+            <td>{{ target.maturity }}</td>
+            <td>{{ 'this project' if target.id in overrides else 'shipped' }}</td>
+            <td>{{ 'off' if target.id in disabled_targets else 'on' }}</td>
+            <td>
+              <form class="inline" method="post" action="{{ url_for('project_settings.disable_target') }}">
+                {{ target_id_form.hidden_tag() }}
+                <input type="hidden" name="target_id" value="{{ target.id }}">
+                <button class="button" type="submit" name="apply" value="1">{{ 'Turn on' if target.id in disabled_targets else 'Turn off' }}</button>
+              </form>
+              {% if target.id in overrides %}
+                <form class="inline" method="post" action="{{ url_for('project_settings.remove_target') }}">
+                  {{ target_id_form.hidden_tag() }}
+                  <input type="hidden" name="target_id" value="{{ target.id }}">
+                  <button class="button" type="submit" name="apply" value="1">Use the shipped file</button>
+                </form>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        {% for target_id, override in overrides.items() %}
+          {% if target_id not in shipped | map(attribute='id') | list %}
+            <tr>
+              <td>{{ target_id }}</td>
+              <td></td>
+              <td>this project</td>
+              <td>{{ 'off' if target_id in disabled_targets else 'on' }}</td>
+              <td>
+                <form class="inline" method="post" action="{{ url_for('project_settings.remove_target') }}">
+                  {{ target_id_form.hidden_tag() }}
+                  <input type="hidden" name="target_id" value="{{ target_id }}">
+                  <button class="button" type="submit" name="apply" value="1">Remove</button>
+                </form>
+              </td>
+            </tr>
+          {% endif %}
+        {% endfor %}
+      </tbody>
+    </table>
+    <form method="post" action="{{ url_for('project_settings.save_target') }}">
+      {{ target_form.hidden_tag() }}
+      <p class="field">
+        {{ target_form.source.label }}
+        {{ target_form.source(rows=14, cols=80) }}
+        <span class="meta">{{ target_form.source.description }}</span>
+      </p>
+      {{ target_form.save(class="button primary") }}
+    </form>
+  </div>
+
+  <h2>Models</h2>
+  <div class="card">
+    <p class="note">
+      The global <code>[models]</code> table applies unless a row below names the role. A
+      model key the provider needs can come from this project's secrets.
+    </p>
+    <table>
+      <thead><tr><th>Role</th><th>Model here</th><th>Global model</th><th></th></tr></thead>
+      <tbody>
+        {% for role, model in models %}
+          <tr>
+            <td>{{ role }}</td>
+            <td><code>{{ model }}</code></td>
+            <td><code>{{ dict(global_models).get(role, '') }}</code></td>
+            <td>
+              <form method="post" action="{{ url_for('project_settings.remove_model') }}">
+                {{ remove_form.hidden_tag() }}
+                <input type="hidden" name="key" value="{{ role }}">
+                {{ remove_form.remove(class="button") }}
+              </form>
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="4">Every role reads the global table.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <p class="note">Global roles: {% for role, model in global_models %}<code>{{ role }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</p>
+    <form method="post" action="{{ url_for('project_settings.save_model') }}">
+      {{ model_form.hidden_tag() }}
+      {{ field(model_form.role, 24) }}
+      {{ field(model_form.model) }}
+      {{ model_form.save(class="button primary") }}
+    </form>
+  </div>
+
+  <h2>Budget</h2>
+  <div class="card">
+    <p class="note">The global <code>[budget]</code> table applies unless a row below names the field.</p>
+    <table>
+      <thead><tr><th>Field</th><th>Value here</th><th>Global value</th><th></th></tr></thead>
+      <tbody>
+        {% for key, value in budget %}
+          <tr>
+            <td><code>{{ key }}</code></td>
+            <td>{{ value }}</td>
+            <td>{{ global_budget[key] if key in global_budget.model_fields else '' }}</td>
+            <td>
+              <form method="post" action="{{ url_for('project_settings.remove_budget') }}">
+                {{ remove_form.hidden_tag() }}
+                <input type="hidden" name="key" value="{{ key }}">
+                {{ remove_form.remove(class="button") }}
+              </form>
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="4">Every ceiling reads the global table.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <p class="note">Fields: {% for name in budget_fields %}<code>{{ name }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</p>
+    <form method="post" action="{{ url_for('project_settings.save_budget') }}">
+      {{ budget_form.hidden_tag() }}
+      {{ field(budget_form.key, 24) }}
+      {{ field(budget_form.value, 12) }}
+      {{ budget_form.save(class="button primary") }}
+    </form>
+  </div>
+
+  <h2>Secrets</h2>
+  <div class="card">
+    <p class="warn">
+      No value renders here. A secret is set once, encrypted, and used by the worker. Delete
+      it and set it again to change it.
+    </p>
+    <table>
+      <thead><tr><th>Name</th><th>Kind</th><th>Sandbox</th><th>Note</th><th>Set by</th><th></th></tr></thead>
+      <tbody>
+        {% for secret in secrets %}
+          <tr>
+            <td><code>{{ secret.name }}</code></td>
+            <td>{{ secret.kind }}</td>
+            <td>{{ 'yes' if secret.expose_to_sandbox else 'no' }}</td>
+            <td>{{ secret.note }}</td>
+            <td>{{ secret.set_by }}</td>
+            <td>
+              <form method="post" action="{{ url_for('project_settings.delete_secret') }}">
+                {{ secret_name_form.hidden_tag() }}
+                <input type="hidden" name="name" value="{{ secret.name }}">
+                {{ secret_name_form.delete(class="button") }}
+              </form>
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="6">This project holds no secret. The global credentials apply.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% if secrets_enabled %}
+      <form method="post" action="{{ url_for('project_settings.save_secret') }}">
+        {{ secret_form.hidden_tag() }}
+        {{ field(secret_form.name, 24) }}
+        {{ field(secret_form.value) }}
+        {{ field(secret_form.kind) }}
+        {{ field(secret_form.expose_to_sandbox) }}
+        {{ field(secret_form.note) }}
+        {{ secret_form.save(class="button primary") }}
+      </form>
+    {% else %}
+      <p class="warn">
+        This deployment set no <code>SODBREAK_SECRETS_KEY</code>, so it can neither write nor
+        read a project secret. Generate one with <code>sodbreak secret new-key</code>.
+      </p>
+    {% endif %}
+  </div>
+{% endblock %}

@@ -24,7 +24,7 @@ from sodbreak.config import Settings
 from sodbreak.loop.engine import project_record
 from sodbreak.models.work import FrameworkTicket, TicketState, WorkItemStatus
 from sodbreak.storage.memory import MemoryBlobStore, MemoryRecordStore
-from sodbreak.web.api import API_NAME_PREFIX, BLUEPRINT_MODULES, CSRF_EXEMPT, register_api
+from sodbreak.web.api import API_NAME_PREFIX, BLUEPRINT_MODULES, register_api
 from sodbreak.web.app import create_app
 from sodbreak.web.context import EXTENSION_KEY
 from sodbreak.web.writer import MAX_TOKEN_MULTIPLIER
@@ -38,9 +38,11 @@ from test_web_reader import (
     PROJECT_ID,
     STANDALONE_COUNCIL_ID,
     TARGET_IDS,
+    make_cycle,
     make_registry,
     make_state,
     make_work_item,
+    put_cycle,
     put_work,
     seed,
 )
@@ -52,6 +54,15 @@ if TYPE_CHECKING:
 
 #: The prefix every endpoint sits under. The settings own it, and the tests read it once.
 PREFIX = "/api/v1"
+
+#: The dev user every web test runs as. Every write records it as the actor.
+DEV_USER = "dev@example.invalid"
+
+#: Every project endpoint sits under this prefix.
+PP = f"{PREFIX}/projects/{PROJECT_ID}"
+
+#: The same prefix as the OpenAPI document spells it, with the converter left in.
+DOC_PP = f"{PREFIX}/projects/{{project_id}}"
 
 
 def web_settings(**overrides: Any) -> Settings:
@@ -69,6 +80,10 @@ def web_settings(**overrides: Any) -> Settings:
         "storage": {"backend": "memory"},
         "web": {"api_prefix": PREFIX},
         "web_secret_key": "a key for the tests",
+        # The dev user signs every request in as a platform admin, so a page test and an
+        # endpoint test need no login. ``tests/test_web_security.py`` builds its own
+        # application with no dev user and walks the gate.
+        "auth": {"dev_user": DEV_USER},
     }
     values.update(overrides)
     return Settings(**values)
@@ -172,6 +187,52 @@ def bare(
     return make_app(records, blobs, registry).test_client()
 
 
+def groom_of(app: Flask) -> Any:
+    """Build the framework issue channel of the seeded project, the way a request does.
+
+    :param app: The application.
+    :returns: The channel.
+    """
+    from sodbreak.jira.groom import GroomChannel
+
+    ctx = app.extensions[EXTENSION_KEY]
+    return GroomChannel.from_settings(ctx.settings, records=ctx.records, targets=ctx.registry)
+
+
+def writer_of(app: Flask) -> Any:
+    """Build the writer of the seeded project, the way a request does.
+
+    :param app: The application.
+    :returns: The writer.
+    """
+    from sodbreak.web.writer import StoreWriter
+
+    ctx = app.extensions[EXTENSION_KEY]
+    return StoreWriter(records=ctx.records, project_id=ctx.settings.project.id, groom=groom_of(app))
+
+
+def feedback_of(app: Flask) -> Any:
+    """Build the question channel of the seeded project, the way a request does.
+
+    :param app: The application.
+    :returns: The channel.
+    """
+    from sodbreak.jira.feedback import FeedbackChannel
+
+    ctx = app.extensions[EXTENSION_KEY]
+    return FeedbackChannel.from_settings(ctx.settings, records=ctx.records)
+
+
+def _url(path: str) -> str:
+    """Place one path under the project, unless it names a platform route.
+
+    :param path: The path, such as ``/cycles`` or ``/health``.
+    :returns: The full URL.
+    """
+    platform = ("/health", "/status", "/openapi", "/projects", "/queue")
+    return f"{PREFIX}{path}" if path.startswith(platform) else f"{PP}{path}"
+
+
 def get(client: FlaskClient, path: str, **query: Any) -> Any:
     """Read one endpoint and return the decoded body.
 
@@ -180,7 +241,7 @@ def get(client: FlaskClient, path: str, **query: Any) -> Any:
     :param query: The query arguments.
     :returns: The decoded JSON body.
     """
-    response = client.get(f"{PREFIX}{path}", query_string=query)
+    response = client.get(_url(path), query_string=query)
     assert response.status_code == 200, response.get_json()
     return response.get_json()
 
@@ -193,7 +254,7 @@ def status(client: FlaskClient, path: str, **query: Any) -> int:
     :param query: The query arguments.
     :returns: The status code.
     """
-    return client.get(f"{PREFIX}{path}", query_string=query).status_code
+    return client.get(_url(path), query_string=query).status_code
 
 
 class TestHealth:
@@ -298,7 +359,7 @@ class TestCycleDetail:
 
     def test_an_unknown_cycle_is_a_404(self, client: FlaskClient) -> None:
         """The message names the id, so a caller can see a typo."""
-        response = client.get(f"{PREFIX}/cycles/nope")
+        response = client.get(f"{PP}/cycles/nope")
         assert response.status_code == 404
         assert "nope" in response.get_json()["message"]
 
@@ -415,7 +476,7 @@ class TestTargets:
 
     def test_an_unknown_target_is_a_404(self, client: FlaskClient) -> None:
         """The message says loaded rather than recorded, because a target is a file."""
-        response = client.get(f"{PREFIX}/targets/nope")
+        response = client.get(f"{PP}/targets/nope")
         assert response.status_code == 404
         assert "loaded" in response.get_json()["message"]
 
@@ -575,44 +636,44 @@ class TestTheTargetTicket:
 
     def test_an_unknown_target_is_a_404(self, client: FlaskClient) -> None:
         """The message says loaded rather than recorded, because a target is a file."""
-        response = client.get(f"{PREFIX}/targets/nope/ticket")
+        response = client.get(f"{PP}/targets/nope/ticket")
         assert response.status_code == 404
         assert "loaded" in response.get_json()["message"]
 
     def test_the_post_records_a_request(self, app: Flask, client: FlaskClient) -> None:
         """The route writes a record. The worker reaches the Jira board, and nothing else does."""
-        response = client.post(f"{PREFIX}/targets/{self.FAILING}/ticket")
+        response = client.post(f"{PP}/targets/{self.FAILING}/ticket")
         assert response.status_code == 200, response.get_json()
         assert response.get_json()["state"] == "requested"
-        assert response.get_json()["requested_by"] == "api"
-        held = app.extensions[EXTENSION_KEY].groom.get(self.FAILING)
+        assert response.get_json()["requested_by"] == DEV_USER
+        held = groom_of(app).get(self.FAILING)
         assert held is not None
         assert held.state is TicketState.REQUESTED
 
     def test_the_ticket_then_reads_back(self, client: FlaskClient) -> None:
         """A client that wrote the request needs to read the state it produced."""
-        client.post(f"{PREFIX}/targets/{self.FAILING}/ticket")
+        client.post(f"{PP}/targets/{self.FAILING}/ticket")
         assert get(client, f"/targets/{self.FAILING}/ticket")["ticket"]["state"] == "requested"
 
     def test_a_repeat_post_is_safe(self, app: Flask, client: FlaskClient) -> None:
         """A client that retries on a timeout must not get two issues."""
-        client.post(f"{PREFIX}/targets/{self.FAILING}/ticket")
-        assert client.post(f"{PREFIX}/targets/{self.FAILING}/ticket").status_code == 200
-        assert len(app.extensions[EXTENSION_KEY].groom.tickets()) == 1
+        client.post(f"{PP}/targets/{self.FAILING}/ticket")
+        assert client.post(f"{PP}/targets/{self.FAILING}/ticket").status_code == 200
+        assert len(groom_of(app).tickets()) == 1
 
     def test_an_unknown_target_refuses_the_post(self, client: FlaskClient) -> None:
         """A 404 names the cause. A 409 would say the request was understood."""
-        assert client.post(f"{PREFIX}/targets/nope/ticket").status_code == 404
+        assert client.post(f"{PP}/targets/nope/ticket").status_code == 404
 
     def test_a_passing_target_refuses_the_post(self, client: FlaskClient) -> None:
         """The request names a real target and asks for a change the target does not need."""
-        response = client.post(f"{PREFIX}/targets/{TARGET_IDS[0]}/ticket")
+        response = client.post(f"{PP}/targets/{TARGET_IDS[0]}/ticket")
         assert response.status_code == 409
         assert "does not fail right now" in response.get_json()["message"]
 
     def test_an_open_issue_refuses_the_post(self, app: Flask, client: FlaskClient) -> None:
         """A second issue for one target is a duplicate rather than a decision."""
-        app.extensions[EXTENSION_KEY].groom.save(
+        groom_of(app).save(
             FrameworkTicket(
                 project_id=PROJECT_ID,
                 target_id=self.FAILING,
@@ -620,7 +681,7 @@ class TestTheTargetTicket:
                 issue_key="ABC-401",
             )
         )
-        response = client.post(f"{PREFIX}/targets/{self.FAILING}/ticket")
+        response = client.post(f"{PP}/targets/{self.FAILING}/ticket")
         assert response.status_code == 409
         assert "ABC-401 is already open" in response.get_json()["message"]
 
@@ -648,7 +709,7 @@ class TestWorkRequeue:
     ) -> None:
         """This is the whole endpoint. Everything else is a refusal."""
         self.fail(records)
-        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        response = client.post(f"{PP}/work/{ISSUE_KEY}/requeue")
         assert response.status_code == 200, response.get_json()
         assert response.get_json()["status"] == "queued"
 
@@ -659,7 +720,7 @@ class TestWorkRequeue:
     ) -> None:
         """The status index reads the record field, so a bad write hides the item."""
         self.fail(records)
-        client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        client.post(f"{PP}/work/{ISSUE_KEY}/requeue")
         assert [item["key"] for item in get(client, "/work", status="queued")] == [ISSUE_KEY]
 
     def test_the_response_drops_the_lease(
@@ -669,16 +730,16 @@ class TestWorkRequeue:
     ) -> None:
         """A lease blocks a claim, and a cycle that raised can leave one behind."""
         put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=True))
-        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        response = client.post(f"{PP}/work/{ISSUE_KEY}/requeue")
         assert response.get_json()["lease"] is None
 
     def test_an_unknown_issue_is_a_404(self, client: FlaskClient) -> None:
         """The request names an item that does not exist, so nothing can act on it."""
-        assert client.post(f"{PREFIX}/work/SOD-999/requeue").status_code == 404
+        assert client.post(f"{PP}/work/SOD-999/requeue").status_code == 404
 
     def test_an_item_that_is_not_failed_is_a_409(self, client: FlaskClient) -> None:
         """The seeded item is running. It names a real item and asks for an illegal change."""
-        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        response = client.post(f"{PP}/work/{ISSUE_KEY}/requeue")
         assert response.status_code == 409
         assert "requeue needs failed" in response.get_json()["message"]
 
@@ -689,13 +750,15 @@ class TestWorkRequeue:
     def test_the_endpoint_appears_in_the_document(self, client: FlaskClient) -> None:
         """A write nobody documents is a write nobody audits."""
         paths = get(client, "/openapi.json")["paths"]
-        assert "post" in paths[f"{PREFIX}/work/{{issue_key}}/requeue"]
+        assert "post" in paths[f"{DOC_PP}/work/{{issue_key}}/requeue"]
 
-    def test_the_document_says_the_api_is_not_read_only(self, client: FlaskClient) -> None:
-        """The description claimed every endpoint was a read. Two are not."""
+    def test_the_document_says_what_a_call_needs(self, client: FlaskClient) -> None:
+        """A client reads the document first, so it has to name the token and the roles."""
         description = get(client, "/openapi.json")["info"]["description"]
-        assert "requeue" in description
-        assert "start" in description
+        assert "Bearer" in description
+        assert "watcher" in description
+        assert "actor" in description
+        assert "/health" in description
 
 
 class TestTheRequeueTokenMultiplier:
@@ -716,7 +779,7 @@ class TestTheRequeueTokenMultiplier:
     ) -> None:
         """The field is an addition, so every caller that predates it keeps working."""
         self.fail(records)
-        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        response = client.post(f"{PP}/work/{ISSUE_KEY}/requeue")
         assert response.status_code == 200, response.get_json()
         assert response.get_json()["token_multiplier"] is None
 
@@ -726,7 +789,7 @@ class TestTheRequeueTokenMultiplier:
         records: MemoryRecordStore,
     ) -> None:
         self.fail(records)
-        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue", json={})
+        response = client.post(f"{PP}/work/{ISSUE_KEY}/requeue", json={})
         assert response.status_code == 200, response.get_json()
         assert response.get_json()["token_multiplier"] is None
 
@@ -737,7 +800,7 @@ class TestTheRequeueTokenMultiplier:
     ) -> None:
         self.fail(records)
         response = client.post(
-            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            f"{PP}/work/{ISSUE_KEY}/requeue",
             json={"token_multiplier": 2.0},
         )
         assert response.status_code == 200, response.get_json()
@@ -751,7 +814,7 @@ class TestTheRequeueTokenMultiplier:
         """One representation keeps the engine from carrying two cases."""
         self.fail(records)
         response = client.post(
-            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            f"{PP}/work/{ISSUE_KEY}/requeue",
             json={"token_multiplier": 1.0},
         )
         assert response.get_json()["token_multiplier"] is None
@@ -764,7 +827,7 @@ class TestTheRequeueTokenMultiplier:
         """The schema range catches it before the writer does, so the error names the field."""
         self.fail(records)
         response = client.post(
-            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            f"{PP}/work/{ISSUE_KEY}/requeue",
             json={"token_multiplier": MAX_TOKEN_MULTIPLIER + 1},
         )
         assert response.status_code == 422
@@ -777,7 +840,7 @@ class TestTheRequeueTokenMultiplier:
         """Lowering the ceiling is not what this field is for."""
         self.fail(records)
         response = client.post(
-            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            f"{PP}/work/{ISSUE_KEY}/requeue",
             json={"token_multiplier": 0.5},
         )
         assert response.status_code == 422
@@ -789,7 +852,7 @@ class TestTheRequeueTokenMultiplier:
     ) -> None:
         """A 422 must not queue the item under the old ceiling."""
         self.fail(records)
-        client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue", json={"token_multiplier": 99})
+        client.post(f"{PP}/work/{ISSUE_KEY}/requeue", json={"token_multiplier": 99})
         assert get(client, f"/work/{ISSUE_KEY}")["status"] == "failed"
 
     def test_the_field_appears_in_the_document(self, client: FlaskClient) -> None:
@@ -805,7 +868,7 @@ class TestTheRequeueTokenMultiplier:
     ) -> None:
         """The refresh discards work, so no caller gets it by accident."""
         self.fail(records)
-        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        response = client.post(f"{PP}/work/{ISSUE_KEY}/requeue")
         assert response.get_json()["refresh_from_origin"] is False
 
     def test_the_refresh_lands_on_the_item(
@@ -815,7 +878,7 @@ class TestTheRequeueTokenMultiplier:
     ) -> None:
         self.fail(records)
         response = client.post(
-            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            f"{PP}/work/{ISSUE_KEY}/requeue",
             json={"refresh_from_origin": True},
         )
         assert response.status_code == 200, response.get_json()
@@ -828,7 +891,7 @@ class TestTheRequeueTokenMultiplier:
     ) -> None:
         """The worker reads the stored item, so the write has to reach the record."""
         self.fail(records)
-        client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue", json={"refresh_from_origin": True})
+        client.post(f"{PP}/work/{ISSUE_KEY}/requeue", json={"refresh_from_origin": True})
         assert get(client, f"/work/{ISSUE_KEY}")["refresh_from_origin"] is True
 
     def test_both_options_travel_together(
@@ -838,7 +901,7 @@ class TestTheRequeueTokenMultiplier:
     ) -> None:
         self.fail(records)
         response = client.post(
-            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            f"{PP}/work/{ISSUE_KEY}/requeue",
             json={"token_multiplier": 2.0, "refresh_from_origin": True},
         )
         body = response.get_json()
@@ -857,7 +920,7 @@ class TestTheRequeueTokenMultiplier:
     ) -> None:
         """The discard throws every commit away, so no caller gets it by accident."""
         self.fail(records)
-        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue")
+        response = client.post(f"{PP}/work/{ISSUE_KEY}/requeue")
         assert response.get_json()["discard_commits"] is False
 
     def test_the_discard_lands_on_the_item(
@@ -867,7 +930,7 @@ class TestTheRequeueTokenMultiplier:
     ) -> None:
         self.fail(records)
         response = client.post(
-            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            f"{PP}/work/{ISSUE_KEY}/requeue",
             json={"discard_commits": True},
         )
         assert response.status_code == 200, response.get_json()
@@ -879,7 +942,7 @@ class TestTheRequeueTokenMultiplier:
         records: MemoryRecordStore,
     ) -> None:
         self.fail(records)
-        client.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue", json={"discard_commits": True})
+        client.post(f"{PP}/work/{ISSUE_KEY}/requeue", json={"discard_commits": True})
         assert get(client, f"/work/{ISSUE_KEY}")["discard_commits"] is True
 
     def test_both_resets_together_answer_422(
@@ -890,7 +953,7 @@ class TestTheRequeueTokenMultiplier:
         """They ask for opposite moves. A 422 names the field, and a 409 would not."""
         self.fail(records)
         response = client.post(
-            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            f"{PP}/work/{ISSUE_KEY}/requeue",
             json={"refresh_from_origin": True, "discard_commits": True},
         )
         assert response.status_code == 422
@@ -903,7 +966,7 @@ class TestTheRequeueTokenMultiplier:
     ) -> None:
         self.fail(records)
         client.post(
-            f"{PREFIX}/work/{ISSUE_KEY}/requeue",
+            f"{PP}/work/{ISSUE_KEY}/requeue",
             json={"refresh_from_origin": True, "discard_commits": True},
         )
         assert get(client, f"/work/{ISSUE_KEY}")["status"] == WorkItemStatus.FAILED.value
@@ -945,7 +1008,7 @@ class TestWorkStart:
     ) -> None:
         """This is the whole endpoint. Everything else is a refusal."""
         self.hold(records)
-        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/start")
+        response = client.post(f"{PP}/work/{ISSUE_KEY}/start")
         assert response.status_code == 200, response.get_json()
         assert response.get_json()["skip_start_delay"] is True
 
@@ -956,7 +1019,7 @@ class TestWorkStart:
     ) -> None:
         """A write the next read cannot see is a write that reached no store."""
         self.hold(records)
-        client.post(f"{PREFIX}/work/{ISSUE_KEY}/start")
+        client.post(f"{PP}/work/{ISSUE_KEY}/start")
         assert get(client, f"/work/{ISSUE_KEY}")["skip_start_delay"] is True
 
     def test_the_status_does_not_move(
@@ -966,15 +1029,15 @@ class TestWorkStart:
     ) -> None:
         """The endpoint waives a wait. It claims nothing and it runs nothing."""
         self.hold(records)
-        assert client.post(f"{PREFIX}/work/{ISSUE_KEY}/start").get_json()["status"] == "queued"
+        assert client.post(f"{PP}/work/{ISSUE_KEY}/start").get_json()["status"] == "queued"
 
     def test_an_unknown_issue_is_a_404(self, client: FlaskClient) -> None:
         """The request names an item that does not exist, so nothing can act on it."""
-        assert client.post(f"{PREFIX}/work/SOD-999/start").status_code == 404
+        assert client.post(f"{PP}/work/SOD-999/start").status_code == 404
 
     def test_an_item_that_is_not_queued_is_a_409(self, client: FlaskClient) -> None:
         """The seeded item is running. It names a real item and asks for an illegal change."""
-        response = client.post(f"{PREFIX}/work/{ISSUE_KEY}/start")
+        response = client.post(f"{PP}/work/{ISSUE_KEY}/start")
         assert response.status_code == 409
         assert "A start needs queued" in response.get_json()["message"]
 
@@ -985,7 +1048,7 @@ class TestWorkStart:
     def test_the_endpoint_appears_in_the_document(self, client: FlaskClient) -> None:
         """A write nobody documents is a write nobody audits."""
         paths = get(client, "/openapi.json")["paths"]
-        assert "post" in paths[f"{PREFIX}/work/{{issue_key}}/start"]
+        assert "post" in paths[f"{DOC_PP}/work/{{issue_key}}/start"]
 
 
 class TestTheCsrfExemption:
@@ -1024,7 +1087,7 @@ class TestTheCsrfExemption:
         guarded: FlaskClient,
     ) -> None:
         """Without the exemption this answers 400, and no client could ever reach it."""
-        assert guarded.post(f"{PREFIX}/work/{ISSUE_KEY}/requeue").status_code == 200
+        assert guarded.post(f"{PP}/work/{ISSUE_KEY}/requeue").status_code == 200
 
     def test_the_start_endpoint_takes_a_post_with_no_token(
         self,
@@ -1036,15 +1099,14 @@ class TestTheCsrfExemption:
         refusal is the proof. It comes from the handler, which means the request passed the
         token check.
         """
-        assert guarded.post(f"{PREFIX}/work/{ISSUE_KEY}/start").status_code == 409
+        assert guarded.post(f"{PP}/work/{ISSUE_KEY}/start").status_code == 409
 
-    def test_every_exempt_name_is_a_registered_blueprint(self) -> None:
-        """A typo here would leave the route unreachable rather than fail loudly."""
-        assert set(CSRF_EXEMPT) <= set(BLUEPRINT_MODULES)
-
-    def test_the_exemption_covers_one_blueprint(self) -> None:
-        """Each name is a route a person reaches with no token, so the list stays short."""
-        assert CSRF_EXEMPT == ("work",)
+    def test_the_ticket_endpoint_takes_a_post_with_no_token(self, guarded: FlaskClient) -> None:
+        """The whole API is exempt, because the gate reads a bearer header and no cookie."""
+        assert guarded.post(f"{PP}/targets/{TARGET_IDS[0]}/ticket").status_code in (
+            200,
+            409,
+        )
 
     def test_the_extension_is_optional(self) -> None:
         """``register_api`` takes the extension as an argument, so it has to work without one.
@@ -1089,7 +1151,7 @@ class TestQuestions:
 
     def test_an_unknown_question_is_a_404(self, client: FlaskClient) -> None:
         """The message names both the issue and the question."""
-        response = client.get(f"{PREFIX}/questions/{ISSUE_KEY}/nope")
+        response = client.get(f"{PP}/questions/{ISSUE_KEY}/nope")
         assert response.status_code == 404
         assert "nope" in response.get_json()["message"]
 
@@ -1107,9 +1169,11 @@ class TestTheApiWrites:
 
     #: Every route the API may answer with something other than a read.
     WRITES = (
-        f"{PREFIX}/targets/<target_id>/ticket",
-        f"{PREFIX}/work/<issue_key>/requeue",
-        f"{PREFIX}/work/<issue_key>/start",
+        f"{PREFIX}/projects/<project_id>/cycles/<cycle_id>/asks",
+        f"{PREFIX}/projects/<project_id>/targets/<target_id>/ticket",
+        f"{PREFIX}/projects/<project_id>/work/<issue_key>/rejections",
+        f"{PREFIX}/projects/<project_id>/work/<issue_key>/requeue",
+        f"{PREFIX}/projects/<project_id>/work/<issue_key>/start",
     )
 
     @pytest.mark.parametrize(
@@ -1125,7 +1189,7 @@ class TestTheApiWrites:
     )
     def test_a_post_is_refused(self, client: FlaskClient, path: str) -> None:
         """Every other write goes through the loop, the worker, or an HTML form."""
-        assert client.post(f"{PREFIX}{path}").status_code == 405
+        assert client.post(_url(path)).status_code == 405
 
     def test_no_other_route_answers_a_write(self, app: Flask) -> None:
         """One missed MethodView method would open a write path by accident."""
@@ -1153,20 +1217,124 @@ class TestTheOpenApiDocument:
         """A documented path carries the prefix, because the blueprints carry no prefix."""
         paths = get(client, "/openapi.json")["paths"]
         assert f"{PREFIX}/health" in paths
-        assert f"{PREFIX}/cycles/{{cycle_id}}/scorecard" in paths
-        assert f"{PREFIX}/councils/{{council_id}}/ballots/{{round_number}}" in paths
+        assert f"{DOC_PP}/cycles/{{cycle_id}}/scorecard" in paths
+        assert f"{DOC_PP}/councils/{{council_id}}/ballots/{{round_number}}" in paths
 
     def test_a_query_argument_is_documented(self, client: FlaskClient) -> None:
         """A caller reads the limit ceiling from the document rather than from a 422."""
         document = get(client, "/openapi.json")
-        parameters = document["paths"][f"{PREFIX}/cycles"]["get"]["parameters"]
+        parameters = document["paths"][f"{DOC_PP}/cycles"]["get"]["parameters"]
         assert {parameter["name"] for parameter in parameters} == {"status", "limit"}
 
     def test_a_response_names_its_schema(self, client: FlaskClient) -> None:
         """That is what lets a later client generate itself from the document."""
         body = get(client, "/openapi.json")
-        schema = body["paths"][f"{PREFIX}/project"]["get"]["responses"]["200"]["content"][
+        schema = body["paths"][f"{DOC_PP}/project"]["get"]["responses"]["200"]["content"][
             "application/json"
         ]["schema"]
         assert schema["$ref"].endswith("/ProjectState")
         assert "ProjectState" in body["components"]["schemas"]
+
+
+class TestRejections:
+    """``POST /work/<key>/rejections`` sends a delivered cycle back with a note."""
+
+    @staticmethod
+    def deliver(records: MemoryRecordStore) -> None:
+        put_work(records, make_work_item(status=WorkItemStatus.DONE, leased=False))
+        put_cycle(records, make_cycle())
+
+    def test_a_rejection_returns_the_note_and_requeues(
+        self, client: FlaskClient, records: MemoryRecordStore
+    ) -> None:
+        self.deliver(records)
+        response = client.post(
+            _url(f"/work/{ISSUE_KEY}/rejections"), json={"cycle_id": CYCLE_ID, "note": "wrong"}
+        )
+        assert response.status_code == 200, response.get_json()
+        body = response.get_json()
+        assert body["cycle_id"] == CYCLE_ID
+        assert body["note"] == "wrong"
+        assert body["by"] == DEV_USER
+        assert get(client, f"/work/{ISSUE_KEY}")["status"] == "queued"
+        assert get(client, f"/work/{ISSUE_KEY}")["discard_commits"] is True
+
+    def test_the_listing_reads_it_back(
+        self, client: FlaskClient, records: MemoryRecordStore
+    ) -> None:
+        self.deliver(records)
+        client.post(_url(f"/work/{ISSUE_KEY}/rejections"), json={"cycle_id": CYCLE_ID, "note": "x"})
+        listed = get(client, f"/work/{ISSUE_KEY}/rejections")
+        assert [one["cycle_id"] for one in listed] == [CYCLE_ID]
+
+    def test_the_cycle_then_carries_the_rejection(
+        self, client: FlaskClient, records: MemoryRecordStore
+    ) -> None:
+        self.deliver(records)
+        client.post(_url(f"/work/{ISSUE_KEY}/rejections"), json={"cycle_id": CYCLE_ID, "note": "x"})
+        cycle = get(client, f"/cycles/{CYCLE_ID}")
+        assert cycle["rejected_by"] == DEV_USER
+        assert cycle["rejected_at"] is not None
+
+    def test_an_unknown_item_is_a_404(self, client: FlaskClient) -> None:
+        response = client.post(
+            _url("/work/SOD-999/rejections"), json={"cycle_id": CYCLE_ID, "note": "x"}
+        )
+        assert response.status_code == 404
+
+    def test_a_running_item_is_a_409(self, client: FlaskClient) -> None:
+        response = client.post(
+            _url(f"/work/{ISSUE_KEY}/rejections"), json={"cycle_id": CYCLE_ID, "note": "x"}
+        )
+        assert response.status_code == 409
+        assert "needs done" in response.get_json()["message"]
+
+    def test_a_missing_note_is_a_422(self, client: FlaskClient, records: MemoryRecordStore) -> None:
+        self.deliver(records)
+        response = client.post(_url(f"/work/{ISSUE_KEY}/rejections"), json={"cycle_id": CYCLE_ID})
+        assert response.status_code == 422
+
+
+class TestAsks:
+    """``POST /cycles/<id>/asks`` queues one typed ask, and the GET lists them."""
+
+    def test_an_ask_is_accepted_with_its_kind(self, client: FlaskClient) -> None:
+        response = client.post(
+            _url(f"/cycles/{CYCLE_ID}/asks"), json={"kind": "report", "message": "write it up"}
+        )
+        assert response.status_code == 202, response.get_json()
+        body = response.get_json()
+        assert body["kind"] == "report"
+        assert body["status"] == "queued"
+        assert body["asked_by"] == DEV_USER
+
+    def test_the_kind_defaults_to_a_turn(self, client: FlaskClient) -> None:
+        response = client.post(_url(f"/cycles/{CYCLE_ID}/asks"), json={"message": "fix it"})
+        assert response.status_code == 202
+        assert response.get_json()["kind"] == "turn"
+
+    def test_the_listing_reads_them_back(self, client: FlaskClient) -> None:
+        client.post(_url(f"/cycles/{CYCLE_ID}/asks"), json={"kind": "ops", "message": "check"})
+        listed = get(client, f"/cycles/{CYCLE_ID}/asks")
+        assert [one["kind"] for one in listed] == ["ops"]
+        assert listed[0]["filed_issue_keys"] == []
+
+    def test_a_second_waiting_ask_is_a_409(self, client: FlaskClient) -> None:
+        client.post(_url(f"/cycles/{CYCLE_ID}/asks"), json={"message": "one"})
+        response = client.post(_url(f"/cycles/{CYCLE_ID}/asks"), json={"message": "two"})
+        assert response.status_code == 409
+
+    def test_an_unknown_cycle_is_a_404(self, client: FlaskClient) -> None:
+        response = client.post(_url("/cycles/cy-404/asks"), json={"message": "x"})
+        assert response.status_code == 404
+
+    def test_an_unknown_kind_is_a_422(self, client: FlaskClient) -> None:
+        response = client.post(
+            _url(f"/cycles/{CYCLE_ID}/asks"), json={"kind": "dance", "message": "x"}
+        )
+        assert response.status_code == 422
+
+    def test_the_document_describes_both_routes(self, client: FlaskClient) -> None:
+        paths = get(client, "/openapi.json")["paths"]
+        assert "post" in paths[f"{DOC_PP}/cycles/{{cycle_id}}/asks"]
+        assert "post" in paths[f"{DOC_PP}/work/{{issue_key}}/rejections"]

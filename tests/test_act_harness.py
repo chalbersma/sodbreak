@@ -41,6 +41,7 @@ from sodbreak.act.harness import (
     ATTEMPT_CHARS,
     FILE_TOOLS,
     REPAIRER_ROLE,
+    SECRET_FILE_PATTERNS,
     SHELL_TOOLS,
     VERIFICATION_ATTEMPTS,
     ActReport,
@@ -51,8 +52,11 @@ from sodbreak.act.harness import (
     destroy_sandboxes,
     forget_sandboxes,
     mirror_path,
+    ops_prompt,
     outcomes_for,
+    planning_prompt,
     questions_for,
+    redaction_guard,
     repair_prompt,
     sandbox_capability,
     shell_rules,
@@ -61,6 +65,7 @@ from sodbreak.act.protocol import (
     ActError,
     ActExecutor,
     ActRequest,
+    ActResult,
     ActStepStatus,
     ActUnverified,
     SandboxUnavailableError,
@@ -69,6 +74,7 @@ from sodbreak.act.protocol import (
 from sodbreak.config import Sandbox, Settings
 from sodbreak.llm.registry import ModelRegistry, UnknownRoleError
 from sodbreak.models.plan import Plan, PlanStep, Risk
+from sodbreak.models.work import WorkItem
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
@@ -1726,3 +1732,156 @@ class TestTheRepairPass:
         """
         result = await self.executor(settings).run(act_request)
         assert result.conversation_id is None
+
+
+class TestTheSandboxSecrets:
+    """A project secret marked for the sandbox reaches the container and nothing else."""
+
+    @pytest.fixture
+    def exposed(self, settings: Settings) -> Settings:
+        """Mark two secrets for the sandbox.
+
+        :param settings: The default settings.
+        :returns: The same settings, carrying the two values.
+        """
+        return settings.with_sandbox(
+            {
+                "SERVICE_KEY": "not-a-real-service-key-7c2d",
+                "TOOL_TOKEN": "not-a-real-tool-token-91af",
+            }
+        )
+
+    def test_docker_hands_each_value_over_as_an_environment_variable(
+        self, exposed: Settings, tmp_path: Path
+    ) -> None:
+        capability, _ = sandbox_capability(exposed, tmp_path)
+        args = list(capability.docker_args)
+        assert args[-4:] == [
+            "--env",
+            "SERVICE_KEY=not-a-real-service-key-7c2d",
+            "--env",
+            "TOOL_TOKEN=not-a-real-tool-token-91af",
+        ]
+
+    def test_docker_passes_nothing_when_nothing_is_marked(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        capability, _ = sandbox_capability(settings, tmp_path)
+        assert "--env" not in list(capability.docker_args)
+
+    def test_the_local_workspace_gets_no_value_and_says_so(
+        self, exposed: Settings, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The agent then runs in this process's own environment, which nothing here widens."""
+        exposed.act.sandbox = Sandbox.LOCAL
+        with caplog.at_level("WARNING"):
+            sandbox_capability(exposed, tmp_path)
+        assert "2 project secrets are marked for the sandbox" in caplog.text
+        assert "not-a-real" not in caplog.text
+
+    def test_secret_files_are_unreadable_whatever_the_project(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        """The harness default leaves a `.env` readable, and a readable `.env` is a leak."""
+        settings.act.sandbox = Sandbox.LOCAL
+        file_system = find(build_capabilities(settings, tmp_path), "FileSystem")
+        assert list(file_system.denied_patterns) == list(SECRET_FILE_PATTERNS)
+        assert "**/.env" in SECRET_FILE_PATTERNS
+        assert "/run/secrets/**" in SECRET_FILE_PATTERNS
+
+    def test_the_redaction_guard_joins_the_list_when_a_secret_is_exposed(
+        self, exposed: Settings, tmp_path: Path
+    ) -> None:
+        exposed.act.sandbox = Sandbox.LOCAL
+        names = names_of(build_capabilities(exposed, tmp_path))
+        assert "ToolGuardrail" in names
+        # Innermost by its own declaration, and listed before the truncation it precedes.
+        assert names.index("ToolGuardrail") < names.index("ToolOutputLimits")
+
+    def test_the_guard_joins_an_errand_too(self, exposed: Settings, tmp_path: Path) -> None:
+        exposed.act.sandbox = Sandbox.LOCAL
+        assert "ToolGuardrail" in names_of(build_capabilities(exposed, tmp_path, read_only=True))
+
+    def test_no_secret_means_no_guard(self, settings: Settings, tmp_path: Path) -> None:
+        """The detector costs a regular expression pass per result, and there is nothing to find."""
+        assert redaction_guard(settings) is None
+
+    def test_the_guard_redacts_a_tool_result_that_echoes_the_value(self, exposed: Settings) -> None:
+        """A scripted tool result carrying the value reaches the model redacted."""
+        from pydantic_ai_harness.guardrails import ToolResultInfo
+
+        guard = redaction_guard(exposed)
+        assert guard is not None
+        info = ToolResultInfo(
+            name="shell",
+            args={"command": "env"},
+            result="SERVICE_KEY=not-a-real-service-key-7c2d\nHOME=/work\n",
+            tool_call_id="call-1",
+        )
+        verdict = guard.result_guard(info)
+        assert verdict.action == "replace"
+        assert "not-a-real-service-key-7c2d" not in str(verdict.replacement)
+        assert "[REDACTED:SERVICE_KEY]" in str(verdict.replacement)
+
+    def test_the_guard_leaves_a_clean_result_alone(self, exposed: Settings) -> None:
+        from pydantic_ai_harness.guardrails import ToolResultInfo
+
+        guard = redaction_guard(exposed)
+        assert guard is not None
+        info = ToolResultInfo(
+            name="shell", args={"command": "ls"}, result="README.md\n", tool_call_id="call-2"
+        )
+        assert guard.result_guard(info).action == "allow"
+
+    def test_the_executor_redacts_its_result(self, exposed: Settings) -> None:
+        """The stage record and the transcript blob are built from this result."""
+        from sodbreak.act.redaction import Redactor
+
+        executor = HarnessExecutor(
+            settings=exposed, registry=ModelRegistry(test_models={}), capabilities=[]
+        )
+        assert executor.redactor == Redactor.from_settings(exposed)
+        result = ActResult(cycle_id="cy-1", output="key not-a-real-service-key-7c2d here")
+        assert executor.redactor.result(result).output == "key [REDACTED:SERVICE_KEY] here"
+
+
+class TestTheRejectionHistoryInThePrompt:
+    def test_the_history_sits_between_the_issue_and_the_plan(self, act_request: ActRequest) -> None:
+        from dataclasses import replace
+
+        request = replace(
+            act_request,
+            history="- 2026-12-30 by you@example.com, cycle cy-0: do not touch the parser",
+        )
+        text = act_prompt(request)
+        assert "## What a person rejected before" in text
+        assert "do not touch the parser" in text
+        assert text.index("SOD-412") < text.index("## What a person rejected before")
+        assert text.index("## What a person rejected before") < text.index("step")
+
+    def test_no_history_renders_no_heading(self, act_request: ActRequest) -> None:
+        assert "## What a person rejected before" not in act_prompt(act_request)
+
+
+class TestTheAskInAnErrandPrompt:
+    """An errand a person asked for carries the person's words after the issue."""
+
+    @staticmethod
+    def item() -> WorkItem:
+        return WorkItem(key="SOD-1", summary="Check the queue", description="The queue page.")
+
+    def test_the_ops_prompt_carries_the_ask(self) -> None:
+        text = ops_prompt(self.item(), instruction="count the leased items")
+        assert "## What the person asked" in text
+        assert "count the leased items" in text
+        assert text.index("The queue page.") < text.index("## What the person asked")
+
+    def test_the_planning_prompt_carries_the_ask(self) -> None:
+        text = planning_prompt(self.item(), files_issues=True, max_issues=3, instruction="split it")
+        assert "## What the person asked" in text
+        assert "split it" in text
+        assert text.index("## What the person asked") < text.index("## What to deliver")
+
+    def test_no_ask_renders_no_heading(self) -> None:
+        assert "## What the person asked" not in ops_prompt(self.item())
+        assert "## What the person asked" not in planning_prompt(self.item(), files_issues=False)

@@ -370,3 +370,148 @@ def _later(ask: Continuation) -> dt.datetime:
     """
     base = ask.created_at or dt.datetime.now(tz=dt.UTC)
     return base + dt.timedelta(minutes=1)
+
+
+class TestAProjectBoundQueue:
+    """One worker serves every project, so the shared index has to be filtered."""
+
+    @pytest.fixture
+    def two_projects(self, records: MemoryRecordStore) -> ContinuationQueue:
+        """Seed a second cycle in another project and queue a turn on each.
+
+        :param records: The store, holding the ``sodbreak`` cycle already.
+        :returns: A queue bound to no project, for asking.
+        """
+        pk, sk = cycle_key("cy-other")
+        records.put(
+            Record(
+                pk=pk,
+                sk=sk,
+                kind=RecordKind.CYCLE,
+                data={"id": "cy-other", "project_id": "other", "maturity": 1, "status": "done"},
+            )
+        )
+        queue = ContinuationQueue(records=records)
+        queue.ask(CYCLE, MESSAGE)
+        queue.ask("cy-other", MESSAGE)
+        return queue
+
+    def test_an_unbound_queue_reads_every_project(self, two_projects: ContinuationQueue) -> None:
+        assert {ask.project_id for ask in two_projects.waiting()} == {"sodbreak", "other"}
+
+    def test_a_bound_queue_reads_its_own_project(
+        self, two_projects: ContinuationQueue, records: MemoryRecordStore
+    ) -> None:
+        bound = ContinuationQueue(records=records, project_id="other")
+        assert [ask.cycle_id for ask in bound.waiting()] == ["cy-other"]
+
+    def test_a_bound_claim_takes_its_own_project(
+        self, two_projects: ContinuationQueue, records: MemoryRecordStore
+    ) -> None:
+        bound = ContinuationQueue(records=records, project_id="other")
+        claimed = bound.claim()
+        assert claimed is not None
+        assert claimed.cycle_id == "cy-other"
+        assert [ask.cycle_id for ask in two_projects.waiting()] == [CYCLE]
+
+    def test_an_older_turn_with_no_project_reaches_every_queue(
+        self, records: MemoryRecordStore
+    ) -> None:
+        """Dropping it would strand it in the index forever."""
+        ask = Continuation(id="old", cycle_id=CYCLE, message=MESSAGE)
+        records.put(continuation_record(ask, version=1, waiting=True))
+        bound = ContinuationQueue(records=records, project_id="other")
+        assert [one.id for one in bound.waiting()] == ["old"]
+
+
+class TestTheClaimStamp:
+    """A page can say which worker runs a turn, because the claim writes the owner."""
+
+    def test_a_claim_records_the_worker(self, queue: ContinuationQueue) -> None:
+        queue.ask(CYCLE, MESSAGE)
+        claimed = queue.claim(by="box-7")
+        assert claimed is not None
+        assert claimed.claimed_by == "box-7"
+        assert queue.for_cycle(CYCLE)[0].claimed_by == "box-7"
+
+    def test_the_stamp_survives_the_finish(self, queue: ContinuationQueue) -> None:
+        queue.ask(CYCLE, MESSAGE)
+        claimed = queue.claim(by="box-7")
+        assert claimed is not None
+        assert queue.finish(claimed, turn=1).claimed_by == "box-7"
+
+    def test_a_claim_with_no_owner_leaves_the_field_empty(self, queue: ContinuationQueue) -> None:
+        queue.ask(CYCLE, MESSAGE)
+        claimed = queue.claim()
+        assert claimed is not None
+        assert claimed.claimed_by == ""
+
+
+class TestTheAskKind:
+    """Every kind travels as one record, and the worker dispatches on it."""
+
+    def test_the_default_is_a_turn(self, queue: ContinuationQueue) -> None:
+        from sodbreak.models.cycle import AskKind
+
+        assert queue.ask(CYCLE, MESSAGE).kind is AskKind.TURN
+
+    def test_the_kind_is_recorded(self, queue: ContinuationQueue) -> None:
+        from sodbreak.models.cycle import AskKind
+
+        asked = queue.ask(CYCLE, MESSAGE, kind=AskKind.REPORT)
+        assert queue.for_cycle(CYCLE)[0].kind is AskKind.REPORT
+        assert asked.kind is AskKind.REPORT
+
+    def test_a_record_from_before_kinds_existed_reads_as_a_turn(self) -> None:
+        from sodbreak.models.cycle import AskKind
+
+        old = Continuation.model_validate({"id": "old", "cycle_id": CYCLE, "message": MESSAGE})
+        assert old.kind is AskKind.TURN
+        assert old.result_key == ""
+        assert old.filed_issue_keys == []
+
+    def test_the_errand_kinds_know_themselves(self) -> None:
+        from sodbreak.models.cycle import AskKind
+
+        assert [kind for kind in AskKind if kind.runs_an_errand] == [
+            AskKind.REPORT,
+            AskKind.TICKETS,
+            AskKind.OPS,
+        ]
+
+    def test_one_waiting_ask_of_any_kind_blocks_a_second(self, queue: ContinuationQueue) -> None:
+        from sodbreak.models.cycle import AskKind
+
+        queue.ask(CYCLE, MESSAGE, kind=AskKind.OPS)
+        with pytest.raises(ContinuationError, match="an ask already waits"):
+            queue.ask(CYCLE, "and a turn")
+
+
+class TestWhatAnErrandAskDelivered:
+    def test_finish_records_the_report_the_issues_and_the_sentence(
+        self, queue: ContinuationQueue
+    ) -> None:
+        from sodbreak.models.cycle import AskKind
+
+        queue.ask(CYCLE, MESSAGE, kind=AskKind.TICKETS)
+        claimed = queue.claim(by="box-7")
+        assert claimed is not None
+        done = queue.finish(
+            claimed,
+            result_key="reports/SOD-1/run-1.md",
+            filed=["SOD-9", "SOD-10"],
+            result_text="two issues cover the topic",
+        )
+        assert done.status is ContinuationStatus.DONE
+        assert done.turn == 0
+        assert done.result_key == "reports/SOD-1/run-1.md"
+        assert done.filed_issue_keys == ["SOD-9", "SOD-10"]
+        assert done.result_text == "two issues cover the topic"
+
+    def test_a_plain_finish_keeps_what_the_record_holds(self, queue: ContinuationQueue) -> None:
+        queue.ask(CYCLE, MESSAGE)
+        claimed = queue.claim()
+        assert claimed is not None
+        done = queue.finish(claimed, turn=2)
+        assert done.result_key == ""
+        assert done.filed_issue_keys == []

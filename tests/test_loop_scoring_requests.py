@@ -423,3 +423,33 @@ class TestFinish:
         store.race = True
         with pytest.raises(ScoreRequestError, match=TARGET):
             queue.finish(claimed)
+
+
+class TestAnotherProjectsScores:
+    """The index is shared, and a score runs one project's councils against its tree."""
+
+    def test_the_waiting_list_holds_this_project_alone(
+        self, queue: ScoreRequestQueue, records: MemoryRecordStore
+    ) -> None:
+        other = ScoreRequestQueue(records=records, project_id="other")
+        queue.ask(TARGET)
+        other.ask(TARGET)
+        assert [ask.project_id for ask in queue.waiting()] == [PROJECT]
+        assert [ask.project_id for ask in other.waiting()] == ["other"]
+
+    def test_a_claim_takes_this_project_alone(
+        self, queue: ScoreRequestQueue, records: MemoryRecordStore
+    ) -> None:
+        other = ScoreRequestQueue(records=records, project_id="other")
+        other.ask(TARGET)
+        assert queue.claim() is None
+        claimed = other.claim(by="box-7")
+        assert claimed is not None
+        assert claimed.project_id == "other"
+        assert claimed.claimed_by == "box-7"
+
+    def test_the_stamp_survives_the_finish(self, queue: ScoreRequestQueue) -> None:
+        queue.ask(TARGET)
+        claimed = queue.claim(by="box-7")
+        assert claimed is not None
+        assert queue.finish(claimed, scored=1).claimed_by == "box-7"

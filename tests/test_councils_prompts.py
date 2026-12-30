@@ -41,11 +41,13 @@ EXPECTED = (
     "plan.draft",
     "plan.merge",
     "plan.nomination",
+    "plan.rejection",
     "plan.revision",
     "plan.revision.no-others",
     "plan.scope.framework",
     "plan.scope.ticket",
     "plan.scope.ticket.no-targets",
+    "pr.ask",
     "verdict",
     "verdict.previous",
 )

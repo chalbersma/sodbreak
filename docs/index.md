@@ -68,6 +68,9 @@ loop
 act
 jira
 web
+auth
+projects
+asks
 cli
 running-locally
 deploying

@@ -89,13 +89,17 @@ class TestTheContractWithPydanticAi:
 
         Two sources count. pydantic-ai may read the variable in the provider constructor.
         Otherwise sodbreak has to pass the value as a constructor argument, which means the
-        entry needs a ``key``. The litellm entry is the second case.
+        entry needs a ``key``. The litellm entry is the second case. A switch, which is an
+        argument with ``accepts``, is the one exemption: the registry reads it itself to
+        decide whether the backend is configured, and it reaches no constructor on purpose.
 
         :param name: The provider name under test.
         """
         spec = PROVIDERS[name]
         source = inspect.getsource(infer_provider_class(spec.prefix).__init__)
         for arg in spec.args:
+            if arg.accepts:
+                continue
             read_by_pydantic_ai = arg.env_var in source
             passed_by_sodbreak = bool(arg.key)
             assert read_by_pydantic_ai or passed_by_sodbreak, (
@@ -402,15 +406,58 @@ class TestTheCheck:
         assert result.ok
         assert result.summary() == "ready"
 
-    def test_an_optional_value_never_blocks(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Bedrock signs through the boto3 chain, so nothing here is required.
+    def test_bedrock_is_off_with_neither_credential(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A local stack exports throwaway AWS keys, and the chain would pick those up.
 
         :param monkeypatch: The pytest environment patcher.
         """
         monkeypatch.delenv("AWS_REGION", raising=False)
+        monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+        monkeypatch.delenv("SODBREAK_PROVIDERS__BEDROCK__CREDENTIALS", raising=False)
+        result = check_provider("bedrock")
+        assert not result.ok
+        assert result.missing == (
+            "one of --bedrock-token ($AWS_BEARER_TOKEN_BEDROCK) or "
+            "--bedrock-credentials ($SODBREAK_PROVIDERS__BEDROCK__CREDENTIALS)",
+        )
+
+    def test_a_bearer_token_turns_bedrock_on(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "not-a-real-bedrock-token")
         result = check_provider("bedrock")
         assert result.ok
-        assert result.missing == ()
+        assert "--bedrock-token" in result.present
+
+    def test_the_chain_word_in_the_environment_turns_bedrock_on(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SODBREAK_PROVIDERS__BEDROCK__CREDENTIALS", "chain")
+        result = check_provider("bedrock")
+        assert result.ok
+        assert "--bedrock-credentials" in result.present
+
+    def test_any_other_word_reads_as_unset(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A typo must read as no consent rather than as consent."""
+        monkeypatch.setenv("SODBREAK_PROVIDERS__BEDROCK__CREDENTIALS", "yes")
+        assert not check_provider("bedrock").ok
+
+    def test_the_configured_opt_in_turns_bedrock_on(self) -> None:
+        table = resolve_providers({"bedrock": ProviderSettings(credentials="chain")})
+        result = check_provider("bedrock", providers=table)
+        assert result.ok
+        assert "--bedrock-credentials" in result.present
+
+    def test_the_opt_in_reaches_no_constructor(self) -> None:
+        """The chain is boto3's default, so the provider must be built with no argument."""
+        table = resolve_providers({"bedrock": ProviderSettings(credentials="chain")})
+        assert options_for("bedrock", providers=table) == {}
+        assert build_model("bedrock:m", providers=table) == "bedrock:m"
+
+    def test_the_opt_in_on_another_backend_raises(self) -> None:
+        with pytest.raises(ValueError, match="Only bedrock reads credentials"):
+            resolve_providers({"ollama": ProviderSettings(credentials="chain")})
+
+    def test_a_bedrock_role_fails_the_preflight_until_named(self) -> None:
+        assert missing_for_model("bedrock:global.anthropic.claude-sonnet-5-5") != ()
 
     def test_the_check_never_prints_a_credential(
         self,
@@ -490,8 +537,13 @@ class TestAnAbsentExtra:
 class TestTheRegistryWiring:
     """Cover what :class:`ModelRegistry` does with the provider layer."""
 
-    def test_the_preflight_names_the_broken_role(self) -> None:
-        """A role on an unreachable backend has to surface before a run."""
+    def test_the_preflight_names_the_broken_role(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A role on an unreachable backend has to surface before a run.
+
+        :param monkeypatch: The pytest environment patcher. Bedrock is off until named, so
+            the good role names it with a token.
+        """
+        monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "not-a-real-bedrock-token")
         registry = ModelRegistry(
             models={"good": "bedrock:global.anthropic.claude-sonnet-5-5", "bad": "litellm:m"}
         )

@@ -24,6 +24,7 @@ import pytest
 from sodbreak.jira.groom import GroomChannel
 from sodbreak.loop.continuations import ContinuationError
 from sodbreak.loop.engine import project_record
+from sodbreak.models.cycle import CycleStatus
 from sodbreak.models.score import (
     MAX_MATURITY,
     MIN_MATURITY,
@@ -48,6 +49,7 @@ from sodbreak.web.writer import (
     MaturityError,
     PauseError,
     ProposalError,
+    RejectError,
     RequeueError,
     ScoreError,
     StartNowError,
@@ -363,9 +365,10 @@ class TestRefusals:
 
 
 class TestTheDefaults:
-    def test_the_project_id_defaults(self, records: MemoryRecordStore) -> None:
-        """One default keeps a scratch run from needing configuration."""
-        assert StoreWriter(records=records).project_id == "sodbreak"
+    def test_the_project_id_is_required(self, records: MemoryRecordStore) -> None:
+        """A writer bound to no project would write into another project's records."""
+        with pytest.raises(TypeError):
+            StoreWriter(records=records)  # type: ignore[call-arg]
 
     def test_the_author_defaults_to_the_web(
         self,
@@ -1639,3 +1642,143 @@ class TestPauseQueue:
         with pytest.raises(PauseError):
             writer.pause_queue(True)
         assert read_state(records).queue_paused is False
+
+
+class TestRejectCycle:
+    """A person sends a delivered cycle back, and the next cycle reads why."""
+
+    @staticmethod
+    def deliver(records: MemoryRecordStore) -> None:
+        """Seed a done item whose latest cycle is done.
+
+        :param records: The record store.
+        """
+        put_work(records, make_work_item(status=WorkItemStatus.DONE, leased=False))
+        put_cycle(records, make_cycle())
+
+    def test_a_rejection_returns_the_item_to_the_queue_with_the_branch_discarded(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        self.deliver(records)
+        rejection = writer.reject(ISSUE_KEY, CYCLE_ID, "the parser rewrite was not asked for")
+        assert rejection.cycle_id == CYCLE_ID
+        item = WorkItem.model_validate(read_work(records).data)
+        assert item.status is WorkItemStatus.QUEUED
+        assert item.lease is None
+        assert item.discard_commits is True
+        assert item.refresh_from_origin is False
+        assert read_work(records).status == WorkItemStatus.QUEUED.value
+
+    def test_the_cycle_is_marked_and_the_note_is_stored(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        from sodbreak.loop.rejections import rejections_for
+        from sodbreak.storage.keys import cycle_key
+
+        self.deliver(records)
+        writer.reject(ISSUE_KEY, CYCLE_ID, "  wrong file  ", by="you@example.com")
+        held = records.get(*cycle_key(CYCLE_ID))
+        assert held is not None
+        assert held.data["rejected_by"] == "you@example.com"
+        assert held.data["rejected_at"] is not None
+        notes = rejections_for(records, ISSUE_KEY)
+        assert [one.note for one in notes] == ["wrong file"]
+        assert notes[0].by == "you@example.com"
+
+    def test_the_actor_lands_on_the_item(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        self.deliver(records)
+        writer.reject(ISSUE_KEY, CYCLE_ID, "no", by="you@example.com")
+        assert WorkItem.model_validate(read_work(records).data).requeued_by == "you@example.com"
+
+    def test_an_item_that_is_not_done_is_refused(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        put_work(records, make_work_item(status=WorkItemStatus.RUNNING))
+        put_cycle(records, make_cycle())
+        with pytest.raises(RejectError, match="needs done"):
+            writer.reject(ISSUE_KEY, CYCLE_ID, "no")
+
+    def test_an_older_cycle_is_refused(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """A rejection of an older cycle would describe a branch that no longer exists."""
+        from test_web_reader import OLD_CYCLE_ID
+
+        self.deliver(records)
+        with pytest.raises(RejectError, match="not the latest cycle"):
+            writer.reject(ISSUE_KEY, OLD_CYCLE_ID, "no")
+
+    def test_a_cycle_that_is_not_done_is_refused(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        put_work(records, make_work_item(status=WorkItemStatus.DONE, leased=False))
+        put_cycle(records, make_cycle(status=CycleStatus.FAILED))
+        with pytest.raises(RejectError, match=r"cycle .* needs done"):
+            writer.reject(ISSUE_KEY, CYCLE_ID, "no")
+
+    def test_a_second_rejection_is_refused(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        self.deliver(records)
+        writer.reject(ISSUE_KEY, CYCLE_ID, "no")
+        put_work(records, make_work_item(status=WorkItemStatus.DONE, leased=False))
+        with pytest.raises(RejectError, match="already rejected"):
+            writer.reject(ISSUE_KEY, CYCLE_ID, "again")
+
+    def test_an_unknown_item_and_an_unknown_cycle_are_refused(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        with pytest.raises(RejectError, match="no work item"):
+            writer.reject(ISSUE_KEY, CYCLE_ID, "no")
+        put_work(records, make_work_item(status=WorkItemStatus.DONE, leased=False))
+        with pytest.raises(RejectError, match="no cycle"):
+            writer.reject(ISSUE_KEY, CYCLE_ID, "no")
+
+    def test_a_long_note_is_refused(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        from sodbreak.loop.continuations import MAX_MESSAGE
+
+        self.deliver(records)
+        with pytest.raises(RejectError, match="refused"):
+            writer.reject(ISSUE_KEY, CYCLE_ID, "x" * (MAX_MESSAGE + 1))
+
+    def test_the_rejected_item_can_be_claimed_again(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        self.deliver(records)
+        writer.reject(ISSUE_KEY, CYCLE_ID, "no")
+        item = WorkItem.model_validate(read_work(records).data)
+        assert item.is_claimable(SEEDED_NOW)
+
+
+class TestTheActorStamps:
+    """Every actor shaped write records who pressed it."""
+
+    def test_a_requeue_names_the_person(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        put_work(records, make_work_item(status=WorkItemStatus.FAILED, leased=False))
+        assert writer.requeue(ISSUE_KEY, by="you@example.com").requeued_by == "you@example.com"
+
+    def test_a_start_names_the_person(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        put_work(records, make_work_item(status=WorkItemStatus.QUEUED, leased=False))
+        assert writer.start_now(ISSUE_KEY, by="you@example.com").started_by == "you@example.com"
+
+    def test_a_release_names_the_person(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        item = make_work_item(status=WorkItemStatus.QUEUED, leased=False)
+        put_work(records, item.model_copy(update={"labels": [*item.labels, WAIT_LABEL]}))
+        released = writer.release_wait(ISSUE_KEY, by="you@example.com")
+        assert released.released_by == "you@example.com"
+
+    def test_an_ask_carries_its_kind(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        from sodbreak.models.cycle import AskKind
+
+        put_cycle(records, make_cycle())
+        asked = writer.say(CYCLE_ID, "write it up", kind=AskKind.REPORT, by="you@example.com")
+        assert asked.kind is AskKind.REPORT
+        assert asked.asked_by == "you@example.com"

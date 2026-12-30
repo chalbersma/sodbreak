@@ -304,6 +304,7 @@ def make_run(
         council_id=council_id,
         target_id=target_id,
         cycle_id=cycle_id,
+        project_id=PROJECT_ID,
         shape_name="default",
         members=3,
         rounds=2,
@@ -488,6 +489,7 @@ def make_work_item(
     )
     return WorkItem(
         key=ISSUE_KEY,
+        project_id=PROJECT_ID,
         summary="Log every authentication failure",
         description="A reviewer asked for an audit trail on the login path.",
         issue_type="Task",
@@ -527,6 +529,7 @@ def make_question(
     return Question(
         id=question_id,
         issue_key=ISSUE_KEY,
+        project_id=PROJECT_ID,
         kind=QuestionKind.APPROVAL if options else QuestionKind.CLARIFICATION,
         text="Should the agent push the branch?",
         context="The Act stage reached an approval gate.",
@@ -1432,3 +1435,104 @@ class TestFromSettings:
         reader = StoreReader.from_settings(settings, records=records, blobs=blobs)
         assert reader.project_id == "other"
         assert reader.pass_level == 3
+
+
+class TestProjectIsolation:
+    """A reader bound to one project hands out nothing that belongs to another.
+
+    The work, question, and council keys carry no project, so the reader checks the field on
+    the record. A record from another project reads as absent, exactly as an unknown id does,
+    which is the object level check the ``api-authn-authz`` target asks for.
+    """
+
+    def test_another_projects_work_item_is_absent(
+        self, records: MemoryRecordStore, blobs: MemoryBlobStore
+    ) -> None:
+        put_work(records, make_work_item().model_copy(update={"project_id": "other"}))
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        assert reader.work_item(ISSUE_KEY) is None
+        assert reader.work_items() == []
+
+    def test_an_unstamped_work_item_is_absent_too(
+        self, records: MemoryRecordStore, blobs: MemoryBlobStore
+    ) -> None:
+        """An older record names no project, and `sodbreak storage migrate` stamps it."""
+        put_work(records, make_work_item().model_copy(update={"project_id": ""}))
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        assert reader.work_item(ISSUE_KEY) is None
+
+    def test_another_projects_question_is_absent(
+        self, records: MemoryRecordStore, blobs: MemoryBlobStore
+    ) -> None:
+        put_question(records, make_question().model_copy(update={"project_id": "other"}))
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        assert reader.question(ISSUE_KEY, OPEN_QUESTION_ID) is None
+        assert reader.questions(issue_key=ISSUE_KEY) == []
+        assert reader.open_questions() == []
+
+    def test_another_projects_council_is_absent(
+        self, records: MemoryRecordStore, blobs: MemoryBlobStore
+    ) -> None:
+        put_council(records, make_run().model_copy(update={"project_id": "other"}), make_ballots())
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        assert reader.council(COUNCIL_ID) is None
+
+    def test_another_projects_cycle_is_absent(
+        self, records: MemoryRecordStore, blobs: MemoryBlobStore
+    ) -> None:
+        put_cycle(records, make_cycle().model_copy(update={"project_id": "other"}))
+        reader = StoreReader(records=records, blobs=blobs, project_id=PROJECT_ID)
+        assert reader.cycle(CYCLE_ID) is None
+
+    def test_the_own_project_reads_everything(self, seeded: StoreReader) -> None:
+        assert seeded.work_item(ISSUE_KEY) is not None
+        assert seeded.question(ISSUE_KEY, OPEN_QUESTION_ID) is not None
+        assert seeded.council(COUNCIL_ID) is not None
+        assert seeded.cycle(CYCLE_ID) is not None
+
+
+class TestRejections:
+    """The work page lists what a person sent back, and nothing from another project."""
+
+    def test_an_item_with_none_reads_empty(self, seeded: StoreReader) -> None:
+        assert seeded.rejections(ISSUE_KEY) == []
+
+    def test_they_come_back_oldest_first(
+        self, seeded: StoreReader, records: MemoryRecordStore
+    ) -> None:
+        from sodbreak.loop.rejections import rejection_record
+        from sodbreak.models.project import Rejection
+
+        for cycle_id, minutes in ((CYCLE_ID, 10), (OLD_CYCLE_ID, 0)):
+            records.put(
+                rejection_record(
+                    Rejection(
+                        issue_key=ISSUE_KEY,
+                        cycle_id=cycle_id,
+                        note=f"note on {cycle_id}",
+                        by="you@example.com",
+                        at=SEEDED_NOW + dt.timedelta(minutes=minutes),
+                    )
+                )
+            )
+        assert [one.cycle_id for one in seeded.rejections(ISSUE_KEY)] == [OLD_CYCLE_ID, CYCLE_ID]
+
+    def test_an_unknown_item_reads_empty(self, seeded: StoreReader) -> None:
+        assert seeded.rejections("SOD-999") == []
+
+    def test_another_projects_item_reads_empty(
+        self, records: MemoryRecordStore, blobs: MemoryBlobStore
+    ) -> None:
+        """The item check runs first, so a foreign project sees no note at all."""
+        from sodbreak.loop.rejections import rejection_record
+        from sodbreak.models.project import Rejection
+
+        records.put(
+            rejection_record(
+                Rejection(
+                    issue_key=ISSUE_KEY, cycle_id=CYCLE_ID, note="x", by="a@b.c", at=SEEDED_NOW
+                )
+            )
+        )
+        other = StoreReader(records=records, blobs=blobs, project_id="other", pass_level=4)
+        assert other.rejections(ISSUE_KEY) == []

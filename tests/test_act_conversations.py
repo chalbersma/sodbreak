@@ -432,3 +432,40 @@ class TestTheDelete:
     async def test_an_absent_conversation_loses(self, store: BlobConversationStore) -> None:
         with pytest.raises(ConversationConflict):
             await store.delete_record(CONVERSATION, expected_revision="gone")
+
+
+class TestRedaction:
+    """A value the redactor knows never reaches the entries file."""
+
+    async def test_a_redacted_store_strips_the_value_from_each_line(
+        self, records: MemoryRecordStore, blobs: MemoryBlobStore
+    ) -> None:
+        from sodbreak.act.redaction import Redactor
+
+        value = "not-a-real-token-value-4e2a"
+        stores = ConversationStores(records, blobs)
+        store = stores.for_cycle(CYCLE, redactor=Redactor.of({"TOKEN": value}))
+        await store.write_record(
+            make_record(head_id="e-2"),
+            new_entries=[
+                make_ask("e-1", None, f"the token is {value}"),
+                make_answer("e-2", "e-1", f"I printed {value} twice: {value}"),
+            ],
+            expected_revision=None,
+        )
+        text = blobs.get_text(conversation_blob_key(CYCLE))
+        assert value not in text
+        assert text.count("[REDACTED:TOKEN]") == 3
+        # The lines still parse, so a later run reads its history.
+        history = await store.read_history("e-2")
+        assert len(history) == 2
+
+    async def test_no_redactor_writes_the_entries_as_they_are(
+        self, store: BlobConversationStore, blobs: MemoryBlobStore
+    ) -> None:
+        await store.write_record(
+            make_record(head_id="e-1"),
+            new_entries=[make_ask("e-1", None, "plain text")],
+            expected_revision=None,
+        )
+        assert "plain text" in blobs.get_text(conversation_blob_key(CYCLE))

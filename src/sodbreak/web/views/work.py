@@ -15,10 +15,12 @@ import datetime as dt
 from flask import Blueprint, abort, flash, redirect, render_template, request, url_for
 from werkzeug.wrappers import Response
 
+from sodbreak.models.auth import Role
 from sodbreak.models.work import WorkItemStatus
-from sodbreak.web.context import context
-from sodbreak.web.forms import ReleaseWaitForm, RequeueForm, StartNowForm
-from sodbreak.web.writer import RequeueError, StartNowError, WaitError
+from sodbreak.web.forms import RejectForm, ReleaseWaitForm, RequeueForm, StartNowForm
+from sodbreak.web.scope import scope
+from sodbreak.web.security import actor, requires
+from sodbreak.web.writer import RejectError, RequeueError, StartNowError, WaitError
 
 __all__ = ["bp"]
 
@@ -26,6 +28,7 @@ bp = Blueprint("work", __name__, url_prefix="/work")
 
 
 @bp.route("/")
+@requires(Role.WATCHER)
 def index() -> str:
     """List the work items, newest first.
 
@@ -38,7 +41,7 @@ def index() -> str:
 
     :returns: The page.
     """
-    ctx = context()
+    ctx = scope()
     wanted = request.args.get("status")
     status = WorkItemStatus(wanted) if wanted in set(WorkItemStatus) else None
     sprint = request.args.get("sprint") == "1"
@@ -54,13 +57,14 @@ def index() -> str:
 
 
 @bp.route("/<issue_key>")
+@requires(Role.WATCHER)
 def detail(issue_key: str) -> str:
     """Render one work item with its questions and its cycles.
 
     :param issue_key: The Jira issue key, such as ``SOD-412``.
     :returns: The page.
     """
-    ctx = context()
+    ctx = scope()
     item = ctx.reader.work_item(issue_key)
     if item is None:
         abort(404)
@@ -69,15 +73,60 @@ def detail(issue_key: str) -> str:
         item=item,
         questions=ctx.reader.questions(issue_key=issue_key),
         report=ctx.reader.report(item),
+        rejections=ctx.reader.rejections(issue_key),
         now=dt.datetime.now(tz=dt.UTC),
         form=RequeueForm(),
         start_form=StartNowForm(),
         release_form=ReleaseWaitForm(),
+        reject_form=RejectForm(),
         start_delay=ctx.settings.jira.start_delay_seconds,
     )
 
 
+@bp.route("/<issue_key>/reject", methods=["POST"])
+@requires(Role.ACTOR)
+def reject(issue_key: str) -> Response:
+    """Reject what the latest cycle delivered, and send the issue back to the queue.
+
+    The work page and the cycle page both post here, so the cycle id arrives in the form
+    rather than in the path. The writer refuses a cycle that is not the item's latest, so a
+    stale page cannot reject a branch that no longer exists.
+
+    The redirect goes back to where the person was. A post from the cycle page returns to
+    the cycle, because the rejection shows there as well, and a post from the work page
+    returns to the item.
+
+    :param issue_key: The Jira issue key.
+    :returns: A redirect back to the page the form was on.
+    """
+    form = RejectForm()
+    cycle_id = (form.cycle_id.data or "").strip()
+    back = (
+        url_for("cycles.detail", cycle_id=cycle_id)
+        if cycle_id and request.form.get("back") == "cycle"
+        else url_for("work.detail", issue_key=issue_key)
+    )
+    if not form.validate_on_submit():
+        if form.note.errors:
+            flash("the note is empty or too long. Say what went wrong, in a few lines.", "error")
+        else:
+            flash("that form is stale. Reload the page and try again.", "error")
+        return redirect(back)
+    try:
+        scope().writer.reject(issue_key, cycle_id, form.note.data or "", by=actor())
+    except RejectError as exc:
+        flash(str(exc), "error")
+    else:
+        flash(
+            f"{issue_key} is back in the queue. The next cycle starts from the default "
+            "branch and reads your note.",
+            "ok",
+        )
+    return redirect(back)
+
+
 @bp.route("/<issue_key>/requeue", methods=["POST"])
+@requires(Role.ACTOR)
 def requeue(issue_key: str) -> Response:
     """Return one failed work item to the queue.
 
@@ -110,8 +159,9 @@ def requeue(issue_key: str) -> Response:
     refresh = bool(form.refresh_from_origin.data)
     discard = bool(form.discard_commits.data)
     try:
-        context().writer.requeue(
+        scope().writer.requeue(
             issue_key,
+            by=actor(),
             token_multiplier=multiplier,
             refresh_from_origin=refresh,
             discard_commits=discard,
@@ -132,6 +182,7 @@ def requeue(issue_key: str) -> Response:
 
 
 @bp.route("/<issue_key>/start", methods=["POST"])
+@requires(Role.ACTOR)
 def start(issue_key: str) -> Response:
     """Start one held work item before its delay elapses.
 
@@ -150,7 +201,7 @@ def start(issue_key: str) -> Response:
         flash("that form is stale. Reload the page and try again.", "error")
         return redirect(url_for("work.detail", issue_key=issue_key))
     try:
-        context().writer.start_now(issue_key)
+        scope().writer.start_now(issue_key, by=actor())
     except StartNowError as exc:
         flash(str(exc), "error")
     else:
@@ -159,6 +210,7 @@ def start(issue_key: str) -> Response:
 
 
 @bp.route("/<issue_key>/release", methods=["POST"])
+@requires(Role.ACTOR)
 def release(issue_key: str) -> Response:
     """Let one waiting work item run once, despite its ``sb:wait`` label.
 
@@ -178,7 +230,7 @@ def release(issue_key: str) -> Response:
         flash("that form is stale. Reload the page and try again.", "error")
         return redirect(url_for("work.detail", issue_key=issue_key))
     try:
-        context().writer.release_wait(issue_key)
+        scope().writer.release_wait(issue_key, by=actor())
     except WaitError as exc:
         flash(str(exc), "error")
     else:

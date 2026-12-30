@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from sodbreak.logging import get_logger
-from sodbreak.models.cycle import Continuation, ContinuationStatus
+from sodbreak.models.cycle import AskKind, Continuation, ContinuationStatus
 from sodbreak.storage.base import Record, RecordKind
 from sodbreak.storage.keys import continuation_key, continuation_prefix, cycle_key
 
@@ -108,40 +108,56 @@ class ContinuationQueue:
     """Read and write the turns a person asked for.
 
     :ivar records: The record store.
+    :ivar project_id: The project whose turns the worker side reads. ``None`` reads every
+        project, which the platform queue page wants. A worker names its project, because the
+        status index is shared and a turn on another project's cycle would be run against the
+        wrong worktree, model table, and credentials.
     """
 
     records: RecordStore
+    project_id: str | None = None
 
     # --- the web side --------------------------------------------------------------------
 
-    def ask(self, cycle_id: str, message: str, *, by: str = "web") -> Continuation:
-        """Queue one Act turn on one cycle.
+    def ask(
+        self,
+        cycle_id: str,
+        message: str,
+        *,
+        by: str = "web",
+        kind: AskKind = AskKind.TURN,
+    ) -> Continuation:
+        """Queue one ask on one cycle.
 
         The write is small on purpose. It starts no cycle, because a web request must
         answer in milliseconds and a turn runs for minutes. The worker claims it on its
         next poll.
 
         :param cycle_id: The cycle to continue.
-        :param message: What to tell the Act run.
+        :param message: What to tell the run.
         :param by: Who asked. It goes into the record and the log line.
+        :param kind: What the person asked for. See :class:`~sodbreak.models.cycle.AskKind`.
         :raises ContinuationError: The message is blank or too long, the store holds no
-            such cycle, or a turn already waits on it.
-        :returns: The queued turn.
+            such cycle, or an ask already waits on it.
+        :returns: The queued ask.
         """
         text = message.strip()
         if not text:
-            raise ContinuationError("a turn needs a message saying what to do")
+            raise ContinuationError("an ask needs a message saying what to do")
         if len(text) > MAX_MESSAGE:
             raise ContinuationError(f"a message over {MAX_MESSAGE} characters is refused")
         pk, sk = cycle_key(cycle_id)
-        if self.records.get(pk, sk) is None:
+        cycle = self.records.get(pk, sk)
+        if cycle is None:
             raise ContinuationError(f"no cycle exists for {cycle_id}")
         if self.waiting_for(cycle_id) is not None:
-            raise ContinuationError(f"a turn already waits on {cycle_id}. Wait for it to run")
+            raise ContinuationError(f"an ask already waits on {cycle_id}. Wait for it to run")
         now = dt.datetime.now(tz=dt.UTC)
         ask = Continuation(
             id=uuid.uuid4().hex[:12],
             cycle_id=cycle_id,
+            project_id=str(cycle.data.get("project_id") or ""),
+            kind=kind,
             message=text,
             asked_by=by,
             created_at=now,
@@ -149,9 +165,10 @@ class ContinuationQueue:
         )
         self.records.put(continuation_record(ask, version=1, waiting=True))
         LOGGER.info(
-            "a person asked cycle %s for another turn",
+            "a person asked cycle %s for a %s",
             cycle_id,
-            extra={"cycle": cycle_id, "continuation": ask.id, "by": by},
+            kind,
+            extra={"cycle": cycle_id, "continuation": ask.id, "by": by, "kind": str(kind)},
         )
         return ask
 
@@ -187,19 +204,28 @@ class ContinuationQueue:
         """Return every turn waiting on a worker, oldest first.
 
         The index sorts newest first, and a queue serves the oldest ask first. So this
-        reverses what the index returns.
+        reverses what the index returns. A queue bound to a project keeps that project's
+        turns alone. A turn an older build wrote without a project is kept too, because the
+        alternative strands it in the index forever.
 
-        :param limit: Stop after this many turns.
+        :param limit: Stop after this many turns, after the project filter applies.
         :returns: The waiting turns, oldest first.
         """
         found = [
             Continuation.model_validate(record.data)
             for record in self.records.query_status(WAITING)
         ]
+        if self.project_id is not None:
+            found = [ask for ask in found if ask.project_id in ("", self.project_id)]
         found.sort(key=_asked_at)
         return found[:limit] if limit else found
 
-    def claim(self, accept: Callable[[Continuation], bool] | None = None) -> Continuation | None:
+    def claim(
+        self,
+        accept: Callable[[Continuation], bool] | None = None,
+        *,
+        by: str = "",
+    ) -> Continuation | None:
         """Take the oldest waiting turn, so no second worker runs it.
 
         The read and the write are two calls, so two workers can read the same turn. The
@@ -212,18 +238,19 @@ class ContinuationQueue:
         than after the claim.
 
         :param accept: Return False to leave one turn queued and read the next.
+        :param by: The worker taking the turn, recorded on it so a page can say who runs it.
         :returns: The claimed turn, or None when nothing waits, every waiting turn is
             refused, or another worker won.
         """
         for ask in self.waiting():
             if accept is not None and not accept(ask):
                 continue
-            claimed = self._move(ask, ContinuationStatus.RUNNING, waiting=False)
+            claimed = self._move(ask, ContinuationStatus.RUNNING, waiting=False, claimed_by=by)
             if claimed is not None:
                 LOGGER.info(
                     "a worker claimed a turn on cycle %s",
                     ask.cycle_id,
-                    extra={"cycle": ask.cycle_id, "continuation": ask.id},
+                    extra={"cycle": ask.cycle_id, "continuation": ask.id, "worker": by},
                 )
                 return claimed
         return None
@@ -234,19 +261,34 @@ class ContinuationQueue:
         *,
         turn: int = 0,
         error: str | None = None,
+        result_key: str = "",
+        filed: list[str] | None = None,
+        result_text: str = "",
     ) -> Continuation:
-        """Record how the turn ended.
+        """Record how the ask ended.
 
-        :param ask: The claimed turn.
-        :param turn: Which turn number the Act stage ran.
-        :param error: Why the turn failed. ``None`` records a success.
+        :param ask: The claimed ask.
+        :param turn: Which turn number the Act stage ran. An errand ask ran none.
+        :param error: Why the run failed. ``None`` records a success.
+        :param result_key: The blob key of the report a report ask wrote.
+        :param filed: The Jira issues a tickets ask filed.
+        :param result_text: What an errand ask concluded.
         :raises ContinuationError: Another writer changed the record first.
-        :returns: The finished turn.
+        :returns: The finished ask.
         """
         status = ContinuationStatus.FAILED if error else ContinuationStatus.DONE
-        moved = self._move(ask, status, waiting=False, turn=turn, error=error)
+        moved = self._move(
+            ask,
+            status,
+            waiting=False,
+            turn=turn,
+            error=error,
+            result_key=result_key,
+            filed=filed,
+            result_text=result_text,
+        )
         if moved is None:
-            raise ContinuationError(f"another writer changed the turn on {ask.cycle_id}")
+            raise ContinuationError(f"another writer changed the ask on {ask.cycle_id}")
         return moved
 
     def _move(
@@ -257,15 +299,25 @@ class ContinuationQueue:
         waiting: bool,
         turn: int = 0,
         error: str | None = None,
+        claimed_by: str = "",
+        result_key: str = "",
+        filed: list[str] | None = None,
+        result_text: str = "",
     ) -> Continuation | None:
         """Write one status change, and only if nothing else has.
 
-        :param ask: The turn to move.
+        :param ask: The ask to move.
         :param status: The status to write.
         :param waiting: Keep the record in the status index.
         :param turn: Which turn number the Act stage ran.
-        :param error: Why the turn failed.
-        :returns: The moved turn, or None when another writer changed it first.
+        :param error: Why the run failed.
+        :param claimed_by: The worker taking the ask. Empty keeps what the record holds.
+        :param result_key: The blob key of the report a report ask wrote. Empty keeps what
+            the record holds.
+        :param filed: The Jira issues a tickets ask filed. ``None`` keeps what the record
+            holds.
+        :param result_text: What an errand ask concluded. Empty keeps what the record holds.
+        :returns: The moved ask, or None when another writer changed it first.
         """
         pk, sk = continuation_key(ask.cycle_id, ask.id)
         found = self.records.get(pk, sk)
@@ -277,6 +329,10 @@ class ContinuationQueue:
                 "status": status,
                 "turn": turn or stored.turn,
                 "error": error,
+                "claimed_by": claimed_by or stored.claimed_by,
+                "result_key": result_key or stored.result_key,
+                "filed_issue_keys": list(filed) if filed is not None else stored.filed_issue_keys,
+                "result_text": result_text or stored.result_text,
                 "updated_at": dt.datetime.now(tz=dt.UTC),
             }
         )

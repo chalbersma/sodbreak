@@ -64,6 +64,7 @@ __all__ = [
     "FrameworkTicket",
     "IssueSummary",
     "Lease",
+    "NoteKind",
     "Question",
     "QuestionKind",
     "QuestionStatus",
@@ -219,6 +220,14 @@ class WorkItem(BaseModel):
     """
 
     key: str = Field(min_length=1, description="The Jira issue key, such as SOD-412.")
+    project_id: str = Field(
+        default="",
+        description=(
+            "The project whose queue this issue came from. The work key carries no project, "
+            "so this is what a page checks before it shows the item. Empty means a record an "
+            "older build wrote, which `sodbreak storage migrate` stamps."
+        ),
+    )
     summary: str = Field(default="")
     description: str = Field(default="")
     issue_type: str = Field(default="")
@@ -278,6 +287,13 @@ class WorkItem(BaseModel):
     discard_commits: bool = Field(
         default=False,
         description="Throw the work branch away and start the next cycle from the default branch.",
+    )
+    requeued_by: str = Field(
+        default="", description="Who last returned this item to the queue, or rejected a cycle."
+    )
+    started_by: str = Field(default="", description="Who waived the start delay, when someone did.")
+    released_by: str = Field(
+        default="", description="Who last released the sb:wait hold, when someone did."
     )
     report_key: str = Field(
         default="",
@@ -544,6 +560,10 @@ class Question(BaseModel):
 
     id: str = Field(min_length=1)
     issue_key: str = Field(min_length=1)
+    project_id: str = Field(
+        default="",
+        description="The project the issue belongs to. Empty means an older record.",
+    )
     kind: QuestionKind = QuestionKind.CLARIFICATION
     text: str = Field(min_length=1)
     context: str = Field(default="", description="What the loop was doing when it asked.")
@@ -616,19 +636,61 @@ class StageBar(BaseModel):
     minutes: int = Field(ge=0)
 
 
+class NoteKind(enum.StrEnum):
+    """What one row of the weekly summary reports.
+
+    A delivered cycle was the only row for a long time, and the chart drew one bar per
+    stage. The other kinds exist so the week says what else happened to the issue: a cycle
+    that failed, a cycle a person sent back, a thing a person asked for, a commit a person
+    pushed by hand that a rebase carried along, and the rebase itself. The chart draws a
+    failed or rejected row as a critical bar and a commit or a rebase as a milestone, so
+    the week reads at a glance.
+    """
+
+    CYCLE = "cycle"
+    FAILED = "failed"
+    REJECTED = "rejected"
+    ASK = "ask"
+    FOREIGN_COMMIT = "foreign_commit"
+    REBASE = "rebase"
+
+    @property
+    def is_critical(self) -> bool:
+        """Report whether the chart tags this row as critical.
+
+        :returns: True for a failed and a rejected cycle.
+        """
+        return self in (NoteKind.FAILED, NoteKind.REJECTED)
+
+    @property
+    def is_milestone(self) -> bool:
+        """Report whether the chart draws this row as a point rather than a bar.
+
+        :returns: True for a foreign commit and a rebase.
+        """
+        return self in (NoteKind.FOREIGN_COMMIT, NoteKind.REBASE)
+
+
 class CycleNote(BaseModel):
-    """What one successful cycle delivered, in prose a person can read.
+    """One row of a week's work on an issue, in prose a person can read.
 
     One note is written once and never rewritten. A cycle that runs on Friday must not pay
     a model to restate Monday's work, so the comment assembles the stored notes instead.
 
-    :ivar finished_at: When the cycle finished, in UTC. :meth:`IssueSummary.days` converts
+    :ivar kind: What the row reports. A record from before kinds existed is a cycle.
+    :ivar finished_at: When the row's moment was, in UTC. :meth:`IssueSummary.days` converts
         it, and nothing else reads a zone.
-    :ivar headline: The commit subject the cycle already wrote.
+    :ivar headline: The commit subject the cycle already wrote, or the one line the row has.
     :ivar body: The paragraph the summarizer wrote, or the headline when no model ran.
+    :ivar sha: The commit a foreign commit row names.
+    :ivar author: Who did the thing the row reports: the person who pushed the commit, the
+        person who rejected the cycle, or the person who asked.
+    :ivar ask_kind: What an ask row asked for.
+    :ivar reason: Why a failed or a rejected row happened, in one line.
     """
 
     cycle_id: str = Field(min_length=1)
+    kind: NoteKind = NoteKind.CYCLE
     finished_at: datetime
     headline: str = Field(default="")
     body: str = Field(default="")
@@ -636,6 +698,33 @@ class CycleNote(BaseModel):
     stage_bars: list[StageBar] = Field(default_factory=list)
     usd: float = Field(default=0.0, ge=0.0)
     tokens: int = Field(default=0, ge=0)
+    sha: str = Field(default="")
+    author: str = Field(default="")
+    ask_kind: str = Field(default="")
+    reason: str = Field(default="")
+
+    def key(self) -> tuple[str, str, str]:
+        """Return what makes this row the same row as another.
+
+        A cycle and its rejection share a cycle id and differ in kind. Two foreign commits
+        share a kind and a cycle and differ in sha. So all three take part.
+
+        :returns: The kind, the cycle id, and the sha.
+        """
+        return (str(self.kind), self.cycle_id, self.sha)
+
+    def order(self) -> tuple[datetime, str, str, str]:
+        """Return the sort key that makes a week render the same bytes every time.
+
+        Two rows in one minute would otherwise take the order the store returned them in,
+        and the chart and the comment would differ between two renders of one record.
+
+        :returns: The moment, then the kind, the cycle id, and the sha.
+        """
+        moment = self.finished_at
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        return (moment, str(self.kind), self.cycle_id, self.sha)
 
 
 class IssueSummary(BaseModel):
@@ -678,27 +767,42 @@ class IssueSummary(BaseModel):
         """
         return ZoneInfo(self.timezone)
 
-    def holds(self, cycle_id: str) -> bool:
-        """Report whether this week already covers one cycle.
+    def holds(self, cycle_id: str, *, kind: NoteKind = NoteKind.CYCLE, sha: str = "") -> bool:
+        """Report whether this week already covers one row.
 
-        A report may replay, and a second note for one cycle would double the day entry.
+        A report may replay, and a second note for one row would double the day entry. A
+        cycle and its rejection are two rows on one cycle, so the kind takes part, and two
+        foreign commits on one cycle differ in sha.
 
         :param cycle_id: The cycle to look for.
-        :returns: True when a note for that cycle exists.
+        :param kind: The kind of row.
+        :param sha: The commit, for a foreign commit row.
+        :returns: True when that row exists.
         """
-        return any(note.cycle_id == cycle_id for note in self.notes)
+        wanted = (str(kind), cycle_id, sha)
+        return any(note.key() == wanted for note in self.notes)
+
+    def cycle_notes(self) -> list[CycleNote]:
+        """Return the rows that report a delivered cycle.
+
+        The header counts cycles, and a failed cycle or an ask is not one.
+
+        :returns: The cycle rows, in stored order.
+        """
+        return [note for note in self.notes if note.kind is NoteKind.CYCLE]
 
     def days(self) -> list[tuple[date, list[CycleNote]]]:
         """Group the notes by calendar day, oldest first.
 
         The comment body and the chart both read this one method, so the two cannot
-        disagree about which day a cycle belongs to.
+        disagree about which day a cycle belongs to. The order inside a day is
+        :meth:`CycleNote.order`, so two renders of one record produce one byte sequence.
 
         :returns: One pair per day. Each pair holds the date and its notes, oldest first.
         """
         zone = self.zone()
         grouped: dict[date, list[CycleNote]] = defaultdict(list)
-        for note in sorted(self.notes, key=lambda held: held.finished_at):
+        for note in sorted(self.notes, key=CycleNote.order):
             moment = note.finished_at
             if moment.tzinfo is None:
                 moment = moment.replace(tzinfo=UTC)

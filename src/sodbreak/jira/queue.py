@@ -148,6 +148,8 @@ class WorkQueue:
     :ivar start_delay_seconds: How long a new issue waits after Jira created it. ``0``
         starts work on the next poll. The default is ``0`` rather than the configured
         21600, because a caller that builds the queue by hand asks for no delay.
+    :ivar project_id: The project this queue feeds. Every item the refresh writes carries
+        it, because the work key alone names no project.
     """
 
     client: JiraClient
@@ -156,6 +158,7 @@ class WorkQueue:
     owner: str = ""
     branch_prefix: str = "sodbreak/"
     start_delay_seconds: int = 0
+    project_id: str = ""
 
     def __post_init__(self) -> None:
         """Fill in the owner when the caller left it empty."""
@@ -186,6 +189,7 @@ class WorkQueue:
             owner=owner,
             branch_prefix=settings.forge.branch_prefix,
             start_delay_seconds=settings.jira.start_delay_seconds,
+            project_id=settings.project.id,
         )
 
     def stored(self, issue_key: str) -> tuple[WorkItem, int] | None:
@@ -246,7 +250,10 @@ class WorkQueue:
         in_sprint = self.client.active_sprint_keys()
         for issue in issues:
             fresh = self.client.work_item(issue).model_copy(
-                update={"in_active_sprint": issue.get("key") in in_sprint}
+                update={
+                    "in_active_sprint": issue.get("key") in in_sprint,
+                    "project_id": self.project_id,
+                }
             )
             held = self.stored(fresh.key)
             if held is None:
@@ -256,6 +263,9 @@ class WorkQueue:
             item, version = held
             merged = item.model_copy(
                 update={
+                    # The project is stamped on every refresh, so a record an older build
+                    # wrote picks it up on the next poll with no migration.
+                    "project_id": self.project_id or item.project_id,
                     "in_active_sprint": fresh.in_active_sprint,
                     "summary": fresh.summary,
                     "description": fresh.description,
@@ -465,18 +475,27 @@ class WorkQueue:
         return self.set_status(issue_key, WorkItemStatus.QUEUED, release=True)
 
     def by_status(self, status: WorkItemStatus, *, limit: int | None = None) -> list[WorkItem]:
-        """Read every work item carrying one status, newest first.
+        """Read every work item of this project carrying one status, newest first.
+
+        The status index is shared by every project, so a queue bound to one project drops
+        the items of the others here. A queue bound to no project reads them all, which is
+        what a store-wide supervisor wants. An item an older build wrote without a project
+        stays visible to every queue, because the next refresh stamps it and dropping it in
+        the meantime would hide a live lease.
 
         :param status: The status to read.
-        :param limit: Stop after this many items.
+        :param limit: Stop after this many items, before the project filter applies.
         :returns: The items, newest first.
         """
         records = self.records.query_status(status.value, limit=limit)
-        return [
+        items = [
             WorkItem.model_validate(record.data)
             for record in records
             if record.kind is RecordKind.WORK
         ]
+        if not self.project_id:
+            return items
+        return [item for item in items if item.project_id in ("", self.project_id)]
 
     def expired(self, *, limit: int | None = None) -> list[WorkItem]:
         """Read every leased item whose lease has lapsed.

@@ -198,6 +198,13 @@ Three things a cloud install needs that the chart does not create:
 - **A Secret.** `secrets.existingSecret` turns the chart's own Secret template off and points
   every `secretRef` at a Secret something else wrote, such as an External Secrets operator.
 
-The dashboard has no authentication. Every page that writes a record is reachable by whoever
-reaches the host, so an Ingress needs an authenticating proxy in front of it. `NOTES.txt`
-repeats that warning on every install.
+The dashboard authenticates every request. A page needs a session an OIDC login opened, and an
+API call needs a bearer token, so an Ingress publishes nothing a stranger can use. It does
+need the issuer and the client id in `config`, the client secret in the Secret, and the first
+admins in `SODBREAK_AUTH_ADMINS`, or every page answers with a login redirect nobody can
+follow. Three more secrets belong in the same Secret: `SODBREAK_API_TOKEN_KEY` signs the API
+tokens, `SODBREAK_SECRETS_KEY` encrypts the per project secret store, and
+`SODBREAK_OIDC_CLIENT_SECRET` completes the login. The local values set
+`SODBREAK_AUTH_DEV_USER` instead, which signs every request in as an admin, and `NOTES.txt`
+warns on every install that such a release must stay behind `make port-forward`. See
+[authentication](auth.md).

@@ -130,6 +130,31 @@ path. The two paths differ, so `sandbox_capability` returns the one `FileSystem`
 `DockerContainer` exposes no mount parameter, so the bind mount goes through `docker_args`.
 That is the documented route.
 
+### A project secret stays out of every record
+
+A project owner can mark a secret for the sandbox, and the value then reaches the container
+as an environment variable through the same `docker_args` the mounts use. The Jira token and
+the forge token never do. They run on the host, in the client and the push, and the sandbox
+has no use for them. See [project secrets](projects.md#secrets).
+
+Three things keep an exposed value inside the container.
+
+1. `FileSystem` carries `denied_patterns` for `.env`, `.env.*`, `*.pem`, `*.key`, `secrets*`,
+   and `/run/secrets/**`, so those files are unreadable rather than only unwritable. The
+   harness default protects them from a write and leaves them readable, and a readable `.env`
+   is a credential in the message history.
+2. A `ToolGuardrail` joins the capability list whenever a secret is exposed. It reads every
+   tool result before the model does and replaces each known value with `[REDACTED:NAME]`.
+   It redacts rather than refuses, because the tool has already run and refusing the result
+   would lose the work while teaching nothing.
+3. The executor redacts its result against the same values before it returns, and the
+   conversation store redacts every entry line before it appends it. So the stage record,
+   the transcript blob, and the saved history never hold a value, whatever route it took.
+
+A value shorter than six characters is never redacted, because it would also match ordinary
+text and blank out the transcript. The local workspace gets no value at all, because the
+agent then runs in this process's own environment and nothing should widen that.
+
 ### A worker in a pod still reaches a daemon
 
 The Helm chart runs the worker in Kubernetes, and a pod has no docker daemon. So

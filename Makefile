@@ -130,7 +130,12 @@ dev: ## Serve the dashboard and the API against an in-memory store on port 8000
 	# file, and this file is tracked. A generated key changes on every reload, so a form the
 	# browser opened before a code change reports itself stale. Reload the page and retry.
 	# Export SODBREAK_WEB_SECRET_KEY from .envrc to hold one key across a restart.
+	#
+	# The dev user signs every request in as a platform admin, with no identity provider.
+	# It refuses to coexist with SODBREAK_AUTH_ISSUER, so a shell that exports a real issuer
+	# has to unset it to use this target.
 	SODBREAK_STORAGE_BACKEND=memory \
+	SODBREAK_AUTH_DEV_USER=dev@example.invalid \
 		$(UV) run sodbreak serve --debug
 
 .PHONY: dev-check
@@ -353,6 +358,12 @@ deploy-local: ## Install or upgrade the release in the local cluster
 		--set-string config.SODBREAK_FORGE_MIRROR_ROOT="$(PWD)/var/mirrors" \
 		--set-string config.SODBREAK_FORGE_WORKTREE_ROOT="$(PWD)/var/worktrees" \
 		$(call forward-secret,SODBREAK_WEB_SECRET_KEY) \
+		$(call forward-secret,SODBREAK_API_TOKEN_KEY) \
+		$(call forward-secret,SODBREAK_SECRETS_KEY) \
+		$(call forward-secret,SODBREAK_OIDC_CLIENT_SECRET) \
+		$(call forward-config,SODBREAK_AUTH_ISSUER) \
+		$(call forward-config,SODBREAK_AUTH_CLIENT_ID) \
+		$(call forward-config,SODBREAK_AUTH_ADMINS) \
 		$(call forward-config,SODBREAK_JIRA_URL) \
 		$(call forward-config,SODBREAK_JIRA_PROJECT_KEY) \
 		$(call forward-config,SODBREAK_JIRA_EPIC) \
@@ -376,7 +387,8 @@ deploy-local: ## Install or upgrade the release in the local cluster
 		$(call forward-config,OLLAMA_BASE_URL) \
 		$(call forward-secret,LITELLM_API_KEY) \
 		$(call forward-config,LITELLM_API_BASE) \
-		$(call forward-secret,AWS_BEARER_TOKEN_BEDROCK)
+		$(call forward-secret,AWS_BEARER_TOKEN_BEDROCK) \
+		$(call forward-config,SODBREAK_PROVIDERS__BEDROCK__CREDENTIALS)
 	# The upgrade alone does not roll a pod after `make image-load`. The tag stays
 	# `:local` and the pull policy is `Never`, so the pod spec is identical and Kubernetes
 	# has nothing to replace. The checksum annotations roll a pod when the ConfigMap or the

@@ -70,9 +70,19 @@ SUBCOMMANDS: tuple[Subcommand, ...] = (
         help="List the model backends sodbreak can reach, and check that a run can start.",
     ),
     Subcommand(
+        name="project",
+        module="project_cmd",
+        help="List, create, and change the projects one deployment serves.",
+    ),
+    Subcommand(
+        name="secret",
+        module="secret_cmd",
+        help="Set, list, and delete the encrypted secrets of one project.",
+    ),
+    Subcommand(
         name="serve",
         module="serve_cmd",
-        help="Serve the dashboard and the read-only JSON API.",
+        help="Serve the dashboard and the JSON API.",
     ),
     Subcommand(
         name="storage",
@@ -85,6 +95,11 @@ SUBCOMMANDS: tuple[Subcommand, ...] = (
         help="List, show, or validate the markdown policy files councils score against.",
     ),
     Subcommand(
+        name="user",
+        module="user_cmd",
+        help="Grant platform admins, disable accounts, and mint API tokens.",
+    ),
+    Subcommand(
         name="work",
         module="work_cmd",
         help="Read the Jira work queue, and start one held issue before its delay elapses.",
@@ -92,7 +107,7 @@ SUBCOMMANDS: tuple[Subcommand, ...] = (
     Subcommand(
         name="worker",
         module="worker_cmd",
-        help="Poll the Jira queue and run one cycle per claimed issue.",
+        help="Poll every enabled project's Jira queue and run one cycle per claimed issue.",
     ),
 )
 

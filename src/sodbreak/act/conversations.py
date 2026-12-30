@@ -81,6 +81,7 @@ from sodbreak.storage.keys import conversation_blob_key, conversation_key, conve
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from collections.abc import Sequence
 
+    from sodbreak.act.redaction import Redactor
     from sodbreak.storage.base import BlobStore, RecordStore
 
 __all__ = [
@@ -121,13 +122,18 @@ class ConversationStores:
         self._records = records
         self._blobs = blobs
 
-    def for_cycle(self, cycle_id: str) -> BlobConversationStore:
+    def for_cycle(
+        self, cycle_id: str, *, redactor: Redactor | None = None
+    ) -> BlobConversationStore:
         """Return the store that covers one cycle.
 
         :param cycle_id: The cycle.
+        :param redactor: What to strip from every entry before it is written. The executor
+            passes the one it built from the project's sandbox secrets. ``None`` writes the
+            entries as they are.
         :returns: The store.
         """
-        return BlobConversationStore(self._records, self._blobs, cycle_id)
+        return BlobConversationStore(self._records, self._blobs, cycle_id, redactor=redactor)
 
 
 class BlobConversationStore(ConversationStore):
@@ -139,18 +145,29 @@ class BlobConversationStore(ConversationStore):
     :param records: Where the records go.
     :param blobs: Where the entries go.
     :param cycle_id: The cycle every conversation in this store belongs to.
+    :param redactor: What to strip from every entry before it is written. See
+        :mod:`sodbreak.act.redaction`.
     """
 
-    def __init__(self, records: RecordStore, blobs: BlobStore, cycle_id: str) -> None:
+    def __init__(
+        self,
+        records: RecordStore,
+        blobs: BlobStore,
+        cycle_id: str,
+        *,
+        redactor: Redactor | None = None,
+    ) -> None:
         """Hold the two stores and the cycle.
 
         :param records: Where the records go.
         :param blobs: Where the entries go.
         :param cycle_id: The cycle every conversation in this store belongs to.
+        :param redactor: What to strip from every entry before it is written.
         """
         self._records = records
         self._blobs = blobs
         self._cycle_id = cycle_id
+        self._redactor = redactor
 
     @property
     def cycle_id(self) -> str:
@@ -269,10 +286,14 @@ class BlobConversationStore(ConversationStore):
         if not self._head_exists(record.head_id, new_entries):
             raise ConversationConflict(record.conversation_id)
         if new_entries:
-            self._blobs.append_lines(
-                self.entries_key,
-                [ENTRY_ADAPTER.dump_json(entry).decode() for entry in new_entries],
-            )
+            # The redaction runs on the serialized line rather than on the entry, because a
+            # message carries its text in several part types and one string replace covers
+            # them all. A redacted line still parses, because a secret value never spans a
+            # JSON delimiter.
+            lines = [ENTRY_ADAPTER.dump_json(entry).decode() for entry in new_entries]
+            if self._redactor is not None:
+                lines = [self._redactor.text(line) for line in lines]
+            self._blobs.append_lines(self.entries_key, lines)
         pk, sk = conversation_key(self._cycle_id, record.conversation_id)
         payload: dict[str, Any] = {
             "cycle_id": self._cycle_id,

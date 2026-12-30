@@ -104,11 +104,13 @@ class ScoreRequestQueue:
     """Read and write the scores a person asked for.
 
     :ivar records: The record store.
-    :ivar project_id: Which project the scores belong to.
+    :ivar project_id: Which project the scores belong to. It is required rather than
+        defaulted, so a queue bound to no project fails at construction rather than writing
+        another project's asks.
     """
 
     records: RecordStore
-    project_id: str = "sodbreak"
+    project_id: str
 
     # --- the web side --------------------------------------------------------------------
 
@@ -179,10 +181,12 @@ class ScoreRequestQueue:
     # --- the worker side -----------------------------------------------------------------
 
     def waiting(self, limit: int | None = None) -> list[ScoreRequest]:
-        """Return every score waiting on a worker, oldest first.
+        """Return every score of this project waiting on a worker, oldest first.
 
         The index sorts newest first, and a queue serves the oldest ask first. So this
-        reverses what the index returns.
+        reverses what the index returns. The index is shared by every project, and a score
+        runs the councils of one project against that project's tree, so another project's
+        requests are dropped here.
 
         :param limit: Stop after this many requests.
         :returns: The waiting requests, oldest first.
@@ -191,10 +195,11 @@ class ScoreRequestQueue:
             ScoreRequest.model_validate(record.data)
             for record in self.records.query_status(WAITING)
         ]
+        found = [ask for ask in found if ask.project_id == self.project_id]
         found.sort(key=_asked_at)
         return found[:limit] if limit else found
 
-    def claim(self) -> ScoreRequest | None:
+    def claim(self, *, by: str = "") -> ScoreRequest | None:
         """Take the oldest waiting score, so no second worker runs it.
 
         The read and the write are two calls, so two workers can read the same request. The
@@ -202,15 +207,16 @@ class ScoreRequestQueue:
         ``None`` and polls again. Two councils on one target would cost twice and answer
         once, so this matters more here than in most claims.
 
+        :param by: The worker taking the score, recorded on it so a page can say who runs it.
         :returns: The claimed request, or None when nothing waits or another worker won.
         """
         for ask in self.waiting():
-            claimed = self._move(ask, ScoreRequestStatus.RUNNING, waiting=False)
+            claimed = self._move(ask, ScoreRequestStatus.RUNNING, waiting=False, claimed_by=by)
             if claimed is not None:
                 LOGGER.info(
                     "a worker claimed the score of %s",
                     ask.target_id,
-                    extra={"project": ask.project_id, "target": ask.target_id},
+                    extra={"project": ask.project_id, "target": ask.target_id, "worker": by},
                 )
                 return claimed
         return None
@@ -255,6 +261,7 @@ class ScoreRequestQueue:
         waiting: bool,
         scored: int = 0,
         error: str | None = None,
+        claimed_by: str = "",
     ) -> ScoreRequest | None:
         """Write one status change, and only if nothing else has.
 
@@ -263,6 +270,7 @@ class ScoreRequestQueue:
         :param waiting: Keep the record in the status index.
         :param scored: How many targets the run scored.
         :param error: Why the run failed.
+        :param claimed_by: The worker taking the score. Empty keeps what the record holds.
         :returns: The moved request, or None when another writer changed it first.
         """
         found = self._record(ask.target_id)
@@ -274,6 +282,7 @@ class ScoreRequestQueue:
                 "status": status,
                 "scored": scored or stored.scored,
                 "error": error,
+                "claimed_by": claimed_by or stored.claimed_by,
                 "updated_at": dt.datetime.now(tz=dt.UTC),
             }
         )

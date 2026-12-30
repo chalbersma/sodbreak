@@ -18,8 +18,11 @@ Submodules
    sodbreak.cli.cycle_cmd
    sodbreak.cli.llm_cmd
    sodbreak.cli.main
+   sodbreak.cli.project_cmd
+   sodbreak.cli.secret_cmd
    sodbreak.cli.serve_cmd
    sodbreak.cli.storage_cmd
    sodbreak.cli.targets_cmd
+   sodbreak.cli.user_cmd
    sodbreak.cli.work_cmd
    sodbreak.cli.worker_cmd

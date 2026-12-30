@@ -16,15 +16,18 @@ from typing import Any
 
 import marshmallow as ma
 
-from sodbreak.models.cycle import CycleStatus, Stage
+from sodbreak.loop.continuations import MAX_MESSAGE
+from sodbreak.models.cycle import AskKind, CycleStatus, Stage
 from sodbreak.models.work import QuestionStatus, WorkItemStatus
 from sodbreak.web.reader import DEFAULT_LIMIT
 from sodbreak.web.writer import MAX_TOKEN_MULTIPLIER
 
 __all__ = [
     "MAX_LIMIT",
+    "AskArgs",
     "CycleListArgs",
     "QuestionListArgs",
+    "RejectArgs",
     "RequeueArgs",
     "StageArgs",
     "TargetListArgs",
@@ -182,4 +185,54 @@ class TargetListArgs(_Args):
         allow_none=True,
         validate=ma.validate.Range(min=1, max=10),
         metadata={"description": "Return the targets active at this project maturity."},
+    )
+
+
+class RejectArgs(_Args):
+    """What a rejection names: the cycle it rejects and the note the next cycle reads.
+
+    Both are required. A rejection with no cycle could reject the wrong one, and a rejection
+    with no note sends the next cycle back to the same mistake with no word about it.
+    """
+
+    cycle_id = ma.fields.String(
+        required=True,
+        validate=ma.validate.Length(min=1),
+        metadata={"description": "The cycle to reject. It has to be the item's latest."},
+    )
+    note = ma.fields.String(
+        required=True,
+        validate=ma.validate.Length(min=1, max=MAX_MESSAGE),
+        metadata={
+            "description": (
+                "What went wrong and what to do instead. The next cycle's planning council "
+                "and Act agent both read it."
+            )
+        },
+    )
+
+
+class AskArgs(_Args):
+    """What a person asks one cycle for.
+
+    The kind defaults to a turn, which is what the route meant before kinds existed, so an
+    older client keeps working unchanged.
+    """
+
+    kind = ma.fields.Enum(
+        AskKind,
+        by_value=True,
+        load_default=AskKind.TURN,
+        metadata={
+            "description": (
+                "turn runs another Act turn. pr finishes the work and delivers a pull "
+                "request. report, tickets, and ops run an errand over the cycle's issue, "
+                "narrowed to the message. rebase moves the branch onto the default branch."
+            )
+        },
+    )
+    message = ma.fields.String(
+        required=True,
+        validate=ma.validate.Length(min=1, max=MAX_MESSAGE),
+        metadata={"description": "What to tell the run."},
     )

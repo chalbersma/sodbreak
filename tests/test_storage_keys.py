@@ -71,6 +71,37 @@ class TestPartitions:
     def test_a_worker_heartbeat_names_the_worker_in_its_sort_key(self) -> None:
         assert keys.worker_key("box-1234") == ("WORKER", "WORKER#box-1234")
 
+    def test_the_project_configuration_sits_beside_the_project_record(self) -> None:
+        """A sibling sort key, so an owner's edit never races the engine's META write."""
+        project, meta = keys.project_key("sodbreak")
+        partition, sort = keys.project_config_key("sodbreak")
+        assert partition == project
+        assert sort == keys.PROJECT_CONFIG
+        assert sort != meta
+
+    @pytest.mark.parametrize(
+        "builder",
+        [
+            lambda: keys.project_secret_key("sodbreak", "JIRA_TOKEN"),
+            lambda: keys.target_override_key("sodbreak", "zen-explicit"),
+        ],
+    )
+    def test_a_secret_and_an_override_share_the_project_partition(self, builder) -> None:
+        project, _ = keys.project_key("sodbreak")
+        assert builder()[0] == project
+
+    def test_a_user_is_its_own_partition(self) -> None:
+        assert keys.user_key("you@example.com") == ("USER#you@example.com", "META")
+
+    def test_a_session_and_a_token_share_the_user_partition(self) -> None:
+        user, _ = keys.user_key("you@example.com")
+        assert keys.session_key("you@example.com", "s-1") == (user, "SESSION#s-1")
+        assert keys.api_token_key("you@example.com", "j-1") == (user, "TOKEN#j-1")
+
+    def test_a_rejection_shares_the_work_partition(self) -> None:
+        work, _ = keys.work_key("SOD-412")
+        assert keys.rejection_key("SOD-412", "cy-1") == (work, "REJECTION#cy-1")
+
 
 class TestSortOrder:
     """A prefix query has to return run order, not alphabetical order."""
@@ -153,6 +184,46 @@ class TestPrefixes:
     def test_the_worker_prefix_excludes_the_meta_sort_key(self) -> None:
         """Nothing writes a META record there today, and this says it cannot creep in."""
         assert not keys.META.startswith(keys.worker_prefix())
+
+    def test_the_target_state_prefix_excludes_an_override(self) -> None:
+        """``TARGET#`` and ``TARGETDEF#`` look alike, and the separator keeps them apart."""
+        _, state_prefix = keys.target_state_key("sodbreak", "")
+        assert not keys.target_override_key("sodbreak", "zen-a")[1].startswith(state_prefix)
+        assert not keys.target_state_key("sodbreak", "zen-a")[1].startswith(
+            keys.target_override_prefix()
+        )
+
+    def test_the_secret_prefix_excludes_a_score_request(self) -> None:
+        assert not keys.score_request_key("sodbreak", "zen-a")[1].startswith(
+            keys.project_secret_prefix()
+        )
+        assert not keys.project_secret_key("sodbreak", "X")[1].startswith(
+            keys.score_request_prefix()
+        )
+
+    def test_the_project_partition_prefixes_select_their_own_kind(self) -> None:
+        assert keys.project_secret_key("p", "X")[1].startswith(keys.project_secret_prefix())
+        assert keys.target_override_key("p", "zen-a")[1].startswith(keys.target_override_prefix())
+        assert not keys.PROJECT_CONFIG.startswith(keys.project_secret_prefix())
+        assert not keys.PROJECT_CONFIG.startswith(keys.ticket_prefix())
+
+    def test_the_user_partition_prefixes_select_their_own_kind(self) -> None:
+        assert keys.session_key("u@x.io", "s")[1].startswith(keys.session_prefix())
+        assert keys.api_token_key("u@x.io", "j")[1].startswith(keys.api_token_prefix())
+        assert not keys.session_key("u@x.io", "s")[1].startswith(keys.api_token_prefix())
+        assert not keys.META.startswith(keys.session_prefix())
+
+    def test_the_rejection_prefix_selects_rejections_and_nothing_else(self) -> None:
+        prefix = keys.rejection_prefix()
+        assert keys.rejection_key("SOD-1", "cy-1")[1].startswith(prefix)
+        assert not keys.question_key("SOD-1", "q-1")[1].startswith(prefix)
+        assert not keys.summary_key("SOD-1", "2026-W52")[1].startswith(prefix)
+
+    def test_the_rejections_sort_oldest_first(self) -> None:
+        """A cycle id starts with its timestamp, so a prefix query reads them in order."""
+        first = keys.rejection_key("SOD-1", "cy-20261201T120000-aaaaaa")[1]
+        second = keys.rejection_key("SOD-1", "cy-20261230T120000-aaaaaa")[1]
+        assert first < second
 
 
 class TestBlobKeys:

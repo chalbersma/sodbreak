@@ -7,11 +7,27 @@
     {% if code == 400 %}
       That form is stale, so the server refused it. Reload the page you came from and press
       the button again. A restart of the web process stales every form a browser holds.
+    {% elif code == 401 %}
+      That page needs a sign in, and this browser holds none.
+    {% elif code == 403 %}
+      Your role does not cover that. A watcher reads, an actor runs things, and an owner
+      configures the project. Ask an owner of the project, or a platform admin, for the role.
     {% elif code == 404 %}
       That page holds nothing. The record may not exist yet, or the id may hold a typo.
+    {% elif code == 503 %}
+      The record store did not answer, so this page cannot tell who may read it. The health
+      endpoint names the store that is down.
     {% else %}
       The server could not finish that request. The log line holds the reason.
     {% endif %}
   </p>
-  <p><a href="{{ url_for('dashboard.index') }}">Go back to the dashboard</a></p>
+  {#
+    The way back is the project list rather than a dashboard, because an error page renders
+    outside any project as often as inside one, and a dashboard link needs a project.
+  #}
+  {% if code == 401 %}
+    <p><a href="{{ url_for('auth.login') }}">Sign in</a></p>
+  {% else %}
+    <p><a href="{{ url_for('projects.index') }}">Go back to the project list</a></p>
+  {% endif %}
 {% endblock %}

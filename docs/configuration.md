@@ -115,15 +115,21 @@ $ direnv allow
 A `gitleaks` pre-commit hook scans every staged change. A pasted credential fails the commit
 rather than reaching the history.
 
-These five fields read from the environment only.
+These eight fields read from the environment only.
 
-| Field | Variable |
-| --- | --- |
-| `jira_user` | `SODBREAK_JIRA_USER` |
-| `jira_token` | `SODBREAK_JIRA_TOKEN` |
-| `github_token` | `SODBREAK_GITHUB_TOKEN` |
-| `bitbucket_token` | `SODBREAK_BITBUCKET_TOKEN` |
-| `web_secret_key` | `SODBREAK_WEB_SECRET_KEY` |
+| Field | Variable | Holds |
+| --- | --- | --- |
+| `jira_user` | `SODBREAK_JIRA_USER` | the Jira account |
+| `jira_token` | `SODBREAK_JIRA_TOKEN` | its API token |
+| `github_token` | `SODBREAK_GITHUB_TOKEN` | the GitHub token |
+| `bitbucket_token` | `SODBREAK_BITBUCKET_TOKEN` | the Bitbucket token |
+| `web_secret_key` | `SODBREAK_WEB_SECRET_KEY` | signs the session cookie and the CSRF token |
+| `oidc_client_secret` | `SODBREAK_OIDC_CLIENT_SECRET` | completes the login code exchange |
+| `api_token_key` | `SODBREAK_API_TOKEN_KEY` | signs the API tokens. Unset reuses the web secret key |
+| `secrets_key` | `SODBREAK_SECRETS_KEY` | encrypts the per project secret store. Several, comma joined and newest first, rotate |
+
+A project can hold the first four under its own names, and they then replace the global
+value for that project alone. See [project secrets](projects.md#secrets).
 
 Model provider keys carry no prefix, because pydantic-ai reads them itself. Set
 `ANTHROPIC_API_KEY` or `FIREWORKS_API_KEY` as that library documents.
@@ -483,6 +489,37 @@ wants `x-access-token`, and Bitbucket Cloud refuses an access token under any ot
 leave `forge.git_username` empty. Set it only for a forge sodbreak never heard of.
 :::
 
+## Authentication
+
+```toml
+[auth]
+issuer = ""                 # the OIDC issuer URL. Empty turns login off
+client_id = ""
+scopes = ["openid", "email", "profile"]
+admins = []                 # addresses that become platform admins on first login
+session_hours = 12
+token_max_days = 90         # the longest an API token lasts
+dev_user = ""               # sign every page request in as this address, with no provider
+```
+
+`issuer` and `client_id` are private rather than secret, so they follow the Jira rule above.
+`admins` is how the first admin exists on a fresh store, and `sodbreak user grant` is the
+other way. `dev_user` is for a laptop and a test: it refuses to coexist with an issuer, and a
+release that sets it must stay behind `make port-forward`.
+
+`[auth.issuers]` names the external OIDC issuers whose tokens the API accepts, keyed by a
+name you choose, so its environment form needs the double underscore.
+
+```toml
+[auth.issuers.github]
+issuer = "https://token.actions.githubusercontent.com"
+audience = "sodbreak"
+required_claims = { repository_owner = "acme" }
+user_id = "svc:github-actions"
+```
+
+See [authentication](auth.md).
+
 ## Models
 
 One table holds every model name. Council code names a role and never a model, so one edit
@@ -581,7 +618,25 @@ An entry that would do nothing raises rather than passing in silence. A `base_ur
 `anthropic` or `bedrock` raises, because each reaches an address pydantic-ai owns. An
 `api_key_var` on `anthropic`, `fireworks`, or `bedrock` raises too, because pydantic-ai reads
 those variables itself under the name it chose. A rename would move the preflight and leave
-the run where it was.
+the run where it was. A `credentials` on anything but `bedrock` raises, because no other
+backend reads it.
+
+### Bedrock is off until named
+
+`bedrock` has two ways in, and a deployment that has neither has none. A bearer token in
+`AWS_BEARER_TOKEN_BEDROCK` is one. The other is an explicit opt-in to the boto3 credential
+chain, which is how `AWS_PROFILE` and EKS Pod Identity reach it.
+
+```toml
+[providers.bedrock]
+credentials = "chain"
+```
+
+`SODBREAK_PROVIDERS__BEDROCK__CREDENTIALS=chain` says the same thing from the environment. With neither
+set, `sodbreak llm check` reports Bedrock as unset, a role on a `bedrock:` model fails the
+preflight, and the settings page reads it as off. The opt-in exists because the local stack
+exports throwaway AWS keys for its own DynamoDB, and the chain would otherwise pick those
+up, report Bedrock as reachable, and fail on the first call.
 
 ### The Fireworks endpoint
 
@@ -689,6 +744,9 @@ act_run_usd = 5.0            # one Act run, dollars
 repair_run_usd = 1.0         # one repair pass, dollars. 0.0 turns the pass off
 repair_request_limit = 40    # one repair pass, model requests
 repair_tool_calls_limit = 60 # one repair pass, tool calls
+rebase_run_usd = 2.0         # one conflict round of a rebase, dollars. 0.0 abandons a conflict
+rebase_request_limit = 40    # one conflict round, model requests
+rebase_tool_calls_limit = 80 # one conflict round, tool calls
 summary_run_usd = 0.10       # one summary paragraph, dollars. 0.0 turns the call off
 summary_request_limit = 4    # one summary paragraph, model requests
 ```
@@ -727,6 +785,18 @@ two limits cap the requests and the tool calls, and the pass runs once per Act r
 `repair_run_usd = 0.0` turns the pass off. That is why this one field accepts zero where
 `act_run_usd` does not. A non-positive `act_run_usd` is a stopped cycle rather than a cheap
 run, so the loader refuses it.
+
+### The rebase
+
+The three `rebase_*` values bound one conflict resolving round of a [rebase
+ask](asks.md#the-rebase). A rebase that conflicts on several commits runs one round per
+commit, each under these ceilings again, and `MAX_ROUNDS` bounds the count. They read no
+cycle remainder, for the reason the repair values do not. `rebase_run_usd = 0.0` lets a clean
+rebase through and abandons one that conflicts rather than asking a model. The round runs as
+the `rebaser` role, or as `actor` when the table holds no such key.
+
+A project overlays any of these through its budget tab, so one project can run its rebases
+cheaper than the rest.
 
 ## The weekly summary
 

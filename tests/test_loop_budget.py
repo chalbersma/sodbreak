@@ -27,6 +27,7 @@ from sodbreak.loop.budget import (
     CycleBudget,
     act_limits,
     council_limits,
+    rebase_limits,
     repair_limits,
     summary_limits,
     turn_limits,
@@ -492,3 +493,23 @@ class TestTheLimitsForTheNextActRun:
     def test_the_test_path_still_drops_the_cost_ceiling(self, settings: Settings) -> None:
         budget = CycleBudget(settings=settings.budget)
         assert budget.act_limits(settings, test_models=True).cost_limit is None
+
+
+class TestTheRebaseLimits:
+    """One conflict resolving round reads its own three values, and no cycle remainder."""
+
+    def test_every_ceiling_comes_from_the_rebase_values(self, settings: Settings) -> None:
+        limits = rebase_limits(settings)
+        assert limits is not None
+        assert limits.request_limit == settings.budget.rebase_request_limit
+        assert limits.tool_calls_limit == settings.budget.rebase_tool_calls_limit
+        assert limits.cost_limit == Decimal(str(settings.budget.rebase_run_usd))
+
+    def test_zero_dollars_refuses_a_conflict(self, settings: Settings) -> None:
+        settings.budget.rebase_run_usd = 0.0
+        assert rebase_limits(settings) is None
+
+    def test_a_test_round_carries_no_cost_ceiling(self, settings: Settings) -> None:
+        limits = rebase_limits(settings, test_models=True)
+        assert limits is not None
+        assert limits.cost_limit is None

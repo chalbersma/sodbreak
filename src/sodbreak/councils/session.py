@@ -125,6 +125,7 @@ class CouncilSession:
         rotation: int = 0,
         usage_limits: UsageLimits | None = None,
         concurrency: int = DEFAULT_CONCURRENCY,
+        project_id: str = "",
     ) -> None:
         """Set up one council run.
 
@@ -142,6 +143,8 @@ class CouncilSession:
         :param usage_limits: The per call ceiling. ``request_limit`` defaults to 50 inside
             pydantic-ai even when the caller passes nothing, so set it on purpose.
         :param concurrency: How many members call a model at once.
+        :param project_id: The project the run belongs to, recorded on the run so a page
+            can check it. Empty for a standalone run outside any project.
         """
         self.council_id = council_id
         self.target = target
@@ -151,6 +154,7 @@ class CouncilSession:
         self.pass_level = pass_level
         self.cycle_id = cycle_id
         self.shape_name = shape_name
+        self.project_id = project_id
         self.previous = previous
         self.exemption = exemption
         self.rotation = rotation
@@ -252,6 +256,7 @@ class CouncilSession:
                 council_id=self.council_id,
                 target_id=self.target.id,
                 cycle_id=self.cycle_id,
+                project_id=self.project_id,
                 shape_name=self.shape_name,
                 members=len(self.members),
                 rounds=self.shape.rounds,

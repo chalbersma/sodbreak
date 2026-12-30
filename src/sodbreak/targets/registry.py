@@ -106,6 +106,29 @@ class TargetRegistry:
         """
         return list(self._targets)
 
+    def overlay(self, targets: Iterable[Target], *, disabled: Iterable[str] = ()) -> TargetRegistry:
+        """Return a new registry with these targets laid over this one.
+
+        A project supplies its own targets and turns some shipped ones off. An overlay with
+        an id this registry holds replaces that target. An overlay with a new id adds one.
+        An id in ``disabled`` drops out, and that wins over an overlay of the same id,
+        because a person who disabled a target and also replaced it has not decided.
+
+        The result is a new registry. This one does not change, so a cycle that holds it
+        keeps scoring against the set it started with.
+
+        :param targets: The targets to add or replace.
+        :param disabled: The target ids to leave out.
+        :returns: The new registry.
+        """
+        dropped = set(disabled)
+        merged = {target.id: target for target in self._targets.values()}
+        for target in targets:
+            merged[target.id] = target
+        return TargetRegistry(
+            target for target_id, target in merged.items() if target_id not in dropped
+        )
+
     def active(self, project_maturity: int) -> list[Target]:
         """Return the targets that get scored at one maturity.
 

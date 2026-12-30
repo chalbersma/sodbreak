@@ -1,7 +1,16 @@
 """The ``sodbreak worker`` command.
 
-The worker polls the Jira queue and runs one cycle per claimed issue. It is the unattended
-half of the platform. ``sodbreak cycle run`` is the half a person drives.
+The worker polls the Jira queue of every enabled project and runs one cycle per claimed
+issue. It is the unattended half of the platform. ``sodbreak cycle run`` is the half a
+person drives.
+
+One process serves every project. The command builds a :class:`~sodbreak.worker.fleet.Worker`
+over the project catalog, and the fleet builds one
+:class:`~sodbreak.worker.runner.ProjectWorker` per project from that project's own settings,
+so a project's model overrides, budget, targets, and secrets all reach its cycles. The
+global ``--project`` flag pins the fleet to one project. The TOML ``[jira]`` and ``[forge]``
+tables seed the first project when the store holds none, and the catalog is the truth after
+that.
 
 Three flags bound an unattended run, and an operator should set at least one of them on a
 first run. ``--max-cycles`` stops after a number of cycles. ``--max-polls`` stops after a
@@ -39,16 +48,18 @@ from sodbreak.cli.common import (
 from sodbreak.forges import ForgeError, GitError, WorkspaceManager, forge_for
 from sodbreak.jira.client import JiraClient, JiraError
 from sodbreak.jira.feedback import FeedbackChannel
-from sodbreak.jira.queue import WorkQueue
+from sodbreak.jira.queue import WorkQueue, worker_id
 from sodbreak.llm.registry import ModelRegistry
-from sodbreak.storage import blob_store, record_store
+from sodbreak.projects.catalog import ProjectCatalog, ProjectError
+from sodbreak.storage import StorageError, blob_store, record_store
 from sodbreak.targets.loader import TargetFileError
 from sodbreak.targets.registry import load_registry
-from sodbreak.worker import Worker, WorkerStop
+from sodbreak.worker import ProjectWorker, Worker, WorkerStop
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.act.protocol import ActExecutor
     from sodbreak.config import Settings
+    from sodbreak.models.project import ProjectConfig
     from sodbreak.storage.base import BlobStore, RecordStore
     from sodbreak.targets.registry import TargetRegistry
     from sodbreak.worker.runner import WorkerReport
@@ -227,16 +238,8 @@ def run(args: argparse.Namespace) -> int:
         cycle failed, which a scheduled job should notice.
     """
     settings = settings_from_args(args)
-    if not settings.jira.url:
-        print(
-            "the worker needs a Jira site. Set jira.url, or run one cycle with "
-            "`sodbreak cycle run`.",
-            file=sys.stderr,
-        )
-        return EXIT_USAGE
-
     try:
-        targets = load_registry(args.library if args.library is not None else settings.targets_root)
+        library = load_registry(args.library if args.library is not None else settings.targets_root)
     except TargetFileError as exc:
         print(f"target library error: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -244,12 +247,14 @@ def run(args: argparse.Namespace) -> int:
     test_models = args.models == TEST_MODELS
     records = record_store(settings)
     try:
-        worker = _worker(args, settings, records, targets, test_models=test_models)
+        worker = _worker(args, settings, records, library, test_models=test_models)
     except (
         ForgeError,
         GitError,
         JiraError,
+        ProjectError,
         SandboxUnavailableError,
+        StorageError,
         UnreachableRolesError,
     ) as exc:
         print(f"worker setup error: {exc}", file=sys.stderr)
@@ -283,33 +288,142 @@ def _worker(
     args: argparse.Namespace,
     settings: Settings,
     records: RecordStore,
-    targets: TargetRegistry,
+    library: TargetRegistry,
     *,
     test_models: bool,
 ) -> Worker:
-    """Build the worker and everything it runs on.
+    """Build the fleet, seed the catalog, and build one worker per project it can serve.
+
+    The fleet builds its members on its first poll, and rebuilds them as the catalog
+    changes. This builds them once here as well, so a project that cannot be served is a
+    line on the terminal before the loop starts rather than a log entry a minute in. A
+    fleet that ends up with nothing to serve is a configuration problem, and this refuses
+    it, because a worker with no queue would otherwise sleep in a loop and look healthy.
 
     :param args: The parsed arguments.
-    :param settings: The resolved settings.
+    :param settings: The process settings.
     :param records: The record store.
-    :param targets: The loaded target library.
+    :param library: The shipped target library, which every project overlays.
+    :param test_models: Every role answers with a test model.
+    :raises ProjectError: No enabled project can be served, and the message says why.
+    :raises SandboxUnavailableError: The Act sandbox image is absent from this host.
+    :raises StorageError: The catalog cannot be read.
+    :returns: The fleet, with its members built.
+    """
+    catalog = ProjectCatalog(records=records, settings=settings, library=library)
+    if not args.project:
+        # The TOML seeds the first project. A pinned run names a project that should
+        # already exist, and seeding under the pinned id would invent one from a typo.
+        catalog.seed_from_settings(by="worker")
+    blobs = blob_store(settings)
+    owner = args.owner or worker_id()
+    root = args.root if args.root is not None else Path.cwd()
+
+    def build(config: ProjectConfig, project_settings: Settings) -> ProjectWorker:
+        return _project_worker(
+            args,
+            config,
+            project_settings,
+            catalog,
+            records,
+            blobs,
+            owner=owner,
+            root=root,
+            test_models=test_models,
+        )
+
+    fleet = Worker.from_settings(
+        settings,
+        catalog=catalog,
+        build=build,
+        records=records,
+        owner=owner,
+        only=args.project or None,
+    )
+    # The order below is deliberate. A fleet with no project to poll is the first refusal,
+    # because it needs no image and no credential to find out. The sandbox check comes next,
+    # ahead of the build, because the build reaches Jira, a forge, and a git mirror.
+    if not fleet.eligible():
+        raise ProjectError(_nothing_to_serve(args, catalog, fleet))
+    _refuse_absent_sandbox(args, settings, test_models=test_models)
+    fleet.refresh()
+    if not fleet.members:
+        raise ProjectError(_nothing_to_serve(args, catalog, fleet))
+    return fleet
+
+
+def _nothing_to_serve(args: argparse.Namespace, catalog: ProjectCatalog, fleet: Worker) -> str:
+    """Say why the fleet has no project to poll.
+
+    :param args: The parsed arguments.
+    :param catalog: The project catalog.
+    :param fleet: The fleet, after its first refresh.
+    :returns: One sentence an operator can act on.
+    """
+    if fleet.failures:
+        return "; ".join(
+            f"project {project_id} cannot be served: {reason}"
+            for project_id, reason in sorted(fleet.failures.items())
+        )
+    if args.project:
+        config = catalog.get(args.project)
+        if config is None:
+            return f"no project {args.project!r} exists. Run `sodbreak project list` to see them."
+        if not config.enabled:
+            return f"project {args.project} is disabled, so the worker has no queue to poll."
+        return (
+            f"project {args.project} names no Jira site, so the worker has no queue to poll. "
+            "Set jira.url and jira.epic on it."
+        )
+    return (
+        "the worker needs a Jira site, and no enabled project names one. Set jira.url and "
+        "jira.epic on a project, or run one cycle with `sodbreak cycle run`."
+    )
+
+
+def _project_worker(
+    args: argparse.Namespace,
+    config: ProjectConfig,
+    settings: Settings,
+    catalog: ProjectCatalog,
+    records: RecordStore,
+    blobs: BlobStore,
+    *,
+    owner: str,
+    root: Path,
+    test_models: bool,
+) -> ProjectWorker:
+    """Build one project's worker and everything it runs on.
+
+    Every collaborator reads the project's own settings, which the catalog derived from its
+    record and its secrets. The target registry is the shipped library with the project's
+    overrides laid over it. The Jira client, the workspace manager, and the forge all run on
+    the host with the project's credentials, and none of them reaches the Act sandbox.
+
+    :param args: The parsed arguments.
+    :param config: The project.
+    :param settings: The settings the project runs under.
+    :param catalog: The project catalog, which supplies the target registry.
+    :param records: The record store.
+    :param blobs: The blob store.
+    :param owner: This worker's id, shared by every project the fleet serves.
+    :param root: The tree to score when there is no workspace.
     :param test_models: Every role answers with a test model.
     :raises ForgeError: ``forge.kind`` names no implementation, or its token is absent.
     :raises GitError: The mirror directory is unusable.
     :raises JiraError: The Jira credential is absent.
-    :raises SandboxUnavailableError: The Act sandbox image is absent from this host.
-    :returns: The worker.
+    :raises ProjectError: A target override no longer parses.
+    :raises UnreachableRolesError: A configured role has no credential.
+    :returns: The project worker.
     """
-    _refuse_absent_sandbox(args, settings, test_models=test_models)
     client = JiraClient.from_settings(settings)
     registry = _registry(args, settings)
-    blobs = blob_store(settings)
-    return Worker.from_settings(
+    return ProjectWorker.from_settings(
         settings,
-        queue=WorkQueue.from_settings(settings, client=client, records=records, owner=args.owner),
+        queue=WorkQueue.from_settings(settings, client=client, records=records, owner=owner),
         registry=registry,
-        targets=targets,
-        root=args.root if args.root is not None else Path.cwd(),
+        targets=catalog.registry_for(config),
+        root=root,
         records=records,
         blobs=blobs,
         executor=_executor(args, settings, registry, records, blobs, test_models=test_models),

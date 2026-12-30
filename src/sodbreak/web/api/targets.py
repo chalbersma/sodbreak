@@ -8,13 +8,10 @@ This module also holds one write. ``POST /targets/<target_id>/ticket`` asks sodb
 the Jira issue a failing target deserves. The web process holds no Jira credential, so the
 route writes a record and the worker files the issue on its next idle poll.
 
-:func:`~sodbreak.web.api.register_api` exempts every API blueprint from CSRF, because an API
-client carries no token. **This route makes the worker write to a real Jira board.** That is
-a wider gap than starting a cycle, because the consequence leaves this project and reaches a
-system other people read. Three things bound it today. The compose file binds the web port to
-the loopback address. The write touches one record, and it files nothing itself. One person
-runs this project. ``possible_todo.md`` records the authentication work in full. Read it
-before any deployment leaves the loopback.
+**This route makes the worker write to a real Jira board.** That is a wider step than
+starting a cycle, because the consequence leaves this project and reaches a system other
+people read. So the route needs the actor role on the project, where the reads beside it need
+a watcher, and the record names who asked.
 """
 
 from __future__ import annotations
@@ -24,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 from flask.views import MethodView
 from flask_smorest import Blueprint, abort
 
+from sodbreak.models.auth import Role
 from sodbreak.web.api.args import TargetListArgs
 from sodbreak.web.api.schemas import (
     TargetSchema,
@@ -32,7 +30,8 @@ from sodbreak.web.api.schemas import (
     TicketViewSchema,
     VerdictSchema,
 )
-from sodbreak.web.context import context
+from sodbreak.web.scope import scope
+from sodbreak.web.security import actor, requires
 from sodbreak.web.writer import TicketError
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
@@ -52,6 +51,8 @@ blp = Blueprint(
 class TargetList(MethodView):
     """List the loaded targets."""
 
+    decorators = (requires(Role.WATCHER),)
+
     @blp.arguments(TargetListArgs, location="query")
     @blp.response(200, TargetSummarySchema(many=True))
     def get(self, args: dict[str, Any]) -> list[Target]:
@@ -63,7 +64,7 @@ class TargetList(MethodView):
         :param args: The query arguments.
         :returns: The matching targets.
         """
-        registry = context().registry
+        registry = scope().registry
         maturity = args.get("maturity")
         found = registry.active(maturity) if maturity is not None else list(registry)
         tag = args.get("tag")
@@ -79,6 +80,8 @@ class TargetList(MethodView):
 class TargetDetail(MethodView):
     """One target, with its rubric and its body."""
 
+    decorators = (requires(Role.WATCHER),)
+
     @blp.response(200, TargetSchema)
     def get(self, target_id: str) -> Target:
         """Read one target in full.
@@ -86,7 +89,7 @@ class TargetDetail(MethodView):
         :param target_id: The target id.
         :returns: The target.
         """
-        registry = context().registry
+        registry = scope().registry
         if target_id not in registry:
             abort(404, message=f"no target {target_id!r} is loaded")
         return registry.get(target_id)
@@ -95,6 +98,8 @@ class TargetDetail(MethodView):
 @blp.route("/targets/<target_id>/verdict")
 class TargetVerdict(MethodView):
     """The latest verdict on one target."""
+
+    decorators = (requires(Role.WATCHER),)
 
     @blp.response(200, VerdictSchema)
     def get(self, target_id: str) -> Any:
@@ -106,7 +111,7 @@ class TargetVerdict(MethodView):
         :param target_id: The target id.
         :returns: The verdict.
         """
-        for verdict in context().reader.target_verdicts():
+        for verdict in scope().reader.target_verdicts():
             if verdict.target_id == target_id:
                 return verdict
         abort(404, message=f"no verdict is recorded for target {target_id!r}")
@@ -118,7 +123,7 @@ def _failing_verdict(target_id: str) -> Any:
     :param target_id: The target id.
     :returns: The verdict, or ``None`` when the target passes or nothing scored it.
     """
-    ctx = context()
+    ctx = scope()
     for verdict in ctx.reader.target_verdicts():
         if verdict.target_id == target_id:
             return verdict if verdict.level < ctx.reader.pass_level else None
@@ -128,6 +133,8 @@ def _failing_verdict(target_id: str) -> Any:
 @blp.route("/targets/<target_id>/ticket")
 class TargetTicket(MethodView):
     """The Jira issue one failing target deserves."""
+
+    decorators = (requires(Role.WATCHER, POST=Role.ACTOR),)
 
     @blp.response(200, TicketViewSchema)
     @blp.alt_response(404, description="No target carries that id.")
@@ -144,7 +151,7 @@ class TargetTicket(MethodView):
         :param target_id: The target id.
         :returns: The draft and the record.
         """
-        ctx = context()
+        ctx = scope()
         if target_id not in ctx.registry:
             abort(404, message=f"no target {target_id!r} is loaded")
         verdict = _failing_verdict(target_id)
@@ -178,10 +185,10 @@ class TargetTicket(MethodView):
         :param target_id: The target id.
         :returns: The requested ticket.
         """
-        ctx = context()
+        ctx = scope()
         if target_id not in ctx.registry:
             abort(404, message=f"no target {target_id!r} is loaded")
         try:
-            return ctx.writer.request_ticket(target_id, by="api")
+            return ctx.writer.request_ticket(target_id, by=actor())
         except TicketError as exc:
             abort(409, message=str(exc))

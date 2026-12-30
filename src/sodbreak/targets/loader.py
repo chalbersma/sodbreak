@@ -38,6 +38,7 @@ __all__ = [
     "load_directory",
     "load_files",
     "load_target",
+    "parse_target",
     "target_files",
     "validate_directory",
 ]
@@ -73,29 +74,7 @@ def load_target(path: Path) -> Target:
     except OSError as exc:
         raise TargetFileError(f"cannot read target file {path}: {exc}") from exc
 
-    try:
-        parsed = frontmatter.loads(text)
-    # The YAML parser raises several unrelated types, so this catch stays broad.
-    except Exception as exc:
-        raise TargetFileError(f"cannot parse the frontmatter in {path}: {exc}") from exc
-
-    # One check rather than two. `frontmatter` returns an empty mapping for a bare scalar
-    # and for a YAML list, so a separate "not a mapping" branch would never run.
-    metadata: Any = parsed.metadata
-    if not isinstance(metadata, dict) or not metadata:
-        raise TargetFileError(
-            f"{path} carries no usable frontmatter. A target file opens with a --- block "
-            f"holding id, title, description, maturity, and rubric"
-        )
-
-    fields = dict(metadata)
-    fields["body"] = parsed.content.strip()
-    fields["source_path"] = path
-
-    try:
-        target = Target.model_validate(fields)
-    except ValidationError as exc:
-        raise TargetFileError(f"{path} is not a valid target: {_explain(exc)}") from exc
+    target = parse_target(text, path)
 
     expected = path.stem
     if target.id != expected:
@@ -104,6 +83,44 @@ def load_target(path: Path) -> Target:
             f"Rename the file or fix the id, so a list and a diff agree"
         )
     return target
+
+
+def parse_target(text: str, origin: Path | str) -> Target:
+    """Parse and validate one target from its markdown text.
+
+    :func:`load_target` reads a file and calls this. A project's target override, which the
+    record store holds as text, calls this directly. Both meet the same rules, so an
+    override cannot carry a rubric a file could not.
+
+    :param text: The whole file: the frontmatter block and the markdown body.
+    :param origin: Where the text came from, for the error message. A path fills
+        ``source_path`` on the target; any other label leaves it empty.
+    :raises TargetFileError: The frontmatter is malformed, or the metadata fails validation.
+    :returns: The validated target, with ``body`` filled.
+    """
+    try:
+        parsed = frontmatter.loads(text)
+    # The YAML parser raises several unrelated types, so this catch stays broad.
+    except Exception as exc:
+        raise TargetFileError(f"cannot parse the frontmatter in {origin}: {exc}") from exc
+
+    # One check rather than two. `frontmatter` returns an empty mapping for a bare scalar
+    # and for a YAML list, so a separate "not a mapping" branch would never run.
+    metadata: Any = parsed.metadata
+    if not isinstance(metadata, dict) or not metadata:
+        raise TargetFileError(
+            f"{origin} carries no usable frontmatter. A target file opens with a --- block "
+            f"holding id, title, description, maturity, and rubric"
+        )
+
+    fields = dict(metadata)
+    fields["body"] = parsed.content.strip()
+    fields["source_path"] = origin if isinstance(origin, Path) else None
+
+    try:
+        return Target.model_validate(fields)
+    except ValidationError as exc:
+        raise TargetFileError(f"{origin} is not a valid target: {_explain(exc)}") from exc
 
 
 def target_files(directory: Path) -> list[Path]:

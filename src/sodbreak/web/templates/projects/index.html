@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}Projects{% endblock %}
+{% block heading %}Projects{% endblock %}
+
+{% block content %}
+  <p class="lead">
+    One card per project you may read. Open a project to read its dashboard, its targets,
+    its cycles, its work, and its questions.
+  </p>
+
+  {% if is_admin %}
+    <p><a class="button" href="{{ url_for('admin.new_project') }}">Create a project</a></p>
+  {% endif %}
+
+  {% for card in cards %}
+    <section class="card {{ 'inactive' if not card.project.enabled }}">
+      <h2>
+        <a href="{{ url_for('dashboard.index', project_id=card.project.id) }}">{{ card.project.title() }}</a>
+        {% if not card.project.enabled %}<span class="tag warn">disabled</span>{% endif %}
+        {% if card.role %}<span class="tag">{{ card.role }}</span>{% endif %}
+      </h2>
+      {% if card.error %}
+        <p class="warn">The record store did not answer for this project. {{ card.error }}</p>
+      {% else %}
+        <dl class="pairs">
+          <dt>id</dt><dd>{{ card.project.id }}</dd>
+          <dt>maturity</dt><dd>{{ card.state.maturity if card.state else '' }}</dd>
+          <dt>queue</dt>
+          <dd>
+            {% if card.state and card.state.queue_paused %}
+              <span class="tag warn">paused</span>
+            {% else %}
+              <span class="tag ok">running</span>
+            {% endif %}
+          </dd>
+          <dt>open questions</dt>
+          <dd>
+            <a href="{{ url_for('questions.index', project_id=card.project.id) }}">{{ card.open_questions }}</a>
+          </dd>
+          <dt>last cycle</dt>
+          <dd>
+            {% if card.last_cycle %}
+              <a href="{{ url_for('cycles.detail', project_id=card.project.id, cycle_id=card.last_cycle.id) }}">{{ card.last_cycle.id }}</a>
+              ({{ card.last_cycle.status }})
+            {% else %}
+              none yet
+            {% endif %}
+          </dd>
+          <dt>Jira</dt>
+          <dd>{{ card.project.jira.epic or 'no epic' }}{% if card.project.jira.url %} on {{ card.project.jira.url }}{% endif %}</dd>
+          <dt>repository</dt>
+          <dd>{{ card.project.forge.org }}/{{ card.project.forge.repo }}{% if not card.project.forge.repo %}not set{% endif %}</dd>
+        </dl>
+      {% endif %}
+    </section>
+  {% else %}
+    <p class="note">
+      No project names you in its members. Ask a project owner for a role, or a platform
+      admin for a project.
+    </p>
+  {% endfor %}
+{% endblock %}

@@ -36,7 +36,10 @@ from typing import TYPE_CHECKING
 from sodbreak.cli.common import (
     EXIT_OK,
     EXIT_USAGE,
+    ProjectChoiceError,
     add_global_arguments,
+    cli_actor,
+    project_settings,
     settings_from_args,
 )
 from sodbreak.models.work import WorkItemStatus
@@ -49,7 +52,7 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.web.writer import StoreWriter
 
 #: The actions the command accepts.
-ACTIONS = ("list", "show", "start", "groom")
+ACTIONS = ("list", "show", "start", "groom", "reject")
 
 #: The output formats the command accepts.
 FORMATS = ("text", "json")
@@ -102,7 +105,23 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "list prints one row per issue. show prints one issue in full, including its "
             "lease and its cycles. start drops the start delay on one issue, so the worker "
             "takes it on the next poll. groom files the issues the maturity framework asks "
-            "for."
+            "for. reject sends a delivered issue back to the queue with a note the next "
+            "cycle reads, and resets its branch onto the default branch."
+        ),
+    )
+    parser.add_argument(
+        "--cycle",
+        default=None,
+        metavar="ID",
+        help="reject only. The cycle to reject. It has to be the issue's latest.",
+    )
+    parser.add_argument(
+        "--note",
+        default="",
+        metavar="TEXT",
+        help=(
+            "reject only. What went wrong and what to do instead. The next cycle's planning "
+            "council and Act agent both read it."
         ),
     )
     parser.add_argument(
@@ -165,11 +184,14 @@ def run(args: argparse.Namespace) -> int:
     :returns: A process exit code. 2 means a missing argument, an unknown issue, a storage
         fault, or a refused start.
     """
-    if args.action in ("show", "start") and not args.issue_key:
+    if args.action in ("show", "start", "reject") and not args.issue_key:
         print(
             f"{args.action} needs an issue key. Run sodbreak work list to see them.",
             file=sys.stderr,
         )
+        return EXIT_USAGE
+    if args.action == "reject" and not (args.cycle and args.note.strip()):
+        print("reject needs --cycle with the cycle id and --note saying why.", file=sys.stderr)
         return EXIT_USAGE
 
     from sodbreak.storage import StorageError, blob_store, record_store
@@ -177,14 +199,18 @@ def run(args: argparse.Namespace) -> int:
     from sodbreak.web.writer import StoreWriter
 
     settings = settings_from_args(args)
-    delay = settings.jira.start_delay_seconds
     try:
         records = record_store(settings)
+        settings = project_settings(args, settings, records)
+        delay = settings.jira.start_delay_seconds
         if args.action == "groom":
             return _groom(args, settings, records)
         if args.action == "start":
             writer = StoreWriter(records=records, project_id=settings.project.id)
             return _start(writer, args.issue_key, delay)
+        if args.action == "reject":
+            writer = StoreWriter(records=records, project_id=settings.project.id)
+            return _reject(writer, args.issue_key, args.cycle, args.note)
         # The reader owns the status index query already, so the command reuses it rather
         # than writing a second copy. The blob store answers nothing a work item needs.
         reader = StoreReader.from_settings(settings, records=records, blobs=blob_store(settings))
@@ -196,6 +222,9 @@ def run(args: argparse.Namespace) -> int:
     except StorageError as exc:
         print(f"storage error: {exc}", file=sys.stderr)
         print("Run sodbreak storage describe to check the table.", file=sys.stderr)
+        return EXIT_USAGE
+    except ProjectChoiceError as exc:
+        print(f"project error: {exc}", file=sys.stderr)
         return EXIT_USAGE
     return _list(items, delay, args.output_format)
 
@@ -211,13 +240,36 @@ def _start(writer: StoreWriter, issue_key: str, delay: int) -> int:
     from sodbreak.web.writer import StartNowError
 
     try:
-        item = writer.start_now(issue_key, by="cli")
+        item = writer.start_now(issue_key, by=cli_actor())
     except StartNowError as exc:
         print(f"cannot start {issue_key}: {exc}", file=sys.stderr)
         return EXIT_USAGE
     if delay <= 0:
         print("jira.start_delay_seconds reads 0, so this issue waited on nothing.")
     print(f"{item.key} no longer waits. The worker takes it on the next poll.")
+    return EXIT_OK
+
+
+def _reject(writer: StoreWriter, issue_key: str, cycle_id: str, note: str) -> int:
+    """Reject what the latest cycle delivered, and send the issue back to the queue.
+
+    :param writer: The store writer.
+    :param issue_key: The Jira issue key.
+    :param cycle_id: The cycle to reject.
+    :param note: What went wrong and what to do instead.
+    :returns: A process exit code. 2 means the writer refused.
+    """
+    from sodbreak.web.writer import RejectError
+
+    try:
+        writer.reject(issue_key, cycle_id, note, by=cli_actor())
+    except RejectError as exc:
+        print(f"cannot reject {cycle_id}: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    print(
+        f"{issue_key} is back in the queue. The next cycle starts from the default branch "
+        "and reads your note."
+    )
     return EXIT_OK
 
 

@@ -37,6 +37,7 @@ from sodbreak.models.council import (
 )
 from sodbreak.models.cycle import Cycle, StageRecord
 from sodbreak.models.plan import Plan, PlanStep
+from sodbreak.models.project import Rejection
 from sodbreak.models.score import (
     Exemption,
     MaturityProposal,
@@ -61,6 +62,7 @@ from sodbreak.web.api.schemas import (
     PlanStepSchema,
     ProjectStateSchema,
     QuestionSchema,
+    RejectionSchema,
     ScorecardSchema,
     StageRecordSchema,
     TargetSchema,
@@ -96,6 +98,7 @@ SCHEMA_MODELS: dict[type[ma.Schema], type[BaseModel]] = {
     PlanStepSchema: PlanStep,
     ProjectStateSchema: ProjectState,
     QuestionSchema: Question,
+    RejectionSchema: Rejection,
     ScorecardSchema: Scorecard,
     StageRecordSchema: StageRecord,
     TargetSchema: Target,

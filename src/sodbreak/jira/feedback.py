@@ -103,11 +103,14 @@ class FeedbackChannel:
     :ivar client: The Jira client, or ``None`` for a process that cannot reach Jira.
     :ivar comment_on_question: Post a Jira comment as well as storing the record. A dry
         run turns this off, so a test never writes to a real board.
+    :ivar project_id: The project every question this channel raises belongs to. The
+        question key names the issue alone, so a page checks this before it shows one.
     """
 
     records: RecordStore
     client: JiraClient | None = None
     comment_on_question: bool = True
+    project_id: str = ""
 
     @classmethod
     def from_settings(
@@ -124,6 +127,7 @@ class FeedbackChannel:
             client=client,
             records=records,
             comment_on_question=settings.jira.comment_on_question,
+            project_id=settings.project.id,
         )
 
     def _record(self, question: Question, *, version: int = 0) -> Record:
@@ -205,6 +209,7 @@ class FeedbackChannel:
         question = Question(
             id=question_id or new_question_id(),
             issue_key=issue_key,
+            project_id=self.project_id,
             kind=kind,
             text=text,
             context=context,

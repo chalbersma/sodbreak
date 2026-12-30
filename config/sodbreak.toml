@@ -78,6 +78,9 @@ model_mix = ["planner.deep", "planner.deep", "planner.contrarian"]
 # key and the pass runs on "actor" instead. Point it at a different model when a cheaper or
 # a more careful one fixes a lint error better than the model that wrote the change.
 "repairer" = "fireworks:auto"
+# The rebase ask, which moves a finished work branch onto the default branch and resolves
+# what conflicts. Remove this key and it runs on "actor" instead.
+"rebaser" = "fireworks:auto"
 # Writes one paragraph per successful cycle, for the weekly Jira summary comment. It reads
 # what the cycle already wrote and uses no tool, so a small model suits it. Remove this key
 # and the paragraph runs on "actor" instead.
@@ -286,6 +289,9 @@ max_cycles = 0
 heartbeat_fraction = 0.5
 # Remove the worktree once a cycle finishes. A long lived worker fills a disk without this.
 remove_workspace = true
+# One worker serves every enabled project. It re-reads the project catalog every this many
+# polls, so a project an owner enabled or changed from a page is picked up with no restart.
+catalog_refresh_polls = 10
 
 [budget]
 # The whole cycle shares this, and Act gets whatever Plan left. An Act run reads files and
@@ -319,6 +325,12 @@ council_run_usd = 2.0
 repair_run_usd = 1.0
 repair_request_limit = 40
 repair_tool_calls_limit = 60
+# One conflict resolving round of a rebase ask. git rebases the branch, and a model is asked
+# only when a commit conflicts, once per conflicting commit. 0.0 lets a clean rebase through
+# and abandons one that conflicts rather than asking a model.
+rebase_run_usd = 2.0
+rebase_request_limit = 40
+rebase_tool_calls_limit = 80
 # The summary paragraph bounds, which are smaller again. The summarizer reads what the cycle
 # already wrote, uses no tool, and answers with under 80 words. No tool call limit appears
 # here, because a model with no tools cannot run away through one.
@@ -347,6 +359,45 @@ api_title = "sodbreak"
 api_version = "v1"
 openapi_version = "3.1.0"
 debug = false
+
+# Who may log in, and which tokens the API accepts. An OIDC provider owns the password, the
+# second factor, and the lockout. sodbreak owns the session, the API tokens it mints, and the
+# roles a project grants.
+#
+# The issuer and the client id are private rather than secret, so this tracked file leaves
+# them blank. Set them in config/sodbreak.local.toml, or export SODBREAK_AUTH_ISSUER and
+# SODBREAK_AUTH_CLIENT_ID. The client secret is a secret, so it comes from the environment
+# alone, as SODBREAK_OIDC_CLIENT_SECRET. With no issuer the login page refuses everyone, and
+# the dev user below is the only way in.
+[auth]
+issuer = ""
+client_id = ""
+scopes = ["openid", "email", "profile"]
+# Email addresses that become platform admins on their first login. That is how the first
+# admin exists on a fresh store. `sodbreak user grant <email> admin` is the other way.
+admins = []
+# How long a login lasts. A logout ends it sooner, on every web replica at once.
+session_hours = 12
+# The longest life an API token may be minted with.
+token_max_days = 90
+# Sign every page request in as this address, as an admin, with no provider. `make dev`
+# sets it through the environment. It cannot coexist with an issuer, and it has no place in
+# a deployment. Leave it empty here.
+dev_user = ""
+
+# External OIDC issuers whose tokens the API accepts beside sodbreak's own. A GitHub Actions
+# run or a Bitbucket pipeline can request one. Each entry names the issuer, the audience the
+# token has to carry, the further claims it has to match, and the service principal it acts
+# as. An admin creates that principal with `sodbreak user ensure svc:ci` and grants it a role.
+#
+# This table is keyed by a name you choose, exactly like [providers], so its environment
+# variables need the double underscore: SODBREAK_AUTH__ISSUERS__GITHUB__AUDIENCE.
+#
+# [auth.issuers.github]
+# issuer = "https://token.actions.githubusercontent.com"
+# audience = "sodbreak"
+# required_claims = { repository = "your-org/your-repo", ref = "refs/heads/main" }
+# user_id = "svc:github-ci"
 
 [logs]
 level = "INFO"

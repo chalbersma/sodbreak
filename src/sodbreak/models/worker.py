@@ -69,6 +69,10 @@ class WorkerHeartbeat(BaseModel):
     :ivar cycles: How many cycles this worker has run.
     :ivar cycle_id: The cycle running now, when one runs.
     :ivar issue_key: The Jira issue that cycle works on, when one runs.
+    :ivar project_id: The project that issue belongs to, when one runs. One worker serves
+        every enabled project, so the issue key alone no longer says whose work it is.
+    :ivar projects: The projects this worker polls. A platform page reads it to say which
+        projects have a worker at all, and an empty list means the fleet found none to serve.
     :ivar note: Why the worker stopped, or what the last poll refused. ``None`` means
         nothing went wrong.
     :ivar updated_at: When the worker wrote this record.
@@ -85,6 +89,10 @@ class WorkerHeartbeat(BaseModel):
     cycles: int = Field(default=0, ge=0)
     cycle_id: str | None = Field(default=None)
     issue_key: str | None = Field(default=None)
+    project_id: str | None = Field(
+        default=None, description="The project of the issue running now, when one runs."
+    )
+    projects: list[str] = Field(default_factory=list, description="The projects this worker polls.")
     note: str | None = Field(default=None, description="Why it stopped, or what it refused.")
     updated_at: datetime = Field(description="When the worker wrote this record.")
 

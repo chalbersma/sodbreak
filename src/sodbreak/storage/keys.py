@@ -8,9 +8,15 @@ ballot of one council, with no join and no second call.
 Partition key          Sort key                       Holds
 ====================== ============================== ===================================
 ``PROJECT#<id>``       ``META``                       The project and its maturity
+``PROJECT#<id>``       ``CONFIG``                     The project's configuration and ACL
+``PROJECT#<id>``       ``SECRET#<name>``              One encrypted project secret
+``PROJECT#<id>``       ``TARGETDEF#<target_id>``      One target this project overrides
 ``PROJECT#<id>``       ``TARGET#<target_id>``         One target's state and last score
 ``PROJECT#<id>``       ``TICKET#<target_id>``         One framework issue, drafted or filed
 ``PROJECT#<id>``       ``SCORE#<target_id>``          One score a person asked for
+``USER#<user_id>``     ``META``                       One user and the platform admin flag
+``USER#<user_id>``     ``SESSION#<session_id>``       One browser session
+``USER#<user_id>``     ``TOKEN#<jti>``                One API token's revocation record
 ``CYCLE#<cycle_id>``   ``META``                       The cycle record
 ``CYCLE#<cycle_id>``   ``STAGE#<n>#<stage>``          One stage record
 ``CYCLE#<cycle_id>``   ``VERDICT#<target_id>``        One verdict
@@ -22,8 +28,15 @@ Partition key          Sort key                       Holds
 ``WORK#<issue_key>``   ``META``                       The Jira issue, its lease and branch
 ``WORK#<issue_key>``   ``QUESTION#<id>``              One question for a human
 ``WORK#<issue_key>``   ``SUMMARY#<iso_week>``         One week of delivered work
+``WORK#<issue_key>``   ``REJECTION#<cycle_id>``       A person rejected one cycle's result
 ``WORKER``             ``WORKER#<worker_id>``         One worker's own heartbeat
 ====================== ============================== ===================================
+
+The project configuration is a sibling of ``META`` rather than a field on it. The engine
+rewrites ``META`` every cycle and the queue switch rewrites it on a press, so an owner's edit
+must not race either. A user is its own partition, so one query lists a person's sessions or
+tokens. Two sort key prefixes look alike and are not: ``TARGET#`` selects the target states,
+and ``TARGETDEF#`` does not start with it, because the ``#`` ends the prefix.
 
 The worker partition carries no id of its own. Every worker writes into one partition, so a
 page reads every worker with one query. A worker is the one record kind a reader wants as a
@@ -45,8 +58,11 @@ from __future__ import annotations
 __all__ = [
     "EVERY_TARGET",
     "META",
+    "PROJECT_CONFIG",
     "SEPARATOR",
     "WORKER_PARTITION",
+    "api_token_key",
+    "api_token_prefix",
     "ballot_key",
     "ballot_round_prefix",
     "continuation_key",
@@ -60,21 +76,31 @@ __all__ = [
     "evidence_blob_key",
     "plan_blob_key",
     "plan_key",
+    "project_config_key",
     "project_key",
+    "project_secret_key",
+    "project_secret_prefix",
     "question_key",
     "question_prefix",
+    "rejection_key",
+    "rejection_prefix",
     "report_blob_key",
     "score_request_key",
     "score_request_prefix",
     "scorecard_blob_key",
+    "session_key",
+    "session_prefix",
     "stage_key",
     "stage_prefix",
     "summary_key",
     "summary_prefix",
+    "target_override_key",
+    "target_override_prefix",
     "target_state_key",
     "ticket_key",
     "ticket_prefix",
     "transcript_blob_key",
+    "user_key",
     "verdict_key",
     "verdict_prefix",
     "work_key",
@@ -87,6 +113,9 @@ SEPARATOR = "#"
 
 #: The sort key of the one record that describes its whole partition.
 META = "META"
+
+#: The sort key of a project's configuration record, beside its ``META`` state record.
+PROJECT_CONFIG = "CONFIG"
 
 #: The one partition every worker heartbeat shares. A reader needs this by itself, because
 #: it reads every worker rather than one.
@@ -108,6 +137,113 @@ def project_key(project_id: str) -> tuple[str, str]:
     :returns: The partition key and the sort key.
     """
     return f"PROJECT{SEPARATOR}{project_id}", META
+
+
+def project_config_key(project_id: str) -> tuple[str, str]:
+    """Return the key of the project's configuration record.
+
+    This sits beside the ``META`` record rather than inside it. The engine rewrites ``META``
+    at the end of every cycle, and the queue switch rewrites it on a press. An owner editing
+    the Jira site must not race either write, so the configuration has its own record and
+    its own version counter.
+
+    :param project_id: The project id.
+    :returns: The partition key and the sort key.
+    """
+    return f"PROJECT{SEPARATOR}{project_id}", PROJECT_CONFIG
+
+
+def project_secret_key(project_id: str, name: str) -> tuple[str, str]:
+    """Return the key of one encrypted project secret.
+
+    :param project_id: The project id.
+    :param name: The secret name, shaped like an environment variable.
+    :returns: The partition key and the sort key.
+    """
+    return f"PROJECT{SEPARATOR}{project_id}", f"SECRET{SEPARATOR}{name}"
+
+
+def project_secret_prefix() -> str:
+    """Return the sort key prefix that selects a project's secrets.
+
+    ``SECRET#`` and ``SCORE#`` share one letter and no more, so neither prefix reads the
+    other kind.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"SECRET{SEPARATOR}"
+
+
+def target_override_key(project_id: str, target_id: str) -> tuple[str, str]:
+    """Return the key of one target a project supplies or replaces.
+
+    :param project_id: The project id.
+    :param target_id: The target id the override declares.
+    :returns: The partition key and the sort key.
+    """
+    return f"PROJECT{SEPARATOR}{project_id}", f"TARGETDEF{SEPARATOR}{target_id}"
+
+
+def target_override_prefix() -> str:
+    """Return the sort key prefix that selects a project's target overrides.
+
+    ``TARGETDEF#`` does not start with ``TARGET#``, because the separator ends that prefix.
+    So a query for the target states never returns an override, and the reverse holds too.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"TARGETDEF{SEPARATOR}"
+
+
+def user_key(user_id: str) -> tuple[str, str]:
+    """Return the key of one user.
+
+    A user is its own partition, so one query lists that user's sessions or tokens, and a
+    bearer token resolves with one read of the user and one of the token.
+
+    :param user_id: The normalized user id.
+    :returns: The partition key and the sort key.
+    """
+    return f"USER{SEPARATOR}{user_id}", META
+
+
+def session_key(user_id: str, session_id: str) -> tuple[str, str]:
+    """Return the key of one browser session.
+
+    :param user_id: The normalized user id.
+    :param session_id: The session id the cookie carries.
+    :returns: The partition key and the sort key.
+    """
+    return f"USER{SEPARATOR}{user_id}", f"SESSION{SEPARATOR}{session_id}"
+
+
+def session_prefix() -> str:
+    """Return the sort key prefix that selects one user's sessions.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"SESSION{SEPARATOR}"
+
+
+def api_token_key(user_id: str, jti: str) -> tuple[str, str]:
+    """Return the key of one API token's record.
+
+    The record holds the revocation state and the expiry. The token itself is a JWT and no
+    record holds it.
+
+    :param user_id: The normalized user id.
+    :param jti: The token id the JWT carries.
+    :returns: The partition key and the sort key.
+    """
+    return f"USER{SEPARATOR}{user_id}", f"TOKEN{SEPARATOR}{jti}"
+
+
+def api_token_prefix() -> str:
+    """Return the sort key prefix that selects one user's API tokens.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"TOKEN{SEPARATOR}"
 
 
 def target_state_key(project_id: str, target_id: str) -> tuple[str, str]:
@@ -377,6 +513,28 @@ def summary_prefix() -> str:
     :returns: The prefix a query passes as ``sk_prefix``.
     """
     return f"SUMMARY{SEPARATOR}"
+
+
+def rejection_key(issue_key: str, cycle_id: str) -> tuple[str, str]:
+    """Return the key of one rejected cycle's note.
+
+    A rejection sits in the work partition, so one query returns an issue and every
+    rejection a person wrote on it. The Plan stage reads them all, oldest first, because a
+    cycle id starts with its timestamp.
+
+    :param issue_key: The Jira issue key.
+    :param cycle_id: The cycle a person rejected.
+    :returns: The partition key and the sort key.
+    """
+    return f"WORK{SEPARATOR}{issue_key}", f"REJECTION{SEPARATOR}{cycle_id}"
+
+
+def rejection_prefix() -> str:
+    """Return the sort key prefix that selects rejections.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"REJECTION{SEPARATOR}"
 
 
 def worker_key(worker_id: str) -> tuple[str, str]:

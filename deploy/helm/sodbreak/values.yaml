@@ -52,6 +52,12 @@ config:
   # that reads the setting.
   SODBREAK_WEB_HOST: 0.0.0.0
   SODBREAK_LOGS_JSON_OUTPUT: "true"
+  # Who may log in. The issuer and the client id are private rather than secret, so they
+  # belong here, per environment. SODBREAK_AUTH_ADMINS is a JSON list of the addresses that
+  # become platform admins on first login. `make deploy-local` forwards all three from the
+  # shell, and values-local.yaml sets the dev user instead. The client secret goes in the
+  # Secret below as SODBREAK_OIDC_CLIENT_SECRET, beside SODBREAK_API_TOKEN_KEY, which signs
+  # the API tokens, and SODBREAK_SECRETS_KEY, which encrypts the per project secret store.
 
 # -----------------------------------------------------------------------------------------
 # Secret environment
@@ -193,7 +199,11 @@ service:
   type: ClusterIP
   port: 80
 
-# The dashboard has no authentication. See templates/ingress.yaml before you turn this on.
+# The dashboard authenticates every request. A page needs a session an OIDC login opened, and
+# an API call needs a bearer token. Set SODBREAK_AUTH_ISSUER and SODBREAK_AUTH_CLIENT_ID in
+# `config`, SODBREAK_OIDC_CLIENT_SECRET in the Secret, and SODBREAK_AUTH_ADMINS to the first
+# admins, before you turn this on. A release with none of those answers every page with the
+# login redirect and every API call with 401. See templates/ingress.yaml.
 ingress:
   enabled: false
   className: ""

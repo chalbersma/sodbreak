@@ -120,6 +120,13 @@ stores, because only those hold the saved conversation. It refuses a cycle the s
 hold, and it refuses `--executor none`. See [a person can re-open a
 run](act.md#a-person-can-re-open-a-run).
 
+`ask` queues the same record the cycle page's form writes and leaves the run to the worker.
+`--kind` picks what to ask for: another `turn`, a `pr` that finishes the work and delivers a
+pull request, a `report`, Jira `tickets`, an `ops` errand over the cycle's issue, or a
+`rebase` onto the default branch. Only the worker can run an errand or a rebase, because it
+holds the Jira client and the mirror, so `ask` prints the ask id and the cycle page shows what
+came of it.
+
 Three flags make a first run safe. `--models test` needs no key and opens no socket.
 `--dry-run` pushes nothing and opens no pull request. `--no-git` reads `--root` in place and
 commits nothing. `--strict` on a report returns exit code 3 when a target blocks, which
@@ -129,6 +136,57 @@ suits a CI job.
 :module: sodbreak.cli.cycle_cmd
 :func: get_argparse
 :prog: sodbreak cycle
+```
+
+## sodbreak project
+
+A project is a record in the store, and this command is the terminal side of the project
+settings page. `list` and `show` read. `create ID` and `update ID` write, with `--name` and
+any number of `--set path=value` flags. The path is dotted, so `jira.url`, `forge.repo`,
+`rules.maturity`, and `budget.max_cycle_usd` all work. The value is read as JSON when it
+parses and as text when it does not, so a URL needs no quoting and `3` is an integer.
+
+```console
+$ sodbreak project create payments --name "Payments" \
+    --set jira.url=https://example.atlassian.net --set jira.project_key=PAY \
+    --set jira.epic=PAY-1 --set forge.org=acme --set forge.repo=payments
+$ sodbreak project grant payments alice@example.com owner
+$ sodbreak project model-set payments actor anthropic:claude-sonnet-4-5
+$ sodbreak project target-set payments ./my-target.md
+```
+
+`seed` writes the first project from the TOML file when the store holds none. The web
+process and the worker both do this at startup, so an operator rarely runs it by hand. See
+[projects](projects.md) for the record, the roles, and the overrides.
+
+```{argparse}
+:module: sodbreak.cli.project_cmd
+:func: get_argparse
+:prog: sodbreak project
+```
+
+## sodbreak secret
+
+A project secret is a value the project's runs need and nobody should read back. `set NAME`
+reads the value from standard input, from the environment variable `--from-env` names, or
+from a prompt at a terminal. It never takes the value as an argument, because an argument
+lands in the shell history. `list` prints names, kinds, and write times and never a value.
+
+```console
+$ printf '%s' "$JIRA_TOKEN" | sodbreak secret set JIRA_TOKEN --project payments --kind credential
+$ sodbreak secret set OPENAI_API_KEY --project payments --from-env OPENAI_API_KEY --expose-to-sandbox
+$ sodbreak secret list --project payments
+```
+
+The project comes from the global `--project` flag, or from the catalog when it holds exactly
+one enabled project. `rotate-key` re-encrypts every secret with the first key in
+`SODBREAK_SECRETS_KEY`, so an operator who put a new key at the front can then drop the old
+one. See [project secrets](projects.md#secrets).
+
+```{argparse}
+:module: sodbreak.cli.secret_cmd
+:func: get_argparse
+:prog: sodbreak secret
 ```
 
 ## sodbreak serve
@@ -159,6 +217,25 @@ Both actions repeat safely, so a deployment hook runs `init` on every upgrade. S
 :prog: sodbreak storage
 ```
 
+## sodbreak user
+
+Identity comes from the OIDC provider, so this command creates no password. It manages the
+platform side of an account. `grant USER admin` is the one action a fresh deployment needs,
+because nobody is an admin until `auth.admins` names them or an operator runs this. It works
+before the person's first login. `disable` refuses every login and token of one account.
+`reset-subject` forgets the provider subject pinned at first login, for a person whose
+account the provider recreated.
+
+`token USER --name NAME` mints an API token and prints it once. The store holds the token's
+id, name, and expiry and never the value. `tokens USER` lists them and `revoke-token USER JTI`
+revokes one. See [authentication](auth.md).
+
+```{argparse}
+:module: sodbreak.cli.user_cmd
+:func: get_argparse
+:prog: sodbreak user
+```
+
 ## sodbreak work
 
 Read the work queue, and start one held issue early. A new issue waits
@@ -169,6 +246,12 @@ running before reaching for the override.
 `start` drops the wait on one issue. It sets one stored flag and nothing else. It runs no
 cycle, and the worker claims the issue on its next poll. The flag never clears, which makes a
 repeated call safe.
+
+`reject KEY --cycle ID --note TEXT` sends a delivered issue back to the queue. The cycle has
+to be the issue's latest and both have to read done. The branch resets onto the default
+branch, the next push forces with a lease, and the note reaches the planning council and the
+Act agent of the next cycle. sodbreak closes no pull request. The forced push replaces its
+content.
 
 `groom` runs the pass that files the issues the maturity framework asks for. It is the same
 pass the worker runs on an idle poll, from a terminal. `--dry-run` prints what a real pass
@@ -197,9 +280,14 @@ from Jira and takes no lease, so the delay does not reach it. See
 
 ## sodbreak worker
 
-The worker polls the Jira queue and runs one cycle per claimed issue. It needs a Jira site,
-so it refuses rather than polling nothing when `jira.url` is empty. Run one cycle by hand
-with `sodbreak cycle run` instead.
+The worker polls the Jira queue of every enabled project and runs one cycle per claimed
+issue. One process serves every project: it reads the project catalog, builds one project
+worker per project from that project's own settings, and polls them round robin. It re-reads
+the catalog every `worker.catalog_refresh_polls` polls, so a project an owner enabled from a
+page is picked up without a restart. The global `--project` flag pins it to one project.
+
+It needs a Jira site, so it refuses rather than polling nothing when no enabled project names
+one. Run one cycle by hand with `sodbreak cycle run` instead.
 
 Bound a first run. `--once` stops on the first empty poll. `--max-cycles` and `--max-polls`
 set a ceiling, and the configured `worker.max_cycles` applies without the flag. The worker

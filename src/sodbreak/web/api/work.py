@@ -10,16 +10,8 @@ read layer filters on the record kind, so a blocked cycle never appears in this 
 
 This module holds two of the three writes in the API. ``POST /work/<issue_key>/requeue``
 returns a failed issue to the queue. ``POST /work/<issue_key>/start`` drops the start delay on
-a held issue. :mod:`sodbreak.web.api.targets` holds the third.
-:func:`~sodbreak.web.api.register_api` exempts this blueprint from CSRF, because an API client
-carries no token.
-
-That exemption is the open security gap in this build, and it is deliberate. Neither route
-needs a credential, so anyone who reaches the port can start an issue and make the worker
-spend money on model calls. Three things bound it today. The compose file binds the web port
-to the loopback address. Each write touches one record, and neither starts a cycle itself.
-One person runs this project. ``possible_todo.md`` records the authentication work in full.
-Read it before any deployment leaves the loopback.
+a held issue. :mod:`sodbreak.web.api.targets` holds the third. Each write needs the actor role
+on the project, and the record names who asked. The reads beside them need a watcher.
 """
 
 from __future__ import annotations
@@ -29,12 +21,15 @@ from typing import TYPE_CHECKING, Any
 from flask.views import MethodView
 from flask_smorest import Blueprint, abort
 
-from sodbreak.web.api.args import RequeueArgs, WorkListArgs
-from sodbreak.web.api.schemas import QuestionSchema, WorkItemSchema
-from sodbreak.web.context import context
-from sodbreak.web.writer import RequeueError, StartNowError
+from sodbreak.models.auth import Role
+from sodbreak.web.api.args import RejectArgs, RequeueArgs, WorkListArgs
+from sodbreak.web.api.schemas import QuestionSchema, RejectionSchema, WorkItemSchema
+from sodbreak.web.scope import scope
+from sodbreak.web.security import actor, requires
+from sodbreak.web.writer import RejectError, RequeueError, StartNowError
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
+    from sodbreak.models.project import Rejection
     from sodbreak.models.work import Question, WorkItem
 
 __all__ = ["blp"]
@@ -50,6 +45,8 @@ blp = Blueprint(
 class WorkList(MethodView):
     """List the work items."""
 
+    decorators = (requires(Role.WATCHER),)
+
     @blp.arguments(WorkListArgs, location="query")
     @blp.response(200, WorkItemSchema(many=True))
     def get(self, args: dict[str, Any]) -> list[WorkItem]:
@@ -58,12 +55,14 @@ class WorkList(MethodView):
         :param args: The query arguments.
         :returns: The items, newest first.
         """
-        return context().reader.work_items(status=args.get("status"), limit=args["limit"])
+        return scope().reader.work_items(status=args.get("status"), limit=args["limit"])
 
 
 @blp.route("/work/<issue_key>")
 class WorkDetail(MethodView):
     """One work item."""
+
+    decorators = (requires(Role.WATCHER),)
 
     @blp.response(200, WorkItemSchema)
     def get(self, issue_key: str) -> WorkItem:
@@ -72,15 +71,71 @@ class WorkDetail(MethodView):
         :param issue_key: The Jira issue key, such as ``SOD-412``.
         :returns: The item.
         """
-        found = context().reader.work_item(issue_key)
+        found = scope().reader.work_item(issue_key)
         if found is None:
             abort(404, message=f"no work item {issue_key!r} is recorded")
         return found
 
 
+@blp.route("/work/<issue_key>/rejections")
+class WorkRejections(MethodView):
+    """Reject what the latest cycle delivered, or list the rejections an item carries."""
+
+    decorators = (requires(Role.ACTOR),)
+
+    @blp.response(200, RejectionSchema(many=True))
+    @blp.alt_response(404, description="No work item carries that key.")
+    def get(self, issue_key: str) -> list[Rejection]:
+        """List every rejection a person wrote on one item, oldest first.
+
+        :param issue_key: The Jira issue key, such as ``SOD-412``.
+        :returns: The rejections.
+        """
+        ctx = scope()
+        if ctx.reader.work_item(issue_key) is None:
+            abort(404, message=f"no work item {issue_key!r} is recorded")
+        return ctx.reader.rejections(issue_key)
+
+    @blp.arguments(RejectArgs, location="json")
+    @blp.response(200, RejectionSchema)
+    @blp.alt_response(404, description="No work item carries that key.")
+    @blp.alt_response(
+        409,
+        description=(
+            "The item is not done, the cycle is not its latest, the cycle is already "
+            "rejected, or another writer won."
+        ),
+    )
+    def post(self, args: dict[str, Any], issue_key: str) -> Rejection:
+        """Reject what the latest cycle delivered, and send the issue back to the queue.
+
+        The item returns to the queue with the branch marked for discard, so the next cycle
+        starts from the default branch and force pushes with a lease. The note reaches the
+        planning council and the Act agent of that cycle. sodbreak closes no pull request.
+        The forced push replaces its content.
+
+        A missing item answers 404. An item that is not done, a cycle that is not the item's
+        latest, and a cycle already rejected each answer 409, because the request names a
+        real item and asks for a change it cannot take.
+
+        :param args: The request body.
+        :param issue_key: The Jira issue key, such as ``SOD-412``.
+        :returns: The recorded rejection.
+        """
+        ctx = scope()
+        if ctx.reader.work_item(issue_key) is None:
+            abort(404, message=f"no work item {issue_key!r} is recorded")
+        try:
+            return ctx.writer.reject(issue_key, args["cycle_id"], args["note"], by=actor())
+        except RejectError as exc:
+            abort(409, message=str(exc))
+
+
 @blp.route("/work/<issue_key>/requeue")
 class WorkRequeue(MethodView):
     """Return one failed work item to the queue."""
+
+    decorators = (requires(Role.ACTOR),)
 
     @blp.arguments(RequeueArgs, location="json", required=False)
     @blp.response(200, WorkItemSchema)
@@ -120,13 +175,13 @@ class WorkRequeue(MethodView):
         :param issue_key: The Jira issue key, such as ``SOD-412``.
         :returns: The queued item.
         """
-        ctx = context()
+        ctx = scope()
         if ctx.reader.work_item(issue_key) is None:
             abort(404, message=f"no work item {issue_key!r} is recorded")
         try:
             return ctx.writer.requeue(
                 issue_key,
-                by="api",
+                by=actor(),
                 token_multiplier=args.get("token_multiplier"),
                 refresh_from_origin=bool(args.get("refresh_from_origin", False)),
                 discard_commits=bool(args.get("discard_commits", False)),
@@ -138,6 +193,8 @@ class WorkRequeue(MethodView):
 @blp.route("/work/<issue_key>/start")
 class WorkStart(MethodView):
     """Start one held work item before its delay elapses."""
+
+    decorators = (requires(Role.ACTOR),)
 
     @blp.response(200, WorkItemSchema)
     @blp.alt_response(404, description="No work item carries that key.")
@@ -161,11 +218,11 @@ class WorkStart(MethodView):
         :param issue_key: The Jira issue key, such as ``SOD-412``.
         :returns: The item, with the delay waived.
         """
-        ctx = context()
+        ctx = scope()
         if ctx.reader.work_item(issue_key) is None:
             abort(404, message=f"no work item {issue_key!r} is recorded")
         try:
-            return ctx.writer.start_now(issue_key, by="api")
+            return ctx.writer.start_now(issue_key, by=actor())
         except StartNowError as exc:
             abort(409, message=str(exc))
 
@@ -174,6 +231,8 @@ class WorkStart(MethodView):
 class WorkQuestions(MethodView):
     """Every question raised on one issue."""
 
+    decorators = (requires(Role.WATCHER),)
+
     @blp.response(200, QuestionSchema(many=True))
     def get(self, issue_key: str) -> list[Question]:
         """Read the questions of one issue.
@@ -181,4 +240,4 @@ class WorkQuestions(MethodView):
         :param issue_key: The Jira issue key.
         :returns: The questions, in id order.
         """
-        return context().reader.questions(issue_key=issue_key)
+        return scope().reader.questions(issue_key=issue_key)

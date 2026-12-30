@@ -306,39 +306,39 @@ later reader does not read it as an oversight.
 
 Work worth doing, then notes from the phase 6 build.
 
-- **Put the API write behind authentication.** This is the open security gap in the build, and
-  it is deliberate. `POST /work/<key>/requeue` ships with no credential and no CSRF token.
-  `register_api` exempts the work blueprint, because `CSRFProtect` covers every blueprint and
-  an API client carries no token. So anyone who reaches the port can return a failed issue to
-  the queue, and the worker then runs a cycle that spends money on model calls. Three things
-  bound the risk today, and each one is temporary.
-
-  1. `compose.yaml` binds the web port to `127.0.0.1`, so the write is local. An Ingress ends
-     that, and the deferred Helm chart builds an Ingress.
-  2. The write is small. It moves one status from `failed` to `queued` and drops a lease. It
-     starts no cycle itself, reaches no forge, and posts no Jira comment.
-  3. One person runs this project. The accepted scope is a single user, single project proof
-     of concept, so there is no account to separate yet.
-
-  The repair needs a design decision before any code. A shared bearer token is the cheap
-  answer and it does not survive more than one user. Real accounts need a session store, a
-  login page, and a per project authorization rule, and that is the multi-user work below. The
-  `api-authn-authz` target scores this at maturity 4, and `owasp-a01-access-control` scores it
-  too. So the councils will raise this against sodbreak itself, which is the correct outcome.
-
-  Confirm the posture before any deployment leaves the loopback. A read-only API on a private
-  port is defensible. A write API on a public port with no credential is not.
-- Make the platform multi-user and multi-project. `project.id` is one value in one settings
-  object today, and every record key carries it, so the data model already separates projects.
-  Nothing else does. The web process serves one project, `StoreWriter` holds one `project_id`,
-  and no record names who acted. The accepted scope is a single user proof of concept, so this
-  is a deliberate hold rather than an oversight. Doing it properly needs four things: accounts,
-  a per project authorization rule, an actor field on every write, and a project selector in
-  the UI. The API authentication entry above is the first step of it, not a separate task.
-- Add a write path to the Settings page. The page reads the resolved configuration today at
-  `/settings/`, and it writes nothing. A write needs the token authentication above. It also
-  needs a decision this project has not made: a configuration file in git is the record, so
-  a page that edits one has to either write that file or hold a second source of truth.
+- **Done in the multi-user branch: the API write sits behind authentication, and the
+  platform is multi-user and multi-project.** Every request is authenticated, every endpoint
+  is authorized by default, every human write records who made it, one worker fleet serves
+  every enabled project, and an owner configures a project from a page. See `docs/auth.md`
+  and `docs/projects.md`. What that work left for later:
+  - A per project OIDC identity. sodbreak as an issuer, with `/.well-known/openid-configuration`
+    and a JWKS, and one `sub` per project, so a run can authenticate itself to an external
+    service without a stored credential. The secret store covers the stored credential case
+    today, and this is the one that removes the credential.
+  - An audit log partition. Every write records its actor on the record it changed, and
+    nothing lists those writes in one place. One `AUDIT#` partition per project, appended on
+    every actor and owner write, would answer "who did what this week".
+  - A DynamoDB TTL on `SESSION#` and expired `TOKEN#` records. A closed session is deleted
+    and an expired one is not, so the user partition grows by one small item per login.
+  - A KMS option for `SODBREAK_SECRETS_KEY`. The Fernet key reads from the environment, which
+    is what every other secret does, and a cloud deployment may want the key held in KMS and
+    the envelope encrypted instead.
+  - Per project council shapes. `[council]` is process wide, and a project overlays its
+    models and its budget but not its council shape.
+  - Closing the pull request on a rejection. A rejection force pushes the reset branch and
+    the pull request shows the new work, which is right for a rerun. A person who wants the
+    pull request closed closes it by hand.
+  - Login rate limiting. The provider owns lockout and the callback is the only local login
+    path, so the gap is narrow, and a limit on `/auth/callback` would still bound a replay.
+  - `Assessor` keeps a default `project_id` of `sodbreak`. The plan removed the default, and
+    twenty three call sites hold the parameter already, so the default is a convenience the
+    tests lean on rather than a gap in the data, but a council run with no project named
+    should refuse rather than guess.
+- Add a write path to the platform settings page. `/settings/` reads the resolved process
+  configuration and writes nothing, while `/p/<id>/settings/` edits a project's record. The
+  process half still needs the decision this project has not made: a configuration file in
+  git is the record, so a page that edits one has to either write that file or hold a second
+  source of truth. The project record answered that question for the project half.
 - Record the path that `sodbreak serve --config PATH` read. The flag resolves the settings
   before `create_app` runs, and nothing keeps the path. So the Settings page lists the
   default candidates and says it cannot see the flag. One field on `Settings` would fix it.
@@ -351,10 +351,6 @@ Work worth doing, then notes from the phase 6 build.
   the `integrity` value, and a person copies both into `web-assets.toml` by hand. A version
   bump then takes two edits rather than one, and a copy error fails the test rather than the
   build. A `--update-pin` flag that rewrites the two fields would close that gap.
-- Ask for an Act turn through the API. The cycle page posts to `/cycles/<id>/say`, and the
-  API serves no twin. This one waits on the authentication entry above rather than on a
-  design decision. A turn spends model money, so an unauthenticated write endpoint for it is
-  worse than the requeue endpoint, which only moves a status.
 - Serve a stage transcript through the API. The web UI renders one at
   `/cycles/<id>/stages/<n>/transcript`, and the API serves no twin. A client that wanted the
   account of an Act run has to read the blob store itself, so it needs the bucket name and

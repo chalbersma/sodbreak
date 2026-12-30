@@ -12,9 +12,11 @@ Submodules
 .. toctree::
    :maxdepth: 4
 
+   sodbreak.models.auth
    sodbreak.models.council
    sodbreak.models.cycle
    sodbreak.models.plan
+   sodbreak.models.project
    sodbreak.models.score
    sodbreak.models.target
    sodbreak.models.usage
