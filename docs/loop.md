@@ -553,37 +553,85 @@ reports the outcome back to the queue, it tells the issue what the run delivered
 Act turns people ask for, and it runs the scores people ask for. Every collaborator arrives
 already built, so the loop holds no construction logic and no stage logic.
 
-Eight behaviours are decisions rather than details.
+Ten behaviours are decisions rather than details.
 
-1. **A requested turn runs before a new issue.** A person who asked a cycle to fix something
+1. **A paused queue stops every pickup.** A person can hold the queue from the dashboard.
+   The loop tests the switch at the top of each poll, before the first claim, so a pause
+   stops a new issue, a requested turn, a requested score, and the groom together. A cycle
+   already running is not in that branch at all, because the loop reaches a poll only after
+   the last one returned. See [the queue switch](web.md#a-person-can-pause-the-queue).
+2. **A requested turn runs before a new issue.** A person who asked a cycle to fix something
    is waiting, and a new issue is not. So each poll checks `ContinuationQueue` first and
    takes an issue only when no turn is ready. A turn on a cycle another worker still runs
    stays queued, because a turn and a cycle work in one worktree.
-2. **A label decides what a claimed issue runs.** See
+3. **A label decides what a claimed issue runs.** See
    [four kinds of work](#four-kinds-of-work). The lease, the heartbeat, and the status
    transitions cover every kind, because none of those depends on what the run did.
-3. **A blocked issue keeps its lease.** A blocked cycle waits on a person. A released lease
+4. **A blocked issue keeps its lease.** A blocked cycle waits on a person. A released lease
    would make the issue claimable at once, and the worker would re-claim it and block again
    on the next poll. The lease expiry doubles as the retry delay.
-4. **A failed cycle releases the lease.** `WorkItem.is_claimable` refuses a `done` item and
+5. **A failed cycle releases the lease.** `WorkItem.is_claimable` refuses a `done` item and
    a `failed` one, so the release returns the record to a clean state without feeding the
    item back into the queue.
-5. **A long run renews the lease.** The worker renews in the background while a cycle runs.
+6. **A long run renews the lease.** The worker renews in the background while a cycle runs.
    `worker.heartbeat_fraction` sets the interval, as a share of `jira.lease_seconds`.
-6. **One bad cycle does not stop the worker.** The engine catches a failing stage. It does
+7. **One bad cycle does not stop the worker.** The engine catches a failing stage. It does
    not catch a failure before the first stage, such as git refusing to create the worktree.
    The loop catches that, marks the item failed, and polls again.
-7. **A failed summary never fails a cycle.** A delivered cycle adds itself to the weekly
+8. **A Jira that does not answer gets a few more tries.** See
+   [a Jira outage](#a-jira-outage-does-not-end-the-worker).
+9. **A failed summary never fails a cycle.** A delivered cycle adds itself to the weekly
    comment on its issue. That comment reports work that already shipped, so a model that
    refuses, a Jira that rejects the edit, and a chart that does not render are each a
    cosmetic loss. The worker catches all of them and returns the cycle result anyway. See
    [the weekly executive summary](jira.md#the-weekly-executive-summary).
-8. **The worker says whether it runs.** See the next section.
+10. **The worker says whether it runs.** See
+    [the worker heartbeat](#the-worker-heartbeat).
 
 A poll that claimed nothing does the work nobody is waiting on. It runs the score a person
 asked for, and then it grooms the framework, in that order. The groom reads the verdicts the
 score just wrote, so a target that dropped below the pass level gets its issue drafted in
 that same poll rather than in the next one.
+
+## A Jira outage does not end the worker
+
+The queue poll is one Jira search. A site that times out once used to raise straight out of
+the loop, and the process exited 2. One read timeout then ended an unattended worker, which
+is the same bad trade behaviour 7 above rejects for a bad cycle.
+
+So the loop counts consecutive failures and waits between them. `worker.jira_backoff_seconds`
+is the whole schedule, and its length is the retry count. The default waits 30 seconds, then
+30, then 90, then 200, which covers about six minutes of a site that is slow or restarting. A
+fifth failure in a row ends the run.
+
+A poll that answers clears the count. So the measure is one outage rather than every blip
+since the worker started.
+
+Four properties are worth stating.
+
+**Only a transient failure waits.** The wait is for
+{class}`~sodbreak.jira.client.JiraUnavailableError`, which the client raises for a read
+timeout, a refused connection, a 429, and any 5xx. Every one of those says the call did not
+get through. A 400 on the JQL, a 401 on the credential, and a 404 stay on the other classes
+and end the run at once, because Jira answered those and the answer will not change until
+somebody changes a setting.
+
+**A waiting worker reads as `waiting`, not as `idle`.** An idle poll means the queue was
+empty, and that is a claim a worker cannot make about a queue it could not read. So the
+failed poll counts as a poll, it is not an idle poll, and the heartbeat carries which try it
+is on and what Jira said. The page header shows the same word. See
+[the header](web.md#the-header-says-whether-a-worker-runs).
+
+**The wait happens in the loop rather than in the Jira client.** The client is synchronous.
+A retry inside it would block the event loop, the heartbeat would stop, and the page would
+call a waiting worker dead. That is the opposite of what the wait is for.
+
+**Waiting returns to the top of the loop.** So a person can still pause the queue while Jira
+is away, and a requested Act turn still runs, because a turn reads the record store rather
+than Jira.
+
+Set `worker.jira_backoff_seconds = []` to restore the old behaviour, where the first failure
+ends the run.
 
 ## The worker heartbeat
 
@@ -659,7 +707,7 @@ watches an unattended run.
 
 | PK | SK | Written by |
 | --- | --- | --- |
-| `PROJECT#<id>` | `META` | the engine, once per cycle |
+| `PROJECT#<id>` | `META` | the engine once per cycle, and the web process on a pause |
 | `PROJECT#<id>` | `TARGET#<target id>` | the Improve stage |
 | `PROJECT#<id>` | `SCORE#<target id>` | the web process, claimed by the worker |
 | `PROJECT#<id>` | `TICKET#<target id>` | the groom |

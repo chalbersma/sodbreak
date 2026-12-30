@@ -276,15 +276,35 @@ class MaturityProposal(BaseModel):
 
 
 class ProjectState(BaseModel):
-    """The project maturity, and the streaks the promotion rule counts.
+    """The project maturity, the streaks the promotion rule counts, and the queue switch.
 
     The rule is a quorum with hysteresis. A single good cycle moves nothing, and a single
     bad cycle demotes nothing. :attr:`passing_streak` and :attr:`failing_streak` carry the
     hysteresis across cycles, so they have to be durable.
+
+    :attr:`queue_paused` is the one field here a worker reads on every poll rather than once
+    a cycle. It lives on this record because the record is already the thing both processes
+    share. The web process writes it and a worker reads it, which is the reverse of the
+    heartbeat, and neither process has to reach the other over the network.
     """
 
     project_id: str = Field(min_length=1)
     maturity: int = Field(default=MIN_MATURITY, ge=MIN_MATURITY, le=MAX_MATURITY)
+    queue_paused: bool = Field(
+        default=False,
+        description=(
+            "Hold every new pickup. A cycle already running finishes, and the worker claims "
+            "nothing new until this clears."
+        ),
+    )
+    paused_at: datetime | None = Field(
+        default=None,
+        description="When the pause was set. It stays behind after a resume, as a record.",
+    )
+    paused_by: str | None = Field(
+        default=None,
+        description="Who set the pause or lifted it. It goes into the log line too.",
+    )
     passing_streak: int = Field(
         default=0,
         ge=0,

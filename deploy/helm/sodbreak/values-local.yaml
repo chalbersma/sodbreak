@@ -1,0 +1,95 @@
+# The local stack, in a cluster. This is compose.yaml translated.
+#
+#   make cluster-up      create the k3d cluster
+#   make image-load      build the images and import them
+#   make deploy-local    install or upgrade this release
+#   make port-forward    reach the dashboard on http://127.0.0.1:8000
+#
+# ## Four values come from make rather than from this file
+#
+# Only make knows where the checkout is. `make deploy-local` therefore passes these:
+#
+#   worker.hostPaths[0].path       $(PWD)/var
+#   worker.hostPaths[0].mountPath  $(PWD)/var    the same value, deliberately
+#   config.SODBREAK_FORGE_MIRROR_ROOT     $(PWD)/var/mirrors
+#   config.SODBREAK_FORGE_WORKTREE_ROOT   $(PWD)/var/worktrees
+#
+# The path and the mount path are equal because the Act sandbox mount is resolved by the
+# docker daemon on the node, not by the pod. A path such as /app/var means nothing to that
+# daemon and it would mount an empty directory. git then turns the difference into a failure,
+# because a worktree records an absolute path in two files.
+#
+# `helm template -f values-local.yaml` with no overrides renders an empty hostPaths list. That
+# is correct for a lint pass and wrong for a run, which is why make owns the four values.
+#
+# ## Every credential also comes from make
+#
+# `make deploy-local` forwards each one from the shell with --set-string. direnv fills that
+# shell from .envrc. Nothing below is a credential.
+
+image:
+  repository: sodbreak
+  tag: local
+  # The images live in the k3d node's own store, put there by `k3d image import`. A pull would
+  # look for them in a registry that does not have them.
+  pullPolicy: Never
+
+worker:
+  enabled: true
+  image:
+    repository: sodbreak-worker
+    tag: local
+  # Empty on purpose, and this is the one place the translation departs from compose.yaml.
+  # Compose sets `working_dir: ${PWD}` and then mounts the host config directory at the matching
+  # path, so the worker still finds a configuration file. A cluster has no host checkout to
+  # mount. Pointing this at the checkout path leaves the worker with no file at all, and the
+  # only symptom is `a configured role cannot reach its model backend` at startup.
+  workingDir: ""
+  # This grants control of the node. `make cluster-up` forwards the host's own socket into the
+  # k3d node, so the daemon this reaches is the one on your laptop. That is what makes the Act
+  # sandbox and the host path agree. See templates/deployment-worker.yaml.
+  dockerSocket:
+    enabled: true
+  hostPaths: []
+
+storageInit:
+  enabled: true
+
+dynamodbLocal:
+  enabled: true
+  # The records survive a pod restart. compose.yaml keeps them in a named volume, and this is
+  # the equivalent. `make undeploy-local` leaves the claim behind; delete the namespace to
+  # discard it, which is what `legacy-stack-reset` did.
+  persistence:
+    enabled: true
+
+seaweedfs:
+  enabled: true
+  persistence:
+    enabled: true
+
+config:
+  SODBREAK_STORAGE_BACKEND: dynamo
+  SODBREAK_WEB_HOST: 0.0.0.0
+  # Text logs, because a person reads `make k8s-logs` rather than a log sink.
+  SODBREAK_LOGS_JSON_OUTPUT: "false"
+  SODBREAK_ACT_SANDBOX: docker
+  # ## These two AWS keys are not secrets
+  #
+  # DynamoDB Local and SeaweedFS accept any key. The values are literal and deliberate. boto3
+  # refuses to sign a request with no credential, so an empty value would fail before it
+  # reached either service.
+  AWS_REGION: us-east-1
+  AWS_DEFAULT_REGION: us-east-1
+  AWS_ACCESS_KEY_ID: sodbreaklocal
+  AWS_SECRET_ACCESS_KEY: sodbreaklocal
+  # AWS_ENDPOINT_URL_DYNAMODB and AWS_ENDPOINT_URL_S3 are not here. templates/configmap.yaml
+  # derives both from the release name when the two emulators are on, because only the chart
+  # knows the Service names.
+
+web:
+  replicaCount: 1
+
+service:
+  type: ClusterIP
+  port: 80

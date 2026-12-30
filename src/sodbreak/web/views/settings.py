@@ -5,11 +5,22 @@ A shell answers it with ``sodbreak llm list``, ``sodbreak llm roles``, ``sodbrea
 check``, and ``sodbreak config show``. A person looking at a stuck loop in a browser has no
 shell, so the page gathers all four.
 
-The page reads and writes nothing. A write path needs two things this project does not have
+The page edits no configuration. That write path needs two things this project does not have
 yet. It needs the token authentication the ``api-authn-authz`` target scores. It also needs
 a decision about where the record lives, because a configuration file in git is the record
 today, and a page that edits one has to either write that file or hold a second source of
 truth. ``possible_todo.md`` carries both.
+
+It does carry the queue switch, and that is not a configuration write. The switch has a home
+already, which is the project record, and a worker reads it from there. So it needs neither
+of the two things above. It sits here because a person who comes to this page has come to ask
+what the worker is doing, and holding the worker is the next thing they want. The dashboard
+carries the same control. See :mod:`sodbreak.web.views.dashboard`.
+
+Reading the switch is the one store read on this page, and it is guarded. A person reads this
+page to work out why something is broken, and a record store that does not answer is one of
+the things that can be broken. So a failed read renders the section as unavailable and the
+rest of the page still renders.
 
 Two rules keep a credential off the page.
 
@@ -30,31 +41,38 @@ more reason the ``api-authn-authz`` target matters.
 from __future__ import annotations
 
 import json
+import logging
 from typing import TYPE_CHECKING, Any
 
 from flask import Blueprint, render_template
 
+from sodbreak.storage.base import StorageError
 from sodbreak.web.context import context
+from sodbreak.web.forms import QueuePauseForm
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from collections.abc import Mapping
 
     from sodbreak.llm.providers import ProviderSpec
+    from sodbreak.models.score import ProjectState
 
 __all__ = ["bp"]
+
+LOGGER = logging.getLogger(__name__)
 
 bp = Blueprint("settings", __name__, url_prefix="/settings")
 
 
 @bp.route("/")
 def index() -> str:
-    """Render the resolved configuration, the backends, and the role table.
+    """Render the queue switch, the resolved configuration, the backends, and the roles.
 
     :returns: The page.
     """
     from sodbreak.llm.providers import resolve_providers
 
-    settings = context().settings
+    ctx = context()
+    settings = ctx.settings
     providers = resolve_providers(settings.providers)
     return render_template(
         "settings/index.html",
@@ -62,7 +80,21 @@ def index() -> str:
         roles=_roles(settings.models, providers),
         config=json.dumps(settings.redacted(), indent=2, sort_keys=True, default=str),
         config_paths=_config_paths(),
+        queue=_queue(),
+        pause_form=QueuePauseForm(back="settings"),
     )
+
+
+def _queue() -> ProjectState | None:
+    """Read the project record, for the queue switch alone.
+
+    :returns: The state, or ``None`` when the record store did not answer.
+    """
+    try:
+        return context().reader.project()
+    except StorageError:
+        LOGGER.warning("the settings page could not read the queue switch", exc_info=True)
+        return None
 
 
 def _backends(providers: Mapping[str, ProviderSpec]) -> list[dict[str, Any]]:

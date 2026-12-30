@@ -547,12 +547,18 @@ def make_state(
     maturity: int = 2,
     move: MaturityMove = MaturityMove.PROMOTE,
     applied: bool = False,
+    paused: bool = False,
 ) -> ProjectState:
     """Build the project state, with or without a waiting proposal.
+
+    The pause fields are always filled and the switch itself defaults to off. That pair is a
+    real state, because a lifted pause leaves its own record behind, and it keeps the schema
+    round trip honest about two fields a blank state would leave null.
 
     :param maturity: The project maturity.
     :param move: The proposed move. ``HOLD`` means no decision waits.
     :param applied: The proposal already took effect.
+    :param paused: The queue is holding every new pickup.
     :returns: The project state.
     """
     proposal = MaturityProposal(
@@ -567,6 +573,9 @@ def make_state(
     return ProjectState(
         project_id=PROJECT_ID,
         maturity=maturity,
+        queue_paused=paused,
+        paused_at=SEEDED_NOW,
+        paused_by="web",
         passing_streak=2,
         failing_streak=0,
         last_cycle_id=CYCLE_ID,

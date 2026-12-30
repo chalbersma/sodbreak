@@ -1,0 +1,38 @@
+{{/*
+The dashboard has no authentication. An Ingress publishes it, so whoever reaches the host
+reaches every page, including the buttons that write a record a worker then acts on. Put an
+authenticating proxy in front of it, or keep this off and use `make port-forward`.
+*/}}
+{{- if .Values.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "sodbreak.fullname" . }}
+  labels:
+    {{- include "sodbreak.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - {{- with .Values.ingress.host }}
+      host: {{ . }}
+      {{- end }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "sodbreak.fullname" . }}
+                port:
+                  name: http
+{{- end }}

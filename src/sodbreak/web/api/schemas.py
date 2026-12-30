@@ -158,6 +158,17 @@ class ProjectStateSchema(_Base):
 
     project_id = ma.fields.String(required=True)
     maturity = ma.fields.Integer(load_default=1, validate=ma.validate.Range(min=1, max=10))
+    queue_paused = ma.fields.Boolean(
+        load_default=False,
+        metadata={
+            "description": (
+                "True holds every new pickup. A worker reads this between polls, so a cycle "
+                "already running finishes."
+            )
+        },
+    )
+    paused_at = ma.fields.AwareDateTime(allow_none=True, load_default=None)
+    paused_by = ma.fields.String(allow_none=True, load_default=None)
     passing_streak = ma.fields.Integer(load_default=0)
     failing_streak = ma.fields.Integer(load_default=0)
     last_cycle_id = ma.fields.String(allow_none=True, load_default=None)

@@ -90,7 +90,7 @@ class TestStaleness:
 
 
 class TestTheFleet:
-    """Five words, and each one means something different to an operator."""
+    """Six words, and each one means something different to an operator."""
 
     def test_no_record_at_all_reads_as_none(self) -> None:
         """Nothing has ever run against this store, which is not the same as a death."""
@@ -157,6 +157,112 @@ class TestTheFleet:
         )
         assert fleet.label == "running"
         assert "box-b" in fleet.detail
+
+    def test_a_fresh_worker_holding_reads_as_paused(self) -> None:
+        """An empty queue and a held queue need different answers from a person."""
+        fleet = WorkerFleet.of([make_beat(state=WorkerState.PAUSED)], NOW)
+        assert (fleet.label, fleet.tone) == ("paused", "warn")
+        assert "box-123" in fleet.detail
+
+    def test_the_paused_detail_says_the_queue_is_paused(self) -> None:
+        """The badge reads one word, so the sentence beside it has to say why."""
+        fleet = WorkerFleet.of([make_beat(state=WorkerState.PAUSED)], NOW)
+        assert "The queue is paused." in fleet.detail
+
+    def test_one_running_worker_outvotes_a_paused_one(self) -> None:
+        """A pause never stops the cycle already running, so that worker is working."""
+        fleet = WorkerFleet.of(
+            [
+                make_beat(worker_id="box-a", state=WorkerState.PAUSED),
+                make_beat(worker_id="box-b", state=WorkerState.RUNNING, issue_key="SOD-9"),
+            ],
+            NOW,
+        )
+        assert fleet.label == "running"
+        assert "box-b" in fleet.detail
+
+    def test_one_idle_worker_outvotes_a_paused_one(self) -> None:
+        """One worker that has not reached its next poll must not read as a held queue."""
+        fleet = WorkerFleet.of(
+            [
+                make_beat(worker_id="box-a", state=WorkerState.PAUSED),
+                make_beat(worker_id="box-b"),
+            ],
+            NOW,
+        )
+        assert fleet.label == "idle"
+
+    def test_a_dead_worker_does_not_hide_a_paused_one(self) -> None:
+        """Staleness is settled before the pause is, so the old host counts for nothing."""
+        fleet = WorkerFleet.of(
+            [
+                make_beat(worker_id="box-old", age=50_000.0),
+                make_beat(worker_id="box-new", state=WorkerState.PAUSED),
+            ],
+            NOW,
+        )
+        assert fleet.label == "paused"
+
+    def test_a_paused_worker_that_stopped_writing_reads_as_down(self) -> None:
+        """A held queue is still a death when nothing writes, because nothing will resume."""
+        fleet = WorkerFleet.of([make_beat(state=WorkerState.PAUSED, age=50_000.0)], NOW)
+        assert fleet.label == "down"
+
+    def test_a_fresh_worker_that_cannot_reach_jira_reads_as_waiting(self) -> None:
+        """An `idle` badge beside a Jira that answers nothing is the wrong answer."""
+        fleet = WorkerFleet.of([make_beat(state=WorkerState.WAITING)], NOW)
+        assert (fleet.label, fleet.tone) == ("waiting", "warn")
+        assert "cannot reach Jira" in fleet.detail
+
+    def test_the_waiting_detail_carries_what_jira_said(self) -> None:
+        """The note names the try and the failure, which is what an operator acts on."""
+        beat = make_beat(state=WorkerState.WAITING, note="Read timed out. (read timeout=75)")
+        fleet = WorkerFleet.of([beat], NOW)
+        assert "Read timed out" in fleet.detail
+
+    def test_a_waiting_worker_with_no_note_still_reads_as_waiting(self) -> None:
+        fleet = WorkerFleet.of([make_beat(state=WorkerState.WAITING)], NOW)
+        assert fleet.label == "waiting"
+        assert fleet.detail.endswith("cannot reach Jira.")
+
+    def test_one_running_worker_outvotes_a_waiting_one(self) -> None:
+        """Work is happening, which is the more useful thing for a page to say."""
+        fleet = WorkerFleet.of(
+            [
+                make_beat(worker_id="box-a", state=WorkerState.WAITING),
+                make_beat(worker_id="box-b", state=WorkerState.RUNNING, issue_key="SOD-1"),
+            ],
+            NOW,
+        )
+        assert fleet.label == "running"
+
+    def test_a_paused_queue_outvotes_a_waiting_worker(self) -> None:
+        """A person held the queue, and that one fact explains everything else on the page."""
+        fleet = WorkerFleet.of(
+            [
+                make_beat(worker_id="box-a", state=WorkerState.PAUSED),
+                make_beat(worker_id="box-b", state=WorkerState.PAUSED),
+            ],
+            NOW,
+        )
+        assert fleet.label == "paused"
+
+    def test_one_waiting_worker_outvotes_an_idle_one(self) -> None:
+        """An idle worker beside a dead Jira is reporting a queue it could not read."""
+        fleet = WorkerFleet.of(
+            [
+                make_beat(worker_id="box-a", state=WorkerState.IDLE),
+                make_beat(worker_id="box-b", state=WorkerState.WAITING),
+            ],
+            NOW,
+        )
+        assert fleet.label == "waiting"
+        assert "box-b" in fleet.detail
+
+    def test_a_waiting_worker_that_stopped_writing_reads_as_down(self) -> None:
+        """A backoff that outlived the process is a death, whatever the last word was."""
+        fleet = WorkerFleet.of([make_beat(state=WorkerState.WAITING, age=50_000.0)], NOW)
+        assert fleet.label == "down"
 
     def test_the_beats_come_back_freshest_first(self) -> None:
         fleet = WorkerFleet.of(

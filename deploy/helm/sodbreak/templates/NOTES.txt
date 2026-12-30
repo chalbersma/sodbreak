@@ -1,0 +1,31 @@
+{{ .Chart.Name }} {{ .Chart.Version }} is installed as {{ .Release.Name }} in {{ .Release.Namespace }}.
+
+Reach the dashboard:
+
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "sodbreak.fullname" . }} 8000:{{ .Values.service.port }}
+
+  dashboard      http://127.0.0.1:8000
+  api            http://127.0.0.1:8000/api/v1/openapi.json
+  health         http://127.0.0.1:8000/api/v1/health
+
+Read the logs:
+
+  kubectl --namespace {{ .Release.Namespace }} logs -l app.kubernetes.io/name={{ include "sodbreak.name" . }} --all-containers --tail=200 --prefix
+{{ if not .Values.worker.enabled }}
+The worker is off. Nothing claims a Jira issue, so the dashboard shows the records already in
+the store and no new cycle starts. Set worker.enabled to turn it on.
+{{- else }}
+The worker refuses to start without a Jira site and a project key. A pod in CrashLoopBackOff
+here names the missing setting in its log:
+
+  kubectl --namespace {{ .Release.Namespace }} logs deploy/{{ include "sodbreak.fullname" . }}-worker
+{{- end }}
+{{- if .Values.worker.enabled }}{{ if .Values.worker.dockerSocket.enabled }}
+The worker mounts the docker socket on its node. A process that reaches that socket can start
+a privileged container, so it holds root on the node in practice. See
+templates/deployment-worker.yaml for why, and turn worker.dockerSocket.enabled off to drop it.
+{{- end }}{{ end }}
+{{- if .Values.ingress.enabled }}
+The Ingress is on. The dashboard has no authentication, and every page that writes a record is
+reachable by whoever reaches the host. Put an authenticating proxy in front of it.
+{{- end }}

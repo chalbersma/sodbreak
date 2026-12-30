@@ -5,7 +5,7 @@ reports the outcome back to the queue, it tells the issue what the run delivered
 the Act turns people ask for, and it runs the scores people ask for. Everything else arrives
 already built, so this module holds no construction logic and no stage logic.
 
-Nine behaviours in here need stating, because each one is a decision rather than an
+Eleven behaviours in here need stating, because each one is a decision rather than an
 implementation detail.
 
 A claimed issue is not always a cycle
@@ -42,6 +42,23 @@ One bad cycle does not stop the worker
     first stage, such as git refusing to create the worktree. The loop catches that, marks
     the item failed, and polls again. An unattended worker that dies on one bad issue stops
     working on every other issue too, which is the worse failure.
+
+A Jira that does not answer gets a few more tries
+    The queue poll is one Jira search, and a site that times out once raised
+    :class:`~sodbreak.jira.client.JiraError` straight out of :meth:`Worker.run`. One read
+    timeout then ended an unattended worker, which is the same bad trade the entry above
+    rejects. So the loop now counts consecutive failures and waits between them. See
+    :meth:`Worker._poll_backoff`.
+
+    Only :class:`~sodbreak.jira.client.JiraUnavailableError` waits. A wrong credential and a
+    wrong epic are not transient, and retrying either one holds a broken process open for
+    minutes before it dies anyway.
+
+    The wait is an ``await`` in the loop rather than a retry inside the Jira client, for two
+    reasons. The client is synchronous, so a retry in there would block the event loop and
+    stop the heartbeat, and the page would call a waiting worker dead. And waiting here
+    returns to the top of the loop, so a person can still pause the queue and a requested
+    Act turn still runs while Jira is away.
 
 The worker says whether it runs
     The web process shares nothing with the worker but the two stores, so it cannot see a
@@ -80,6 +97,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from sodbreak.councils.assessment import Assessor
+from sodbreak.jira.client import JiraUnavailableError
 from sodbreak.jira.groom import GroomChannel
 from sodbreak.jira.summary import SummaryChannel
 from sodbreak.loop.budget import council_limits
@@ -134,6 +152,7 @@ class WorkerStop(enum.StrEnum):
     MAX_CYCLES = "max_cycles"
     MAX_POLLS = "max_polls"
     IDLE = "idle"
+    PAUSED = "paused"
     INTERRUPT = "interrupt"
 
 
@@ -229,6 +248,9 @@ class Worker:
     :ivar engine: The cycle engine. One engine serves every cycle, because the engine
         creates its own workspace for each one.
     :ivar poll_seconds: How long to wait after a poll that claimed nothing.
+    :ivar backoff_seconds: How long to wait after each consecutive queue poll Jira did not
+        answer. The length is the retry count, so one more failure than this list is long
+        ends the run. An empty tuple ends the run on the first failure.
     :ivar heartbeat_seconds: How often to renew the lease while a cycle runs. ``0.0``
         renews nothing, which suits a short dry run.
     :ivar pulse_seconds: How often to write this worker's own heartbeat record. ``0.0``
@@ -243,11 +265,16 @@ class Worker:
     :ivar state: What the worker does right now.
     :ivar cycle_id: The cycle running now, when a requested turn names one.
     :ivar issue_key: The issue running now, when a claim holds one.
+    :ivar note: What the last poll refused, for the next heartbeat to carry. ``None`` means
+        nothing went wrong.
+    :ivar poll_failures: How many queue polls in a row Jira did not answer. A poll that
+        answers resets it, so a blip on a Monday does not count against one on a Friday.
     """
 
     queue: WorkQueue
     engine: CycleEngine
     poll_seconds: float = 30.0
+    backoff_seconds: tuple[float, ...] = (30.0, 30.0, 90.0, 200.0)
     heartbeat_seconds: float = 0.0
     pulse_seconds: float = 0.0
     dry_run: bool = False
@@ -255,11 +282,15 @@ class Worker:
     groom: GroomChannel | None = None
     errands: ErrandContext | None = None
 
-    # The loop writes these three, and :meth:`_pulse` reads them. Keeping them here puts
+    # The loop writes these four, and :meth:`_pulse` reads them. Keeping them here puts
     # every heartbeat write on one timer rather than scattering writes through the loop.
     state: WorkerState = field(default=WorkerState.IDLE, init=False)
     cycle_id: str | None = field(default=None, init=False)
     issue_key: str | None = field(default=None, init=False)
+    note: str | None = field(default=None, init=False)
+
+    #: How many queue polls in a row Jira did not answer.
+    poll_failures: int = field(default=0, init=False)
 
     @classmethod
     def from_settings(
@@ -326,6 +357,7 @@ class Worker:
             queue=queue,
             engine=engine,
             poll_seconds=settings.worker.poll_seconds,
+            backoff_seconds=tuple(settings.worker.jira_backoff_seconds),
             heartbeat_seconds=heartbeat_interval(settings),
             pulse_seconds=pulse_interval(settings),
             dry_run=dry_run,
@@ -831,16 +863,23 @@ class Worker:
         *,
         issue_key: str | None = None,
         cycle_id: str | None = None,
+        note: str | None = None,
     ) -> None:
         """Record what this worker does now, for the next heartbeat to carry.
+
+        Every argument defaults to ``None``, so a call that names only a state clears the
+        other three. That is what a caller wants. A worker that starts a cycle is no longer
+        refusing anything, and a note left behind would outlive the thing it described.
 
         :param state: What the worker does now.
         :param issue_key: The issue running now, or None.
         :param cycle_id: The cycle running now, or None.
+        :param note: What the last poll refused, or None.
         """
         self.state = state
         self.issue_key = issue_key
         self.cycle_id = cycle_id
+        self.note = note
 
     def _start_pulse(self, report: WorkerReport) -> asyncio.Task[None] | None:
         """Start the task that writes this worker's heartbeat.
@@ -881,7 +920,9 @@ class Worker:
 
         :param report: The running report, which supplies the counters.
         :param state: The state to write. ``None`` writes :attr:`state`.
-        :param note: Why the worker stopped, or what the last poll refused.
+        :param note: Why the worker stopped, or what the last poll refused. ``None`` writes
+            :attr:`note`, so a note the loop set survives every later beat on the timer.
+            :meth:`_pulse` passes nothing and must not erase what the loop recorded.
         """
         if self.pulse_seconds <= 0.0:
             return
@@ -893,7 +934,7 @@ class Worker:
             cycles=len(report.cycles),
             cycle_id=self.cycle_id,
             issue_key=self.issue_key,
-            note=note,
+            note=self.note if note is None else note,
             updated_at=dt.datetime.now(tz=dt.UTC),
         )
         pk, sk = worker_key(beat.worker_id)
@@ -905,6 +946,85 @@ class Worker:
             self.queue.records.put(record)
         except StorageError as exc:
             LOGGER.warning("this worker could not write its heartbeat: %s", exc)
+
+    def _queue_is_paused(self) -> bool:
+        """Report whether a person has held the queue.
+
+        The switch lives on the project record, so this is one read against the store both
+        processes already share. The web process writes it and this reads it, which needs no
+        route from a worker to the web process and keeps working when the web process is
+        down.
+
+        A read that fails answers ``False`` rather than raising. Every queue this loop polls
+        lives in the same store, so a store this worker cannot read is a worker that can do
+        no work anyway. Holding on a failed read would report a pause nobody asked for, and
+        raising would end the run over a fault the next poll may not see.
+
+        :returns: True when the queue is paused.
+        """
+        try:
+            return self.engine.project_state().queue_paused
+        except StorageError as exc:
+            LOGGER.warning("this worker could not read the queue switch: %s", exc)
+            return False
+
+    # --- a Jira that does not answer -----------------------------------------------------
+
+    def _poll_backoff(self, exc: JiraUnavailableError) -> float | None:
+        """Decide how long to wait after a queue poll Jira did not answer.
+
+        This counts the failure, records the state and the reason for the next heartbeat,
+        and returns the wait. A worker that has used the whole schedule gets ``None``, and
+        the loop then lets the exception go.
+
+        The state becomes :attr:`~sodbreak.models.worker.WorkerState.WAITING` rather than
+        ``IDLE``. The two look the same from outside, because neither is running a cycle,
+        and they mean opposite things. ``IDLE`` says the queue is empty, which is a claim
+        this worker cannot make about a queue it could not read.
+
+        :param exc: What the poll raised.
+        :returns: The seconds to wait, or ``None`` to give up.
+        """
+        self.poll_failures += 1
+        total = len(self.backoff_seconds)
+        if self.poll_failures > total:
+            LOGGER.error(
+                "Jira did not answer the queue poll %d times in a row, so this worker stops: %s",
+                self.poll_failures,
+                exc,
+            )
+            return None
+        delay = self.backoff_seconds[self.poll_failures - 1]
+        LOGGER.warning(
+            "Jira did not answer the queue poll, try %d of %d. Waiting %.0f seconds: %s",
+            self.poll_failures,
+            total,
+            delay,
+            exc,
+        )
+        self._state_is(
+            WorkerState.WAITING,
+            note=(
+                f"Jira did not answer the queue poll. This worker waits {delay:.0f} seconds "
+                f"and asks again, on try {self.poll_failures} of {total}. {exc}"
+            ),
+        )
+        return delay
+
+    def _poll_answered(self) -> None:
+        """Clear the backoff after a queue poll Jira did answer.
+
+        A worker runs for weeks, so the count has to measure one outage rather than add up
+        every blip since it started.
+        """
+        if not self.poll_failures:
+            return
+        LOGGER.info(
+            "Jira answered the queue poll again, after %d that it did not",
+            self.poll_failures,
+        )
+        self.poll_failures = 0
+        self._state_is(WorkerState.IDLE)
 
     # --- the loop ------------------------------------------------------------------------
 
@@ -927,11 +1047,26 @@ class Worker:
         Neither a turn nor a score counts toward ``max_cycles``, because neither is a cycle.
         Both count one poll, so ``max_polls`` still bounds the whole run.
 
+        A paused queue stops every one of those pickups. The poll still happens and still
+        counts, and the heartbeat still writes, so a held worker reads as live rather than
+        as dead. What it does not do is claim. A cycle that was already running when the
+        pause arrived finishes, because the loop tests the switch between polls rather than
+        inside a cycle. :meth:`~sodbreak.web.writer.StoreWriter.pause_queue` is what a person
+        presses, and ``GET /project`` is what reports the switch.
+
+        A queue poll Jira did not answer waits and polls again, up to
+        :attr:`backoff_seconds` times. Such a poll counts, and it claims nothing, and it is
+        not an idle poll either, because an empty queue and an unreadable one are different
+        answers. ``stop_when_idle`` does not end the run on one, for the same reason. See
+        :meth:`_poll_backoff`.
+
         :param max_cycles: Stop after this many cycles. ``0`` means no limit.
         :param max_polls: Stop after this many polls. ``0`` means no limit.
         :param stop_when_idle: Stop on the first poll that claims nothing, rather than
             waiting. An operator that wants to drain the queue once sets this.
         :param jql: The query to poll. ``None`` composes one from ``jira.epic``.
+        :raises JiraUnavailableError: Jira did not answer the queue poll once more than
+            :attr:`backoff_seconds` allows for.
         :returns: What the run produced. A keyboard interrupt returns the partial report
             rather than raising, so an operator who stops a worker still reads the total.
         """
@@ -944,6 +1079,24 @@ class Worker:
         try:
             while True:
                 report.polls += 1
+                if self._queue_is_paused():
+                    # Every pickup stops here, before the first claim. A cycle already
+                    # running is not in this branch at all, because the loop reaches a poll
+                    # only after the last one returned.
+                    report.idle_polls += 1
+                    self._state_is(WorkerState.PAUSED)
+                    if stop_when_idle:
+                        report.stop = WorkerStop.PAUSED
+                        break
+                    if 0 < max_polls <= report.polls:
+                        report.stop = WorkerStop.MAX_POLLS
+                        break
+                    await asyncio.sleep(self.poll_seconds)
+                    continue
+                if self.state is WorkerState.PAUSED:
+                    # The pause lifted. Say so now rather than when a cycle starts, because
+                    # an empty queue would otherwise leave the page reading `paused`.
+                    self._state_is(WorkerState.IDLE)
                 ask = self._claim_turn()
                 if ask is not None:
                     turn = await self.run_turn(ask)
@@ -953,7 +1106,24 @@ class Worker:
                         report.stop = WorkerStop.MAX_POLLS
                         break
                     continue
-                item = self.queue.next_item(jql)
+                try:
+                    item = self.queue.next_item(jql)
+                except JiraUnavailableError as exc:
+                    # Wait and poll again, rather than end the run. The `continue` returns
+                    # to the top, so the pause switch and a requested Act turn both get
+                    # another look before the next search.
+                    delay = self._poll_backoff(exc)
+                    if delay is None:
+                        raise
+                    # Write now rather than wait for the pulse timer. The whole point of the
+                    # note is that a person reading the page during the outage sees it.
+                    self._write_pulse(report)
+                    if 0 < max_polls <= report.polls:
+                        report.stop = WorkerStop.MAX_POLLS
+                        break
+                    await asyncio.sleep(delay)
+                    continue
+                self._poll_answered()
                 if item is None:
                     report.idle_polls += 1
                     # The score first, then the groom. The groom reads the verdicts the

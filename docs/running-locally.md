@@ -1,21 +1,28 @@
 # Running locally
 
-sodbreak runs on your machine in three layers. Each layer costs more to start than the one
+sodbreak runs on your machine in four layers. Each layer costs more to start than the one
 above it, and each one answers a question the layer above cannot.
 
 | Layer | Command | Needs | Holds data |
 | --- | --- | --- | --- |
 | Tests | `make test` | nothing | no |
 | The web process | `make dev` | nothing | no |
-| The whole stack | `make stack-up` | Docker | yes |
+| The whole stack | `make legacy-stack-up` | Docker | yes |
+| The same stack in a cluster | `make deploy-local` | Docker, k3d | yes |
 
 Start at the top. `make test` needs no container, no cluster, and no credential, because
 `moto` mocks AWS in process and `TestModel` replaces every model call. Most work happens
 there.
 
 Move down when the question needs it. `make dev` renders every page against an empty memory
-store, which is what a fresh install looks like. `make stack-up` runs the real stores, so a
-cycle survives a restart and the dashboard shows history.
+store, which is what a fresh install looks like. `make legacy-stack-up` runs the real stores,
+so a cycle survives a restart and the dashboard shows history. The bottom layer runs the same
+images from the Helm chart, and it answers one question compose cannot: whether the thing
+deploys. [Deploying](deploying.md) covers it.
+
+This page covers the compose layer. Every target that drives compose says `legacy-`, because
+the chart is the deployment path and a later branch deletes `compose.yaml`. Nothing here is
+broken today.
 
 ## The stack
 
@@ -23,11 +30,11 @@ cycle survives a restart and the dashboard shows history.
 run. The sixth builds an image, and the note below explains it.
 
 ```console
-$ make stack-up      # build the images and start everything
-$ make stack-logs    # follow every service
-$ make stack-ps      # see what is running
-$ make stack-down    # stop, and keep the records
-$ make stack-reset   # stop, and discard the records
+$ make legacy-stack-up     # build the images and start everything
+$ make legacy-stack-logs   # follow every service
+$ make legacy-stack-ps     # see what is running
+$ make legacy-stack-down   # stop, and keep the records
+$ make legacy-stack-reset  # stop, and discard the records
 ```
 
 `dynamodb`
@@ -64,9 +71,9 @@ from that image per Act run and removes it afterward.
 $ make sandbox-build
 ```
 
-`make stack-up` runs that target first, so a normal start needs no extra step. The image has
-to exist on the host daemon, because the worker runs `docker run` against the mounted
-socket.
+`make legacy-stack-up` runs that target first, so a normal start needs no extra step. The
+image has to exist on the host daemon, because the worker runs `docker run` against the
+mounted socket.
 
 A bare `docker compose up` skips this image, because the profile keeps it out. The worker
 reads the image before its first poll and refuses to start when it is absent, so that
@@ -181,8 +188,8 @@ compose forwards a named list of variables rather than the whole environment. Th
 service receives no model credential and the `worker` service receives every one. So the
 dashboard can report every role as unready while your terminal reports every role as ready.
 
-Read the container instead with `make stack-models`. It runs the same role table inside a
-throwaway `worker` container, so the worker does not have to be up.
+Read the container instead with `make legacy-stack-models`. It runs the same role table inside
+a throwaway `worker` container, so the worker does not have to be up.
 :::
 
 ## Private values
@@ -194,7 +201,7 @@ blank. Put yours in a file git ignores.
 ```console
 $ cp config/sodbreak.local.toml.example config/sodbreak.local.toml
 $ $EDITOR config/sodbreak.local.toml
-$ make stack-up
+$ make legacy-stack-up
 ```
 
 Both the `web` service and the `worker` service mount `config/` read only, so a container
@@ -211,9 +218,9 @@ Compose forwards nothing by default. A variable your shell holds reaches a conta
 when the service block lists the name. Both services list every private name, so
 `SODBREAK_JIRA_URL` from `.envrc` reaches both.
 
-Two rules follow. Run `make stack-up` from the shell direnv loaded, because compose reads the
-shell that starts it. And restart after you export a new value, because a running container
-keeps the environment it started with.
+Two rules follow. Run `make legacy-stack-up` from the shell direnv loaded, because compose
+reads the shell that starts it. And restart after you export a new value, because a running
+container keeps the environment it started with.
 
 The web service lists no Jira credential on purpose. `create_app` builds its feedback channel
 with no client, so the dashboard never calls Jira. A human answer lands in the record store,
@@ -221,7 +228,7 @@ and the worker posts it on the next poll. So the Settings page reports `jira_tok
 that container even when your shell holds one.
 :::
 
-:::{admonition} `make stack-config` prints your real tokens
+:::{admonition} `make legacy-stack-config` prints your real tokens
 :class: warning
 
 That target resolves every `${VAR}`, so a token direnv exported appears in the output. Read
@@ -269,8 +276,17 @@ the pointers and deletes nothing.
 
 ## What is not here
 
-There is no Helm chart and no CloudFormation template. The plan carried both, and the
-cloud path waits until a cloud deployment earns its place. `possible_todo.md` records what
-that work would involve, and the application code needs no change for it: `boto3` reads
-`AWS_ENDPOINT_URL_DYNAMODB` and `AWS_ENDPOINT_URL_S3` from the environment, so unsetting
+There is a Helm chart now. `deploy/helm/sodbreak` runs the same images in a cluster, and
+[Deploying](deploying.md) covers it. `make cluster-up` and `make deploy-local` bring it up on
+k3d against your own daemon. The chart is the deployment path, and this compose stack is the
+inner loop that a later branch removes.
+
+Running both at once is the one thing to avoid. Two workers read the same Jira queue, and both
+write the same mirror and worktree directories under `var/`. Stop one before you start the
+other.
+
+There is still no CloudFormation template and no Terraform module. A cloud install needs the
+table, the index, the bucket, and a role, and nothing creates those yet. `possible_todo.md`
+records what that work would involve. The application code needs no change for it: `boto3`
+reads `AWS_ENDPOINT_URL_DYNAMODB` and `AWS_ENDPOINT_URL_S3` from the environment, so unsetting
 those two variables is the whole switch to real AWS.

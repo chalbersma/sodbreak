@@ -1,0 +1,29 @@
+# The sodbreak chart. It installs the whole stack: the web process, the worker, and
+# optionally the two store emulators a local run needs.
+#
+# ## No dependencies
+#
+# A sibling chart pulls Stakater Reloader to roll a pod when a Secret changes. This one does
+# not need it. Both Deployments carry `checksum/config` and `checksum/secret` annotations, so
+# `helm upgrade` rolls them itself. A Secret written by something outside the release is the
+# case Reloader answers, and `secrets.existingSecret` is where that would go. Add the
+# dependency then, not before.
+apiVersion: v2
+name: sodbreak
+description: A Python focused AI powered synthetic development team.
+type: application
+
+# The chart version. Bump it on any template change, because `helm upgrade` compares it.
+version: 0.1.0
+
+# The application version, which is also the default image tag. It tracks `version` in
+# pyproject.toml.
+appVersion: "0.1.0"
+
+home: https://github.com/chalbersma/sodbreak
+sources:
+  - https://github.com/chalbersma/sodbreak
+keywords:
+  - agents
+  - jira
+  - automation

@@ -84,6 +84,7 @@ __all__ = [
     "REJECTED",
     "TOKEN_MULTIPLIERS",
     "MaturityError",
+    "PauseError",
     "ProposalError",
     "RequeueError",
     "ScoreError",
@@ -186,6 +187,14 @@ class ScoreError(Exception):
 
 class MaturityError(Exception):
     """The project maturity cannot move to that level.
+
+    The message says why in one sentence, for the same two readers as
+    :class:`RequeueError`.
+    """
+
+
+class PauseError(Exception):
+    """The queue switch could not be written.
 
     The message says why in one sentence, for the same two readers as
     :class:`RequeueError`.
@@ -585,6 +594,61 @@ class StoreWriter:
         LOGGER.info(
             "a person set the maturity goal",
             extra={"project": self.project_id, "from": was, "to": level, "by": by},
+        )
+        return moved
+
+    def pause_queue(self, paused: bool, *, by: str = "web") -> ProjectState:
+        """Hold every new pickup, or let them resume.
+
+        A paused worker finishes the cycle it is running and then claims nothing. It keeps
+        polling and it keeps writing its heartbeat, so the page shows a live worker that is
+        holding rather than a worker that died. The switch stops work items, requested Act
+        turns, requested scores, and the framework groom, because all four start new work
+        and new spend.
+
+        Nothing here reaches a worker. The flag goes onto the project record, and
+        :meth:`~sodbreak.worker.runner.WorkerRunner._queue_is_paused` reads it on the next
+        poll. So the delay between the press and the hold is at most one poll interval, and
+        a worker mid cycle takes however long that cycle has left.
+
+        The write is conditional for the same reason :meth:`set_maturity` is. This is a
+        read-modify-write that carries the maturity, the streaks, and any open proposal
+        along with it, so a cycle settling in the same moment would lose them.
+
+        Setting the state it already holds still writes, and that is deliberate. It
+        refreshes :attr:`~sodbreak.models.score.ProjectState.paused_by`, so two people
+        pressing the same button leaves the second name rather than the first.
+
+        :param paused: True holds the queue. False lets it run.
+        :param by: Who pressed it. It goes into the record and the log line.
+        :raises PauseError: Another writer changed the project record first.
+        :returns: The new project state.
+        """
+        pk, sk = project_key(self.project_id)
+        found = self.records.get(pk, sk)
+        held = (
+            ProjectState(project_id=self.project_id)
+            if found is None
+            else ProjectState.model_validate(found.data)
+        )
+        now = dt.datetime.now(tz=dt.UTC)
+        moved = held.model_copy(
+            update={
+                "queue_paused": paused,
+                "paused_at": now,
+                "paused_by": by,
+                "updated_at": now,
+            }
+        )
+        record = project_record(moved)
+        expected = None if found is None else found.version
+        if found is not None:
+            record = record.model_copy(update={"version": found.version + 1})
+        if not self.records.put_if_unchanged(record, expected):
+            raise PauseError("another writer changed the project. Reload and try again")
+        LOGGER.info(
+            "a person set the queue switch",
+            extra={"project": self.project_id, "paused": paused, "by": by},
         )
         return moved
 

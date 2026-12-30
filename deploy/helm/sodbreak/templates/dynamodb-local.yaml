@@ -1,0 +1,119 @@
+{{/*
+The record store, for a local run alone. Real AWS needs none of this, and values-eks.yaml
+turns it off.
+
+Three arguments matter and none is optional.
+
+`-sharedDb` makes every client share one database file. Without it the file name includes the
+access key and the region, so a changed key silently opens an empty database and every record
+appears to vanish.
+
+`-dbPath ./data` resolves against the working directory, which is why the volume mounts at
+/home/dynamodblocal/data rather than somewhere tidier.
+
+`-disableTelemetry` keeps a local run from reporting to AWS.
+
+## Why this one pod runs as root
+
+The image has no /home/dynamodblocal/data directory, so the volume mount point arrives owned
+by root. The image runs as uid 1000, which then cannot create its SQLite file. The error is
+`SQLiteException: [14] unable to open database file`, repeated every three seconds, and the
+port stays open the whole time. So a client sees a hang rather than a refusal.
+
+Root inside this container buys nothing. It holds no credential, it accepts any key, and
+nothing outside the namespace reaches its Service.
+*/}}
+{{- if .Values.dynamodbLocal.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sodbreak.fullname" . }}-dynamodb
+  labels:
+    {{- include "sodbreak.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dynamodb
+spec:
+  replicas: 1
+  strategy:
+    # One SQLite file on one volume. A rolling update would run two writers against it.
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "sodbreak.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: dynamodb
+  template:
+    metadata:
+      labels:
+        {{- include "sodbreak.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: dynamodb
+    spec:
+      containers:
+        - name: dynamodb
+          image: {{ .Values.dynamodbLocal.image }}
+          imagePullPolicy: {{ .Values.dynamodbLocal.pullPolicy }}
+          workingDir: /home/dynamodblocal
+          args:
+            - -jar
+            - DynamoDBLocal.jar
+            - -sharedDb
+            - -dbPath
+            - ./data
+            - -disableTelemetry
+          securityContext:
+            runAsUser: 0
+          ports:
+            - name: dynamodb
+              containerPort: 8000
+          readinessProbe:
+            tcpSocket: {port: dynamodb}
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /home/dynamodblocal/data
+          resources:
+            {{- toYaml .Values.dynamodbLocal.resources | nindent 12 }}
+      volumes:
+        - name: data
+          {{- if .Values.dynamodbLocal.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "sodbreak.fullname" . }}-dynamodb
+          {{- else }}
+          # Every record is lost when this pod restarts. `make legacy-stack-up` keeps them in a
+          # named volume, so this is the one place the chart is weaker than compose by default.
+          # Turn on dynamodbLocal.persistence to match it.
+          emptyDir: {}
+          {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "sodbreak.fullname" . }}-dynamodb
+  labels:
+    {{- include "sodbreak.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dynamodb
+spec:
+  selector:
+    {{- include "sodbreak.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: dynamodb
+  ports:
+    - name: dynamodb
+      port: {{ .Values.dynamodbLocal.port }}
+      targetPort: dynamodb
+{{- if .Values.dynamodbLocal.persistence.enabled }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "sodbreak.fullname" . }}-dynamodb
+  labels:
+    {{- include "sodbreak.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dynamodb
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with .Values.dynamodbLocal.persistence.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.dynamodbLocal.persistence.size }}
+{{- end }}
+{{- end }}

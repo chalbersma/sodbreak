@@ -29,6 +29,7 @@ import pytest
 from sodbreak.config import Settings, load_settings
 from sodbreak.councils.assessment import AssessmentResult
 from sodbreak.councils.evidence import EvidencePack
+from sodbreak.jira.client import JiraAuthError, JiraError, JiraUnavailableError
 from sodbreak.jira.groom import GroomReport
 from sodbreak.jira.summary import SummaryChannel
 from sodbreak.llm.registry import ModelRegistry
@@ -396,14 +397,15 @@ class FakeQueue:
 
     def __init__(
         self,
-        items: list[WorkItem | None] | None = None,
+        items: list[WorkItem | BaseException | None] | None = None,
         *,
         records: MemoryRecordStore | None = None,
     ) -> None:
         """Hold the items the loop will claim.
 
-        :param items: One entry per poll. ``None`` means the poll claimed nothing. The
-            list runs out and then every poll claims nothing.
+        :param items: One entry per poll. ``None`` means the poll claimed nothing, and an
+            exception means the poll raised it, which is how a Jira that does not answer
+            arrives. The list runs out and then every poll claims nothing.
         :param records: Where the worker writes its own heartbeat.
         """
         self.owner = "box-123"
@@ -411,7 +413,7 @@ class FakeQueue:
         # The real queue holds a Jira client, and `Worker.from_settings` reads it to build
         # the summary channel. None builds a channel that stores a week and posts nothing.
         self.client = None
-        self.items = list(items or [])
+        self.items: list[WorkItem | BaseException | None] = list(items or [])
         self.statuses: list[tuple[str, WorkItemStatus, bool, str | None]] = []
         self.renewals: list[str] = []
         self.renew_returns: WorkItem | None = make_item()
@@ -432,10 +434,14 @@ class FakeQueue:
         """Claim the next item the test scripted.
 
         :param jql: The query the worker passed.
+        :raises BaseException: The scripted entry is an exception.
         :returns: The item, or None.
         """
         self.jqls.append(jql)
-        return self.items.pop(0) if self.items else None
+        found = self.items.pop(0) if self.items else None
+        if isinstance(found, BaseException):
+            raise found
+        return found
 
     def set_status(
         self,
@@ -501,6 +507,9 @@ class FakeEngine:
         targets: TargetRegistry | None = None,
         maturity: int = 1,
         root: Path | None = None,
+        paused: bool = False,
+        pauses: list[bool] | None = None,
+        state_raises: StorageError | None = None,
     ) -> None:
         """Hold the canned answers.
 
@@ -517,6 +526,10 @@ class FakeEngine:
         :param targets: The target library a requested score reads.
         :param maturity: What :meth:`project_state` reports, which is what a sweep scores.
         :param root: The tree a requested score judges.
+        :param paused: Whether every :meth:`project_state` call reports a held queue.
+        :param pauses: One answer per call, for a test that pauses and then resumes. The
+            last entry repeats, so a short list does not run out mid loop.
+        :param state_raises: What :meth:`project_state` raises, for the failed read path.
         """
         self.results = list(results or [make_result()])
         self.delay = delay
@@ -536,13 +549,28 @@ class FakeEngine:
         self.use_cache = True
         self.test_models = True
         self.concurrency = 2
+        self.pauses = list(pauses) if pauses else [paused]
+        self.state_raises = state_raises
+        self.state_calls = 0
 
     def project_state(self) -> ProjectState:
         """Return the project record a sweep reads its maturity from.
 
+        The loop reads this on every poll to test the queue switch, so the counter and the
+        scripted answers both live here.
+
+        :raises StorageError: :attr:`state_raises` holds one.
         :returns: The state.
         """
-        return ProjectState(project_id=self.settings.project.id, maturity=self.maturity)
+        self.state_calls += 1
+        if self.state_raises is not None:
+            raise self.state_raises
+        paused = self.pauses[0] if len(self.pauses) == 1 else self.pauses.pop(0)
+        return ProjectState(
+            project_id=self.settings.project.id,
+            maturity=self.maturity,
+            queue_paused=paused,
+        )
 
     async def run(
         self,
@@ -660,7 +688,13 @@ def make_worker(
     :param overrides: Anything a test replaces.
     :returns: The worker.
     """
-    options: dict[str, Any] = {"poll_seconds": 0.0, "heartbeat_seconds": 0.0}
+    # The real backoff schedule waits six minutes, so every test gets a schedule the same
+    # length and no wait at all. A test that cares about the wait sets its own.
+    options: dict[str, Any] = {
+        "poll_seconds": 0.0,
+        "heartbeat_seconds": 0.0,
+        "backoff_seconds": (0.0, 0.0, 0.0, 0.0),
+    }
     options.update(overrides)
     return Worker(queue=queue, engine=engine, **options)  # type: ignore[arg-type]
 
@@ -1575,6 +1609,350 @@ class TestThePollingLoop:
         assert "worker finished" in caplog.text
 
 
+class TestThePausedQueue:
+    """A person held the queue from the dashboard, and the worker claims nothing new.
+
+    The switch lives on the project record, so the worker reads it rather than being told.
+    Four properties carry the weight. No kind of pickup happens, a held worker still reads
+    as live, a resumed queue runs again with no restart, and a store that cannot answer the
+    question keeps working rather than halting on a fault.
+    """
+
+    async def test_a_paused_queue_claims_no_issue(self) -> None:
+        queue, engine = FakeQueue([make_item()]), FakeEngine(paused=True)
+        report = await make_worker(queue, engine).run(max_polls=2)
+        assert report.cycles == []
+        assert queue.jqls == []
+
+    async def test_a_paused_queue_claims_no_turn(self) -> None:
+        """A turn is a new agent run, so a held queue starts none of those either."""
+        records = MemoryRecordStore()
+        ask_turn(records)
+        engine = FakeEngine(records=records, cycles={"cy-1": make_cycle()}, paused=True)
+        report = await make_worker(FakeQueue(), engine).run(max_polls=2)
+        assert report.turns == []
+        assert ContinuationQueue(records=records).claim() is not None
+
+    async def test_a_paused_queue_grooms_nothing(self) -> None:
+        """The groom files Jira issues, which is new work leaving this project."""
+        groom = FakeGroom()
+        worker = make_worker(FakeQueue(), FakeEngine(paused=True), groom=groom)
+        await worker.run(max_polls=2)
+        assert groom.passes == []
+
+    async def test_a_paused_poll_still_counts(self) -> None:
+        """A held worker that reported no polls would read as a worker doing nothing."""
+        report = await make_worker(FakeQueue(), FakeEngine(paused=True)).run(max_polls=3)
+        assert (report.polls, report.idle_polls) == (3, 3)
+
+    async def test_a_paused_worker_says_paused_rather_than_idle(self) -> None:
+        """An empty queue and a held queue are different answers for a person reading a page."""
+        records = SpyStore()
+        queue = FakeQueue([make_item()], records=records)
+        engine = FakeEngine(paused=True)
+        worker = make_worker(queue, engine, poll_seconds=0.01, pulse_seconds=0.002)
+        await worker.run(max_polls=4)
+        assert any(beat.state is WorkerState.PAUSED for beat in written(records))
+
+    async def test_stop_when_idle_names_the_pause(self) -> None:
+        """A drain run that found a held queue drained nothing, and the report should say so."""
+        queue, engine = FakeQueue([make_item()]), FakeEngine(paused=True)
+        report = await make_worker(queue, engine).run(stop_when_idle=True)
+        assert report.stop is WorkerStop.PAUSED
+        assert report.cycles == []
+
+    async def test_max_polls_still_bounds_a_paused_run(self) -> None:
+        report = await make_worker(FakeQueue(), FakeEngine(paused=True)).run(max_polls=2)
+        assert report.stop is WorkerStop.MAX_POLLS
+        assert report.polls == 2
+
+    async def test_a_paused_queue_waits_the_poll_interval(self) -> None:
+        """Without the wait a held worker would read the project record as fast as it answers."""
+        worker = make_worker(FakeQueue(), FakeEngine(paused=True), poll_seconds=0.01)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await worker.run(max_polls=3)
+        assert loop.time() - started >= 0.02
+
+    async def test_a_resumed_queue_claims_again(self) -> None:
+        """Resuming takes no restart. The next poll reads the switch and the work runs."""
+        queue = FakeQueue([make_item()])
+        engine = FakeEngine(pauses=[True, False])
+        report = await make_worker(queue, engine).run(max_polls=2)
+        assert [result.cycle.id for result in report.cycles] == ["cy-1"]
+
+    async def test_a_resumed_worker_stops_saying_paused(self) -> None:
+        """An empty queue after a resume would otherwise leave the page reading `paused`."""
+        records = SpyStore()
+        queue = FakeQueue(records=records)
+        engine = FakeEngine(pauses=[True, False])
+        worker = make_worker(queue, engine, poll_seconds=0.01, pulse_seconds=0.002)
+        await worker.run(max_polls=4)
+        states = [beat.state for beat in written(records)]
+        held = states.index(WorkerState.PAUSED)
+        assert WorkerState.IDLE in states[held:]
+
+    async def test_a_store_that_cannot_answer_keeps_working(self) -> None:
+        """Every queue lives in that store, so halting on the read would help nobody."""
+        queue = FakeQueue([make_item()])
+        engine = FakeEngine(state_raises=StorageError("dynamodb refused"))
+        report = await make_worker(queue, engine).run(max_polls=1)
+        assert [result.cycle.id for result in report.cycles] == ["cy-1"]
+
+    async def test_a_failed_read_reaches_the_log(self, caplog: pytest.LogCaptureFixture) -> None:
+        engine = FakeEngine(state_raises=StorageError("dynamodb refused"))
+        with caplog.at_level("WARNING"):
+            await make_worker(FakeQueue(), engine).run(max_polls=1)
+        assert "could not read the queue switch" in caplog.text
+
+    async def test_the_switch_is_read_once_per_poll(self) -> None:
+        """A read per claim rather than per poll would multiply the store traffic."""
+        engine = FakeEngine(paused=True)
+        await make_worker(FakeQueue(), engine).run(max_polls=3)
+        assert engine.state_calls == 3
+
+
+def timed_out(what: str = "A Jira search for 'parent = \"IS-1\"'") -> JiraUnavailableError:
+    """Build the error a Jira read timeout raises.
+
+    The wording matches what the client composes, because the message reaches a heartbeat
+    note and a person reads it off the page.
+
+    :param what: What the call was doing.
+    :returns: The error.
+    """
+    return JiraUnavailableError(
+        f"{what} failed to reach https://example.atlassian.net: "
+        "HTTPSConnectionPool(host='example.atlassian.net', port=443): "
+        "Read timed out. (read timeout=75)"
+    )
+
+
+class TestAJiraThatDoesNotAnswer:
+    """The queue poll is one Jira search, and a site that times out gets more tries.
+
+    One read timeout used to end an unattended worker, which is the same bad trade the
+    loop already rejects for one bad cycle. So the loop counts consecutive failures, waits
+    the configured schedule between them, and gives up only after the schedule runs out.
+
+    Five properties carry the weight. A blip costs a wait rather than the process. A poll
+    that answers clears the count, so one outage is measured rather than a year of them.
+    A waiting worker says so rather than reading as idle, because an empty queue and a
+    queue nobody could read are different answers. A failure Jira answered on purpose, such
+    as a refused credential, is not retried at all. And waiting returns to the top of the
+    loop, so a person can still pause the queue while Jira is away.
+    """
+
+    async def test_one_timeout_does_not_end_the_run(self) -> None:
+        queue = FakeQueue([timed_out(), make_item()])
+        report = await make_worker(queue, FakeEngine()).run(max_polls=2)
+        assert [result.cycle.id for result in report.cycles] == ["cy-1"]
+
+    async def test_a_failed_poll_still_counts_as_a_poll(self) -> None:
+        """The worker did ask the queue, and a page that reported no poll would mislead."""
+        queue = FakeQueue([timed_out(), timed_out()])
+        report = await make_worker(queue, FakeEngine()).run(max_polls=2)
+        assert report.polls == 2
+
+    async def test_a_failed_poll_is_not_an_idle_poll(self) -> None:
+        """An idle poll means the queue was empty, which is a claim this worker cannot make."""
+        queue = FakeQueue([timed_out(), timed_out()])
+        report = await make_worker(queue, FakeEngine()).run(max_polls=2)
+        assert report.idle_polls == 0
+
+    async def test_the_whole_schedule_runs_before_the_worker_gives_up(self) -> None:
+        """Four waits means five tries, so the fifth failure in a row is the fatal one."""
+        queue = FakeQueue([timed_out()] * 5)
+        with pytest.raises(JiraUnavailableError):
+            await make_worker(queue, FakeEngine()).run()
+        assert len(queue.jqls) == 5
+
+    async def test_giving_up_carries_what_jira_said(self) -> None:
+        """The exception reaches the process exit, and it is the only account an operator gets."""
+        queue = FakeQueue([timed_out()] * 5)
+        with pytest.raises(JiraUnavailableError, match="Read timed out"):
+            await make_worker(queue, FakeEngine()).run()
+
+    async def test_each_wait_comes_from_its_place_in_the_schedule(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The schedule is a list rather than a factor, so the third try waits the third entry."""
+        waits: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def record(delay: float) -> None:
+            waits.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr(runner_module.asyncio, "sleep", record)
+        queue = FakeQueue([*[timed_out()] * 4, make_item()])
+        worker = make_worker(queue, FakeEngine(), backoff_seconds=(30.0, 30.0, 90.0, 200.0))
+        await worker.run(max_polls=5)
+        assert [wait for wait in waits if wait] == [30.0, 30.0, 90.0, 200.0]
+
+    async def test_the_worker_really_waits(self) -> None:
+        """Without the wait a dead Jira would be polled as fast as it refuses."""
+        queue = FakeQueue([timed_out(), timed_out(), make_item()])
+        worker = make_worker(queue, FakeEngine(), backoff_seconds=(0.01, 0.04, 0.0, 0.0))
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await worker.run(max_polls=3)
+        assert loop.time() - started >= 0.05
+
+    async def test_a_poll_that_answers_clears_the_count(self) -> None:
+        """A blip on a Monday must not count against one on a Friday."""
+        scripted = [*[timed_out()] * 4, None, timed_out()]
+        queue = FakeQueue(scripted)
+        worker = make_worker(queue, FakeEngine())
+        await worker.run(max_polls=6)
+        assert worker.poll_failures == 1
+
+    async def test_a_recovered_worker_gets_the_whole_schedule_again(self) -> None:
+        """Otherwise a worker that saw four blips in a week would die on the fifth."""
+        scripted = [*[timed_out()] * 4, None, *[timed_out()] * 4, make_item()]
+        queue = FakeQueue(scripted)
+        report = await make_worker(queue, FakeEngine()).run(max_polls=10)
+        assert [result.cycle.id for result in report.cycles] == ["cy-1"]
+
+    async def test_a_waiting_worker_says_waiting_rather_than_idle(self) -> None:
+        """A green `idle` badge beside a Jira that answers nothing is the wrong answer."""
+        records = SpyStore()
+        queue = FakeQueue([timed_out(), make_item()], records=records)
+        worker = make_worker(queue, FakeEngine(), pulse_seconds=0.002)
+        await worker.run(max_polls=2)
+        assert any(beat.state is WorkerState.WAITING for beat in written(records))
+
+    async def test_the_note_names_the_try_and_what_jira_said(self) -> None:
+        """The note is what a person reads off the page during the outage."""
+        records = SpyStore()
+        queue = FakeQueue([timed_out(), timed_out()], records=records)
+        worker = make_worker(queue, FakeEngine(), pulse_seconds=0.002)
+        await worker.run(max_polls=2)
+        notes = [beat.note for beat in written(records) if beat.note]
+        assert any("try 2 of 4" in note and "Read timed out" in note for note in notes)
+
+    async def test_the_note_survives_the_next_beat_on_the_timer(self) -> None:
+        """The pulse writes on its own clock and must not erase what the loop recorded."""
+        records = SpyStore()
+        queue = FakeQueue([timed_out(), make_item()], records=records)
+        worker = make_worker(
+            queue,
+            FakeEngine(),
+            backoff_seconds=(0.05, 0.0, 0.0, 0.0),
+            pulse_seconds=0.002,
+        )
+        await worker.run(max_polls=2)
+        waiting = [beat for beat in written(records) if beat.state is WorkerState.WAITING]
+        assert len(waiting) > 1
+        assert all(beat.note for beat in waiting)
+
+    async def test_a_recovered_worker_stops_saying_waiting(self) -> None:
+        """An empty queue after a recovery would otherwise leave the page reading `waiting`."""
+        records = SpyStore()
+        queue = FakeQueue([timed_out(), None, None], records=records)
+        worker = make_worker(queue, FakeEngine(), poll_seconds=0.002, pulse_seconds=0.002)
+        await worker.run(max_polls=3)
+        states = [beat.state for beat in written(records)]
+        held = states.index(WorkerState.WAITING)
+        assert WorkerState.IDLE in states[held:]
+
+    async def test_a_recovered_worker_drops_the_note(self) -> None:
+        """A note that outlived the thing it described would report a fault that is gone."""
+        records = SpyStore()
+        queue = FakeQueue([timed_out(), None, None], records=records)
+        worker = make_worker(queue, FakeEngine(), poll_seconds=0.002, pulse_seconds=0.002)
+        await worker.run(max_polls=3)
+        idle = [beat for beat in written(records) if beat.state is WorkerState.IDLE]
+        assert idle
+        assert all(beat.note is None for beat in idle)
+
+    async def test_a_refused_credential_is_not_retried(self) -> None:
+        """Jira answered that one, and the answer will not change without a setting change."""
+        queue = FakeQueue([JiraAuthError("sodbreak sent the wrong scheme")])
+        with pytest.raises(JiraAuthError):
+            await make_worker(queue, FakeEngine()).run()
+        assert len(queue.jqls) == 1
+
+    async def test_a_rejected_query_is_not_retried(self) -> None:
+        """A 400 on the JQL is a configuration fault, and six minutes of waiting hides it."""
+        queue = FakeQueue([JiraError("A Jira search failed with HTTP 400: bad JQL")])
+        with pytest.raises(JiraError):
+            await make_worker(queue, FakeEngine()).run()
+        assert len(queue.jqls) == 1
+
+    async def test_an_empty_schedule_ends_the_run_at_once(self) -> None:
+        """The setting is also the off switch, and off is what the loop did before."""
+        queue = FakeQueue([timed_out(), make_item()])
+        with pytest.raises(JiraUnavailableError):
+            await make_worker(queue, FakeEngine(), backoff_seconds=()).run()
+        assert len(queue.jqls) == 1
+
+    async def test_max_polls_still_bounds_a_waiting_run(self) -> None:
+        """A bounded run has to end on its bound rather than on the backoff schedule."""
+        queue = FakeQueue([timed_out(), timed_out(), timed_out()])
+        report = await make_worker(queue, FakeEngine()).run(max_polls=2)
+        assert report.stop is WorkerStop.MAX_POLLS
+        assert report.polls == 2
+
+    async def test_stop_when_idle_does_not_read_a_failed_poll_as_idle(self) -> None:
+        """A drain run cannot call the queue empty on a search that never answered."""
+        queue = FakeQueue([timed_out(), make_item()])
+        report = await make_worker(queue, FakeEngine()).run(stop_when_idle=True)
+        assert [result.cycle.id for result in report.cycles] == ["cy-1"]
+
+    async def test_a_person_can_pause_the_queue_while_jira_is_away(self) -> None:
+        """Waiting returns to the top of the loop, so the switch gets another look."""
+        queue = FakeQueue([timed_out(), make_item()])
+        engine = FakeEngine(pauses=[False, True])
+        report = await make_worker(queue, engine).run(max_polls=2)
+        assert report.cycles == []
+        assert engine.state_calls == 2
+
+    async def test_a_requested_turn_still_runs_while_jira_is_away(self) -> None:
+        """A turn serves a person who is waiting on a page, and it reads the store not Jira."""
+        records = MemoryRecordStore()
+        ask_turn(records)
+        queue = FakeQueue([timed_out(), timed_out()], records=records)
+        engine = FakeEngine(
+            records=records,
+            cycles={"cy-1": make_cycle()},
+            turns=[make_turn()],
+        )
+        report = await make_worker(queue, engine).run(max_polls=2)
+        assert len(report.turns) == 1
+
+    async def test_the_wait_reaches_the_log(self, caplog: pytest.LogCaptureFixture) -> None:
+        queue = FakeQueue([timed_out(), make_item()])
+        with caplog.at_level("WARNING"):
+            await make_worker(queue, FakeEngine()).run(max_polls=2)
+        assert "did not answer the queue poll, try 1 of 4" in caplog.text
+
+    async def test_giving_up_reaches_the_log(self, caplog: pytest.LogCaptureFixture) -> None:
+        queue = FakeQueue([timed_out()] * 5)
+        with caplog.at_level("ERROR"), pytest.raises(JiraUnavailableError):
+            await make_worker(queue, FakeEngine()).run()
+        assert "5 times in a row" in caplog.text
+
+    async def test_the_recovery_reaches_the_log(self, caplog: pytest.LogCaptureFixture) -> None:
+        """An operator reading the log afterwards needs the outage to have an end as well."""
+        queue = FakeQueue([timed_out(), make_item()])
+        with caplog.at_level("INFO"):
+            await make_worker(queue, FakeEngine()).run(max_polls=2)
+        assert "answered the queue poll again" in caplog.text
+
+    async def test_the_last_heartbeat_names_the_jira_failure(self) -> None:
+        """A worker that died writes one last record, and that record is the whole diagnosis."""
+        records = SpyStore()
+        queue = FakeQueue([timed_out()] * 5, records=records)
+        worker = make_worker(queue, FakeEngine(), pulse_seconds=0.002)
+        with pytest.raises(JiraUnavailableError):
+            await worker.run()
+        last = written(records)[-1]
+        assert last.state is WorkerState.STOPPED
+        assert last.note is not None
+        assert "JiraUnavailableError" in last.note
+
+
 class FakeGroom:
     """Stand in for the framework issue channel.
 
@@ -1966,6 +2344,20 @@ class TestBuildingFromSettings:
         assert worker.heartbeat_seconds == pytest.approx(150.0)
         assert worker.pulse_seconds == pytest.approx(12.0)
         assert worker.engine.remove_workspace is settings.worker.remove_workspace
+
+    def test_the_backoff_schedule_comes_from_the_settings(
+        self, settings: Settings, tmp_path: Path
+    ) -> None:
+        """A tuple rather than the list, because nothing in the loop may edit the schedule."""
+        settings.worker.jira_backoff_seconds = [1.0, 2.0]
+        worker = Worker.from_settings(
+            settings,
+            queue=FakeQueue(),  # type: ignore[arg-type]
+            registry=ModelRegistry(test_models={}),
+            targets=TargetRegistry([]),
+            root=tmp_path,
+        )
+        assert worker.backoff_seconds == (1.0, 2.0)
 
     def test_the_engine_carries_the_tree_and_the_library(
         self, settings: Settings, tmp_path: Path

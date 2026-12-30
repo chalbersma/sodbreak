@@ -64,11 +64,13 @@ __all__ = [
     "CLOUD_HOSTS",
     "FIELDS",
     "MAX_DETAIL",
+    "RETRY_STATUSES",
     "JiraApi",
     "JiraAuthError",
     "JiraClient",
     "JiraError",
     "JiraNotFoundError",
+    "JiraUnavailableError",
     "looks_like_cloud",
     "plain_text",
     "raise_for_status",
@@ -118,6 +120,29 @@ class JiraNotFoundError(JiraError):
     """Jira holds no issue under that key."""
 
 
+class JiraUnavailableError(JiraError):
+    """Jira gave no usable answer, and the same call may work later.
+
+    This is the transient half of :class:`JiraError`. A read timeout, a refused connection,
+    a 429 and a 5xx all land here. Every one of them says the call did not get through,
+    rather than that the call was wrong.
+
+    A 400, a 401 and a 404 stay on the other classes. Jira answered those, and the answer
+    will not change until somebody changes a setting.
+
+    The split exists for one caller. :meth:`~sodbreak.worker.runner.Worker.run` waits and
+    polls again on this class, and it ends the run on every other one. A worker that
+    retried a wrong credential would hold a broken process open for minutes and then die
+    anyway. See :data:`sodbreak.config.WorkerSettings.jira_backoff_seconds`.
+    """
+
+
+#: The statuses that mean Jira could not serve the call, rather than would not. A 429 is the
+#: rate limiter, and sodbreak sends no ``Retry-After`` aware pause, so a wait is the only
+#: answer it has. Every 5xx is the site's own fault and not the caller's.
+RETRY_STATUSES = (429,)
+
+
 def raise_for_status(status: int, body: str, *, what: str, hint: str = "") -> None:
     """Turn a Jira HTTP failure into the right :class:`JiraError`.
 
@@ -133,6 +158,7 @@ def raise_for_status(status: int, body: str, *, what: str, hint: str = "") -> No
         arrive from a wrong scheme as often as from a wrong credential.
     :raises JiraAuthError: The status is 401 or 403.
     :raises JiraNotFoundError: The status is 404.
+    :raises JiraUnavailableError: The status is 429 or at or above 500.
     :raises JiraError: Any other status at or above 400.
     """
     if status < 400:
@@ -143,6 +169,8 @@ def raise_for_status(status: int, body: str, *, what: str, hint: str = "") -> No
         raise JiraAuthError(f"{message}. {hint}" if hint else message)
     if status == 404:
         raise JiraNotFoundError(message)
+    if status in RETRY_STATUSES or status >= 500:
+        raise JiraUnavailableError(message)
     raise JiraError(message)
 
 
@@ -539,7 +567,9 @@ class JiraClient:
             raise_for_status(status, body, what=what, hint=self.product_hint())
             raise JiraError(f"{what} failed: {exc}") from exc
         except RequestException as exc:
-            raise JiraError(f"{what} failed to reach {self.url}: {exc}") from exc
+            # No HTTP status at all, so the call never got an answer. A read timeout and a
+            # refused connection both arrive here, and both may work on the next try.
+            raise JiraUnavailableError(f"{what} failed to reach {self.url}: {exc}") from exc
 
     def _page(self, jql: str, *, start: int, token: str | None) -> dict[str, Any]:
         """Read one search page from whichever product this talks to.
@@ -734,7 +764,9 @@ class JiraClient:
         except HTTPError as exc:
             raise JiraError(self._create_failed(exc, draft)) from exc
         except RequestException as exc:
-            raise JiraError(f"Creating a Jira issue failed to reach {self.url}: {exc}") from exc
+            raise JiraUnavailableError(
+                f"Creating a Jira issue failed to reach {self.url}: {exc}"
+            ) from exc
         key = answer.get("key") if isinstance(answer, dict) else None
         if not key:
             raise JiraError(

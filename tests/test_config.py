@@ -490,6 +490,28 @@ class TestWorkerSettings:
         assert settings.worker.max_cycles == 4
         assert settings.worker.remove_workspace is False
 
+    def test_the_default_backoff_covers_a_slow_site(self) -> None:
+        """One read timeout used to end an unattended worker. Four waits buy six minutes."""
+        assert WorkerSettings().jira_backoff_seconds == [30.0, 30.0, 90.0, 200.0]
+
+    def test_the_backoff_schedule_rises(self) -> None:
+        """A flat schedule would hammer a site that is already struggling to answer."""
+        schedule = WorkerSettings().jira_backoff_seconds
+        assert schedule[-1] > schedule[0]
+
+    def test_an_empty_backoff_is_allowed(self) -> None:
+        """The list is also the off switch, and off is what the loop did before it existed."""
+        assert WorkerSettings(jira_backoff_seconds=[]).jira_backoff_seconds == []
+
+    def test_a_negative_wait_is_rejected(self) -> None:
+        """asyncio.sleep takes one and returns at once, which is a tight retry loop."""
+        with pytest.raises(ValidationError):
+            WorkerSettings(jira_backoff_seconds=[30.0, -1.0])
+
+    def test_the_file_can_set_the_backoff(self, no_config_file: Path) -> None:
+        settings = load_settings(None, worker={"jira_backoff_seconds": [5.0, 10.0]})
+        assert settings.worker.jira_backoff_seconds == [5.0, 10.0]
+
 
 class TestTheSummarySettings:
     """The weekly comment is the one feature that reads a display zone.

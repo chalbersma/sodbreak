@@ -19,6 +19,13 @@ $ sodbreak config paths
 The order lets the Helm chart set everything through a ConfigMap and a Secret. It also lets a
 test override one field without a file.
 
+An empty variable is a value, and it wins. `SODBREAK_JIRA_URL=""` beats a Jira site the file
+sets, and the worker then refuses to start for a reason no file explains. So nothing that
+forwards a name from a shell may forward it empty. `compose.yaml` uses the bare `NAME:` form,
+which passes a variable through only when the shell sets it. The chart drops an empty value from
+the ConfigMap and the Secret, so a blank key is absent rather than empty.
+[Deploying](deploying.md) says how.
+
 The third source is four files rather than one. Each one reads in turn, and a later file wins.
 
 | File | git | Holds |
@@ -73,6 +80,21 @@ double form.
 A misspelled name is still dropped in silence, because `extra="ignore"` is set. Run
 `sodbreak config show` to read back what the process resolved.
 :::
+
+### A list takes JSON
+
+A setting that holds a list reads its environment value as JSON. `worker.jira_backoff_seconds`
+is one, and `council.default.model_mix` is another.
+
+```bash
+export SODBREAK_WORKER_JIRA_BACKOFF_SECONDS='[30, 30, 90, 200]'
+export SODBREAK_WORKER_JIRA_BACKOFF_SECONDS='[]'
+```
+
+A comma separated value is not JSON, so `30,30,90,200` raises on startup rather than
+resolving to one item or to nothing. That is the better of the two failures. A list that
+quietly became a single string would change how long the worker waits for Jira, and nothing
+would say so.
 
 ## Secrets
 
@@ -591,7 +613,7 @@ message body, add `/inference/v1`, and set it.
 The stack reads this variable in the worker container. `compose.yaml` names it in the worker
 `environment:` block, next to `FIREWORKS_API_KEY`. So a shell that exports it reaches the
 worker. Restart the stack after you set it, because a running container keeps the environment
-it started with. Run `make stack-up` again to pick the new value up.
+it started with. Run `make legacy-stack-up` again to pick the new value up.
 
 ### Two limits worth knowing
 

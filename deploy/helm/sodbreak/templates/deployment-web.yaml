@@ -1,0 +1,88 @@
+{{/*
+The dashboard and the read only JSON API.
+
+`sodbreak serve` binds 127.0.0.1 by default, which refuses a connection from outside the
+pod. The image CMD runs gunicorn bound to 0.0.0.0 instead, and `SODBREAK_WEB_HOST` in
+values.yaml records the same thing for anything that reads the setting.
+
+This process receives no Jira credential and that is deliberate. `create_app` builds its
+FeedbackChannel with no client, so the web process never calls Jira. A human answer lands in
+the record store and the worker posts it on the next poll. The Settings page therefore
+reports `jira_token` as null here even when the worker holds one.
+*/}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sodbreak.fullname" . }}-web
+  labels:
+    {{- include "sodbreak.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+spec:
+  replicas: {{ .Values.web.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "sodbreak.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: web
+  template:
+    metadata:
+      labels:
+        {{- include "sodbreak.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: web
+      annotations:
+        # These two roll the pods when the environment changes. The chart carries no Reloader
+        # dependency because of them.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      {{- include "sodbreak.podCommon" . | nindent 6 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      {{- if .Values.topologySpread.enabled }}
+      topologySpreadConstraints:
+        - topologyKey: {{ .Values.topologySpread.topologyKey }}
+          maxSkew: {{ .Values.topologySpread.maxSkew }}
+          whenUnsatisfiable: {{ .Values.topologySpread.whenUnsatisfiable }}
+          # One ReplicaSet at a time. Without this a rolling update's surge pod counts against
+          # the pods it replaces, and with DoNotSchedule it waits for a node it does not need.
+          matchLabelKeys: [pod-template-hash]
+          labelSelector:
+            matchLabels:
+              {{- include "sodbreak.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: web
+      {{- end }}
+      {{- if .Values.storageInit.enabled }}
+      initContainers:
+        {{- include "sodbreak.storageInit" . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: web
+          image: {{ include "sodbreak.image" . }}
+          {{- include "sodbreak.containerCommon" . | nindent 10 }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            {{- include "sodbreak.tmpMount" . | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 8000
+          # `/api/v1/health` always answers 200 by design. Its docstring says why: a 503 makes
+          # a probe remove the pod, and a dashboard that cannot reach the blob store can still
+          # show every record. So this probe proves the process answers, not that both stores
+          # do. The body names each store, and the Settings page is where a person reads it.
+          #
+          # Both probes queue behind the gunicorn workers, so a pod with every slot busy cannot
+          # answer either one however cheap the route is. The default one second timeout with
+          # three failures would restart a pod that is only busy.
+          readinessProbe:
+            httpGet: {path: /api/v1/health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: {path: /api/v1/health, port: http}
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.web.resources | nindent 12 }}

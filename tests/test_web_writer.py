@@ -1,9 +1,9 @@
 """Cover every write the web process owns, apart from the answer.
 
-The web process reads almost everything and writes nine things. The answer path belongs to
-:class:`~sodbreak.jira.feedback.FeedbackChannel`, so this module covers the other eight: the
+The web process reads almost everything and writes ten things. The answer path belongs to
+:class:`~sodbreak.jira.feedback.FeedbackChannel`, so this module covers the other nine: the
 maturity decision, the requeue, the early start, the wait release, the turn, the ticket, the
-score, and the maturity goal.
+score, the maturity goal, and the queue switch.
 
 Each of the three queued writes is covered twice over, and this module owns the smaller half.
 :mod:`tests.test_loop_continuations` covers the turn queue, so :class:`TestSay` covers only
@@ -46,6 +46,7 @@ from sodbreak.web.writer import (
     REJECTED,
     TOKEN_MULTIPLIERS,
     MaturityError,
+    PauseError,
     ProposalError,
     RequeueError,
     ScoreError,
@@ -1514,3 +1515,127 @@ class TestSetMaturity:
         """A person confirming the current goal gets a flash, not a silent nothing."""
         seed_state(records, make_state(maturity=2))
         assert writer.set_maturity(2).maturity == 2
+
+
+class TestPauseQueue:
+    """The switch a person presses to hold every new pickup.
+
+    The write carries the same weight as :class:`TestSetMaturity`. It is a read-modify-write
+    over a record the loop also owns, so the streaks and any open proposal have to survive
+    it, and a lost race has to refuse rather than overwrite.
+    """
+
+    def test_the_pause_lands_on_the_project(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        seed_state(records, make_state())
+        writer.pause_queue(True)
+        assert read_state(records).queue_paused is True
+
+    def test_the_resume_lands_on_the_project(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        seed_state(records, make_state(paused=True))
+        writer.pause_queue(False)
+        assert read_state(records).queue_paused is False
+
+    def test_the_new_state_comes_back(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        seed_state(records, make_state())
+        assert writer.pause_queue(True).queue_paused is True
+
+    def test_an_absent_project_record_is_created(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """A person may hold the queue before the first cycle has ever run."""
+        assert records.get(*project_key(PROJECT_ID)) is None
+        writer.pause_queue(True)
+        assert read_state(records).queue_paused is True
+
+    def test_the_maturity_survives(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        """A pause is not a decision about which targets are active."""
+        seed_state(records, make_state(maturity=4))
+        writer.pause_queue(True)
+        assert read_state(records).maturity == 4
+
+    def test_the_open_proposal_survives(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """The promotion rule still owns the proposal. A pause is not a decision on it."""
+        seed_state(records, make_state())
+        writer.pause_queue(True)
+        state = read_state(records)
+        assert state.proposal is not None
+        assert state.proposal.move is MaturityMove.PROMOTE
+
+    def test_the_streaks_survive(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        """The streaks carry the hysteresis across cycles, so a pause must not clear them."""
+        seed_state(records, make_state())
+        writer.pause_queue(True)
+        assert read_state(records).passing_streak == 2
+
+    def test_the_writer_is_recorded(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        """The page names who holds the queue, so the name has to reach the record."""
+        seed_state(records, make_state())
+        writer.pause_queue(True, by="chris")
+        assert read_state(records).paused_by == "chris"
+
+    def test_the_time_is_recorded(self, writer: StoreWriter, records: MemoryRecordStore) -> None:
+        seed_state(records, make_state())
+        writer.pause_queue(True)
+        assert read_state(records).paused_at is not None
+
+    def test_a_resume_still_records_who_lifted_it(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """A resume is as much a decision as a pause, so it leaves the same trace."""
+        seed_state(records, make_state(paused=True))
+        writer.pause_queue(False, by="chris")
+        state = read_state(records)
+        assert (state.queue_paused, state.paused_by) == (False, "chris")
+
+    def test_the_same_state_still_writes(
+        self, writer: StoreWriter, records: MemoryRecordStore
+    ) -> None:
+        """Two people pressing pause leaves the second name rather than the first."""
+        seed_state(records, make_state(paused=True))
+        writer.pause_queue(True, by="second")
+        assert read_state(records).paused_by == "second"
+
+    def test_the_decision_reaches_the_log(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A queue that stopped working needs an account of who stopped it."""
+        seed_state(records, make_state())
+        with caplog.at_level("INFO"):
+            writer.pause_queue(True, by="chris")
+        assert "the queue switch" in caplog.text
+
+    def test_a_lost_race_refuses(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A cycle finishing in the same moment carries streaks this write would drop."""
+        seed_state(records, make_state())
+        monkeypatch.setattr(records, "put_if_unchanged", lambda *_args: False)
+        with pytest.raises(PauseError, match="another writer"):
+            writer.pause_queue(True)
+
+    def test_a_lost_race_leaves_the_switch_alone(
+        self,
+        writer: StoreWriter,
+        records: MemoryRecordStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A half applied pause would be the worst outcome, because nobody could tell."""
+        seed_state(records, make_state())
+        monkeypatch.setattr(records, "put_if_unchanged", lambda *_args: False)
+        with pytest.raises(PauseError):
+            writer.pause_queue(True)
+        assert read_state(records).queue_paused is False
