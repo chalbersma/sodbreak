@@ -38,9 +38,22 @@ A stale record drops rather than raising
 : A record an older version wrote fails validation. The reader returns `None` for that row.
   A page that loses one row is more useful than a page that returns a 500.
 
+## Two bars, one per scope
+
+Every page opens with the platform bar: the brand, the worker badge, and the links that
+read the whole deployment. Projects, the queue across projects, the platform settings for an
+admin, the API document, and who is signed in. Inside a project a second bar renders under
+it, with the project's name and the switcher on the left and the project's own pages on the
+right: dashboard, targets, cycles, work, questions, and for an owner the project settings.
+
+The split is the answer to one question a person kept asking: which of these links change
+when I switch projects. Everything on the lower bar does. Nothing on the upper bar does. The
+`queue: paused` badge sits on the lower bar for the same reason, because the pause is one
+project's.
+
 ## The header says whether a worker runs
 
-Every page header carries one badge beside the project name. It reads `worker: running`,
+The platform bar carries one badge beside the brand. It reads `worker: running`,
 `worker: idle`, `worker: paused`, `worker: waiting`, `worker: down`, `worker: none`, or
 `worker: unknown`. Hovering it shows the worker id and either the issue it holds or how long
 ago it last wrote.

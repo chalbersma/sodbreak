@@ -38,6 +38,7 @@ EXPECTED = (
     "persona.deep",
     "persona.fast",
     "persona.planner",
+    "plan.branch",
     "plan.draft",
     "plan.merge",
     "plan.nomination",

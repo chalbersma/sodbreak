@@ -55,9 +55,19 @@ pre {
   color: var(--ink);
 }
 
+/* The project bar sits under the platform bar inside a project. A tinted background and a
+   smaller type size say that everything on this row belongs to the named project, and that
+   the row above belongs to the platform. */
+.bar.scope {
+  padding-top: 0.4rem;
+  padding-bottom: 0.4rem;
+  background: var(--paper);
+  font-size: 0.95rem;
+}
+
 .bar .project {
-  color: var(--muted);
-  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--ink);
 }
 
 .bar nav {

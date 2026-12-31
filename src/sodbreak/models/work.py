@@ -60,7 +60,9 @@ __all__ = [
     "SECONDS_PER_DAY",
     "TICKET_LABEL",
     "WAIT_LABEL",
+    "BranchBrief",
     "CycleNote",
+    "EarlierRun",
     "FrameworkTicket",
     "IssueSummary",
     "Lease",
@@ -454,6 +456,122 @@ class WorkItem(BaseModel):
         :returns: A new list, newest first.
         """
         return list(reversed(self.cycle_ids))
+
+
+class EarlierRun(BaseModel):
+    """What one earlier Act run on the issue reported, as the next planner reads it.
+
+    The stage record supplies the status, the one line summary, and the error. The Act
+    transcript supplies the rest: the agent's own account of what it left undone, and the
+    outcome it reported for each plan step. That account is the most useful line in the
+    whole brief, because the agent wrote it for whoever runs next.
+
+    :ivar cycle_id: The cycle the run belonged to.
+    :ivar status: The stage status word, such as ``done`` or ``failed``.
+    :ivar summary: The one line the stage recorded.
+    :ivar error: Why the stage failed, when it did.
+    :ivar account: What the agent said it did, in its own words.
+    :ivar unfinished: What the agent said it left undone, in its own words.
+    :ivar steps: Each plan step and the outcome the agent reported for it.
+    """
+
+    cycle_id: str = Field(min_length=1)
+    status: str = ""
+    summary: str = ""
+    error: str = ""
+    account: str = ""
+    unfinished: str = ""
+    steps: dict[str, str] = Field(default_factory=dict)
+
+    def lines(self) -> list[str]:
+        """Render the run as markdown lines for a prompt.
+
+        :returns: The lines, with the cycle id and status first.
+        """
+        head = f"- cycle `{self.cycle_id}` {self.status}".rstrip()
+        if self.summary:
+            head += f": {self.summary}"
+        lines = [head]
+        if self.error:
+            lines.append(f"  - error: {self.error}")
+        if self.steps:
+            outcomes = ", ".join(f"{step} {state}" for step, state in self.steps.items())
+            lines.append(f"  - steps: {outcomes}")
+        if self.account:
+            lines.append(f"  - the agent said: {self.account}")
+        if self.unfinished:
+            lines.append(f"  - left undone: {self.unfinished}")
+        return lines
+
+
+class BranchBrief(BaseModel):
+    """What the work branch already holds, as the planner reads it.
+
+    A cycle that keeps its branch inherits every commit an earlier cycle made, and the Act
+    agent reads them in the worktree. The planner never did. It read the issue, the
+    scorecard, and the targets, so a rerun on an unreset branch planned the whole feature
+    again and the agent then found a plan that did not match the code. This record is the
+    planner's view of the branch, built when a person asks for it on the retry form.
+
+    :ivar branch: The work branch.
+    :ivar commits: The subjects of the commits the branch holds beyond the default branch,
+        oldest first.
+    :ivar files: The paths the branch changes against the default branch.
+    :ivar diff: The unified diff against the default branch, cut when it is long.
+    :ivar diff_truncated: Whether the diff was cut.
+    :ivar runs: What each earlier Act run on the issue reported, oldest first.
+    """
+
+    branch: str = ""
+    commits: list[str] = Field(default_factory=list)
+    files: list[str] = Field(default_factory=list)
+    diff: str = ""
+    diff_truncated: bool = False
+    runs: list[EarlierRun] = Field(default_factory=list)
+
+    def is_empty(self) -> bool:
+        """Say whether there is nothing to tell.
+
+        :returns: True when the branch holds no commits and no earlier run was found.
+        """
+        return not self.commits and not self.files and not self.runs
+
+    def sections(self) -> dict[str, str]:
+        """Render the four prompt sections.
+
+        Each one has an empty case that says so in a sentence, so the prompt never shows
+        an empty heading and the council never guesses what an absence means.
+
+        :returns: The ``commits``, ``files``, ``runs``, and ``diff`` texts, plus ``branch``.
+        """
+        commits = (
+            "\n".join(f"- {subject}" for subject in self.commits)
+            or "The branch holds no commit beyond the default branch."
+        )
+        files = (
+            "\n".join(f"- `{path}`" for path in self.files)
+            or "The branch changes no file against the default branch."
+        )
+        runs = (
+            "\n".join(line for run in self.runs for line in run.lines())
+            or "No earlier Act run on this issue left a report."
+        )
+        if self.diff:
+            note = (
+                "\n\nThe diff was cut here. The files list above is complete."
+                if self.diff_truncated
+                else ""
+            )
+            diff = f"```diff\n{self.diff.rstrip()}\n```{note}"
+        else:
+            diff = "There is no diff against the default branch."
+        return {
+            "branch": self.branch or "the work branch",
+            "commits": commits,
+            "files": files,
+            "runs": runs,
+            "diff": diff,
+        }
 
 
 class TicketState(enum.StrEnum):

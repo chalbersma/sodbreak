@@ -61,6 +61,7 @@ from sodbreak.forges.base import ForgeError, PullRequestRequest
 from sodbreak.forges.workspace import GitError, commit_message
 from sodbreak.llm.authors import authors_for
 from sodbreak.llm.registry import UnknownRoleError
+from sodbreak.loop.briefing import brief_for
 from sodbreak.loop.budget import BudgetExceededError, council_limits
 from sodbreak.loop.rejections import rejection_history, rejections_for
 from sodbreak.models.cycle import CONTINUE_LABEL, ActUnverified, Stage, StageStatus
@@ -662,6 +663,17 @@ class PlanStage:
             work_item=ctx.work_item,
             pass_level=ctx.settings.project.pass_level,
             rejections=rejections,
+            # What the branch already holds. A cycle that keeps its branch would otherwise
+            # plan the whole feature again, and the Act agent would find a plan that does
+            # not match the code. Nothing on a fresh branch, so a first cycle pays nothing.
+            brief=brief_for(
+                git=ctx.git,
+                workspace=ctx.workspace,
+                records=ctx.records,
+                blobs=ctx.blobs,
+                work_item=ctx.work_item,
+                cycle_id=ctx.cycle.id,
+            ),
         )
 
     async def run(self, ctx: StageContext) -> StageOutcome:

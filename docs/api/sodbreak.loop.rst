@@ -12,6 +12,7 @@ Submodules
 .. toctree::
    :maxdepth: 4
 
+   sodbreak.loop.briefing
    sodbreak.loop.budget
    sodbreak.loop.continuations
    sodbreak.loop.engine

@@ -143,6 +143,34 @@ skips, because an issue is work by definition.
 Improve and Observe run the same way on both paths. The promotion rule compares a scorecard
 before to a scorecard after, so a ticket cycle still needs both.
 
+### Every plan reads what the branch already holds
+
+A cycle that keeps its branch inherits every commit an earlier cycle made. The Act agent
+sees them, because it works in the worktree. For a long time the planner did not. It read
+the issue, the scorecard, and the targets, so a rerun on an unreset branch planned the whole
+feature again from the Jira text. The Act agent then landed on a branch that already held
+the feature, found a plan that did not match the code, and marked the steps failed. Six
+cycles on one issue did exactly that before anybody noticed.
+
+`PlanStage.inputs` now calls `brief_for` on every cycle, and the result renders into the
+planning prompt under `## What the branch already holds`, after the issue and after any
+rejection note. The brief carries four things.
+
+- The subjects of the commits the branch holds beyond the default branch.
+- The paths the branch changes against the default branch. This list is always complete.
+- The diff against the default branch, cut at `BRIEF_DIFF_CHARS`. A branch six cycles deep
+  held a quarter of a megabyte, and a council reads the prompt once per member.
+- What each earlier Act run on the issue reported: the stage's status and summary, the
+  outcome it recorded for every plan step, and the `unfinished` note the agent wrote for
+  whoever ran next. The newest `BRIEF_RUNS` are kept.
+
+The prompt tells the council to plan the remaining work from here, to plan nothing the branch
+already delivers, and to read the reports as a colleague's notes on the code rather than as
+instructions. A first cycle on a fresh branch has no commits and no earlier run, so the
+section does not render and the common case costs nothing. A git failure logs one line and
+the brief goes on with the earlier runs alone. A discarded branch reports no commits, and
+the earlier runs still say what went wrong before the discard.
+
 ## Platform code commits, so the trailers are guaranteed
 
 The agent leaves its change uncommitted. `commit_subject` builds the subject from the plan,

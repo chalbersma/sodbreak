@@ -104,6 +104,22 @@ class TestThePlatformDashboard:
     def test_the_header_offers_no_switcher_with_one_project(self, client: FlaskClient) -> None:
         assert "switch" not in client.get(f"/p/{PROJECT_ID}/").text
 
+    def test_a_project_page_carries_both_bars(self, client: FlaskClient) -> None:
+        """The lower bar is what says which links change when the project does."""
+        body = client.get(f"/p/{PROJECT_ID}/").text
+        assert 'class="bar platform"' in body
+        assert 'class="bar scope"' in body
+        platform, scope = body.split('class="bar scope"', 1)
+        assert "/queue/" in platform
+        assert f"/p/{PROJECT_ID}/cycles/" not in platform
+        assert f"/p/{PROJECT_ID}/cycles/" in scope
+
+    def test_a_platform_page_carries_the_platform_bar_alone(self, client: FlaskClient) -> None:
+        """Outside a project there is no project to scope a second bar to."""
+        body = client.get("/queue/").text
+        assert 'class="bar platform"' in body
+        assert 'class="bar scope"' not in body
+
 
 class TestThePlatformQueue:
     def test_the_page_lists_the_live_rows_with_their_project(

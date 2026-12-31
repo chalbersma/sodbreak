@@ -4,10 +4,13 @@
   Jinja escapes by default and no template here adds the safe filter. That matters, because
   a work item summary and a council rationale both hold untrusted text.
 
-  Two navigations share the bar. Inside a project the links read that project. Outside one
-  they read the platform: the project list, the queue across projects, and for an admin the
-  platform settings. The project switcher lists every project the person may read, and an
-  explicit project_id on each link is what carries a person from one project into another.
+  Two bars, one per scope. The platform bar is on every page and reads the platform: the
+  brand, the worker fleet, the project list, the queue across projects, for an admin the
+  platform settings, the API, and who is signed in. The project bar renders under it inside a
+  project alone: the project's name and switcher on the left, and the project's own pages on
+  the right. Splitting them is what tells a person which links change when the project does.
+  The switcher lists every project the person may read, and an explicit project_id on each
+  link is what carries a person from one project into another.
 
   htmx loads only when web.htmx_url holds a value. Every page works without it.
 #}
@@ -25,65 +28,20 @@
     {% endif %}
   </head>
   <body>
-    <header class="bar">
+    <header class="bar platform">
       <a class="brand" href="{{ url_for('projects.index') }}">sodbreak</a>
-      {% if current_project %}
-        <span class="project" title="{{ current_project.id }}">{{ current_project.title() }}</span>
-        {#
-          The switcher. A select with no script would need a submit, so it is a list of
-          links instead. Each one names its project, which is how url_for leaves this one.
-        #}
-        {% if projects | length > 1 %}
-          <details class="switcher">
-            <summary>switch</summary>
-            <ul>
-              {% for project in projects %}
-                {% if project.id != current_project.id %}
-                  <li>
-                    <a href="{{ url_for('dashboard.index', project_id=project.id) }}">
-                      {{ project.title() }}{% if not project.enabled %} (disabled){% endif %}
-                    </a>
-                  </li>
-                {% endif %}
-              {% endfor %}
-            </ul>
-          </details>
-        {% endif %}
-      {% endif %}
       {#
-        The worker badge. The web process cannot see the worker, so this reads the heartbeat
-        the worker writes. "down" means a worker wrote once and then stopped writing.
+        The worker badge. One fleet serves every project, so it belongs to the platform bar.
+        The web process cannot see the worker, so this reads the heartbeat the worker writes.
+        "down" means a worker wrote once and then stopped writing.
       #}
       {% if worker_fleet %}
         <span class="tag {{ worker_fleet.tone }}" title="{{ worker_fleet.detail }}">
           worker: {{ worker_fleet.label }}
         </span>
       {% endif %}
-      {#
-        The queue switch. It shows on every page of a project while it is set, because
-        somebody who pauses the queue and then reads a cycle has to see that nothing new will
-        start. It renders only when paused. An unpaused queue is the normal case.
-      #}
-      {% if queue_paused %}
-        <span class="tag warn" title="No worker claims anything new. A running cycle finishes.">
-          queue: paused
-        </span>
-      {% endif %}
       <nav>
         {% if g.principal %}
-          {% if current_project %}
-            <a href="{{ url_for('dashboard.index') }}">Dashboard</a>
-            <a href="{{ url_for('targets.index') }}">Targets</a>
-            <a href="{{ url_for('cycles.index') }}">Cycles</a>
-            <a href="{{ url_for('work.index') }}">Work</a>
-            <a href="{{ url_for('questions.index') }}">
-              Questions
-              {% if open_question_count %}<span class="badge">{{ open_question_count }}</span>{% endif %}
-            </a>
-            {% if g.principal.can(current_project.id, 'owner') %}
-              <a href="{{ url_for('project_settings.index') }}">Project settings</a>
-            {% endif %}
-          {% endif %}
           <a href="{{ url_for('projects.index') }}">Projects</a>
           <a href="{{ url_for('queue.index') }}">Queue</a>
           {% if g.principal.is_admin %}
@@ -107,6 +65,55 @@
         {% endif %}
       </nav>
     </header>
+    {% if current_project and g.principal %}
+      <div class="bar scope">
+        <span class="project" title="{{ current_project.id }}">{{ current_project.title() }}</span>
+        {#
+          The switcher. A select with no script would need a submit, so it is a list of
+          links instead. Each one names its project, which is how url_for leaves this one.
+        #}
+        {% if projects | length > 1 %}
+          <details class="switcher">
+            <summary>switch</summary>
+            <ul>
+              {% for project in projects %}
+                {% if project.id != current_project.id %}
+                  <li>
+                    <a href="{{ url_for('dashboard.index', project_id=project.id) }}">
+                      {{ project.title() }}{% if not project.enabled %} (disabled){% endif %}
+                    </a>
+                  </li>
+                {% endif %}
+              {% endfor %}
+            </ul>
+          </details>
+        {% endif %}
+        {#
+          The queue switch. The pause is this project's, so it sits beside the project's
+          name. It shows on every page of the project while it is set, because somebody who
+          pauses the queue and then reads a cycle has to see that nothing new will start. It
+          renders only when paused. An unpaused queue is the normal case.
+        #}
+        {% if queue_paused %}
+          <span class="tag warn" title="No worker claims anything new in this project. A running cycle finishes.">
+            queue: paused
+          </span>
+        {% endif %}
+        <nav>
+          <a href="{{ url_for('dashboard.index') }}">Dashboard</a>
+          <a href="{{ url_for('targets.index') }}">Targets</a>
+          <a href="{{ url_for('cycles.index') }}">Cycles</a>
+          <a href="{{ url_for('work.index') }}">Work</a>
+          <a href="{{ url_for('questions.index') }}">
+            Questions
+            {% if open_question_count %}<span class="badge">{{ open_question_count }}</span>{% endif %}
+          </a>
+          {% if g.principal.can(current_project.id, 'owner') %}
+            <a href="{{ url_for('project_settings.index') }}">Settings</a>
+          {% endif %}
+        </nav>
+      </div>
+    {% endif %}
 
     {% with messages = get_flashed_messages(with_categories=true) %}
       {% if messages %}
