@@ -23,9 +23,10 @@
     <thead>
       <tr>
         <th>Asked</th>
+        <th>Kind</th>
         <th>Status</th>
         <th>Message</th>
-        <th>Turn</th>
+        <th>Result</th>
         <th>Asked by</th>
       </tr>
     </thead>
@@ -33,18 +34,38 @@
       {% for turn in turns %}
         <tr class="status-{{ turn.status }}">
           <td>{{ turn.created_at or '' }}</td>
+          <td><span class="tag">{{ turn.kind }}</span></td>
           <td>
             {{ turn.status }}
             {% if turn.is_waiting() %}
               <span class="tag" title="A worker claims this on its next poll.">queued</span>
             {% endif %}
+            {% if turn.claimed_by %}
+              <span class="meta" title="The worker that took it.">{{ turn.claimed_by }}</span>
+            {% endif %}
           </td>
           <td>{{ turn.error or turn.message }}</td>
-          <td>{{ turn.turn or '' }}</td>
+          <td>
+            {# What the ask delivered. A turn names its turn number, which the Stages table
+               above links. An errand ask names the report key it wrote, the issues it filed,
+               or the sentence it concluded with. #}
+            {% if turn.turn %}
+              turn {{ turn.turn }}
+            {% endif %}
+            {% if turn.result_key %}
+              <code>{{ turn.result_key }}</code>
+            {% endif %}
+            {% for key in turn.filed_issue_keys %}
+              <span class="tag">{{ key }}</span>
+            {% endfor %}
+            {% if turn.result_text %}
+              <span class="meta">{{ turn.result_text }}</span>
+            {% endif %}
+          </td>
           <td>{{ turn.asked_by }}</td>
         </tr>
       {% else %}
-        <tr><td colspan="5">Nobody has asked this cycle for another turn.</td></tr>
+        <tr><td colspan="6">Nobody has asked this cycle for anything.</td></tr>
       {% endfor %}
     </tbody>
   </table>

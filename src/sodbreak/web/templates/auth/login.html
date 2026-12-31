@@ -1,0 +1,27 @@
+{#
+  The login page. It renders in two cases only: no provider is configured, or a login was
+  refused. A working login never shows a page here, because the route sends the browser to
+  the provider at once.
+#}
+{% extends "base.html" %}
+{% block title %}Sign in{% endblock %}
+{% block heading %}Sign in{% endblock %}
+
+{% block content %}
+  {% if error %}
+    <p class="warn">The sign in was refused. {{ error }}.</p>
+    <p><a class="button" href="{{ url_for('auth.login') }}">Try again</a></p>
+  {% elif not configured %}
+    <p class="lead">
+      This deployment has no identity provider configured, so nobody can sign in here.
+    </p>
+    <p class="note">
+      Set <code>SODBREAK_AUTH_ISSUER</code>, <code>SODBREAK_AUTH_CLIENT_ID</code>, and
+      <code>SODBREAK_OIDC_CLIENT_SECRET</code> to turn the login on. A development shell sets
+      <code>SODBREAK_AUTH_DEV_USER</code> instead, which signs every request in with no provider.
+    </p>
+  {% else %}
+    <p class="lead">Sign in through your identity provider to continue.</p>
+    <p><a class="button primary" href="{{ url_for('auth.login') }}">Sign in</a></p>
+  {% endif %}
+{% endblock %}

@@ -21,12 +21,15 @@ from typing import TYPE_CHECKING
 from flask import current_app
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
+    from sodbreak.auth.identity import IdentityProvider
+    from sodbreak.auth.principal import PrincipalResolver
+    from sodbreak.auth.sessions import SessionStore
+    from sodbreak.auth.users import UserDirectory
     from sodbreak.config import Settings
-    from sodbreak.jira.feedback import FeedbackChannel
-    from sodbreak.jira.groom import GroomChannel
+    from sodbreak.projects.catalog import ProjectCatalog
+    from sodbreak.storage.base import BlobStore, RecordStore
     from sodbreak.targets.registry import TargetRegistry
     from sodbreak.web.reader import StoreReader
-    from sodbreak.web.writer import StoreWriter
 
 __all__ = ["EXTENSION_KEY", "WebContext", "context"]
 
@@ -38,22 +41,34 @@ EXTENSION_KEY = "sodbreak"
 class WebContext:
     """Everything a request handler needs.
 
+    Everything here belongs to the whole process. What belongs to one project, the reader,
+    the writer, the groom, and the feedback channel bound to it, comes from
+    :func:`sodbreak.web.scope.scope` once the gate has named the project.
+
     :ivar settings: The resolved settings.
-    :ivar reader: The read layer over both stores.
-    :ivar registry: The loaded target library.
-    :ivar feedback: The question channel. It writes an answer and never posts to Jira,
-        because the web process holds no Jira credential.
-    :ivar groom: The framework issue channel. It carries no queue, for the same reason, so
-        it composes a draft and files nothing.
-    :ivar writer: The project writes a person makes.
+    :ivar records: The record store.
+    :ivar blobs: The blob store.
+    :ivar reader: A reader for the store-wide reads alone: the health report, the worker
+        heartbeats, and the fleet word. It is bound to the configured project, and nothing
+        reads a project record through it.
+    :ivar registry: The shipped target library, which every project overlays.
+    :ivar catalog: The projects the store holds.
+    :ivar users: The user directory.
+    :ivar sessions: The browser sessions.
+    :ivar resolver: Turns a cookie, a bearer token, or the dev user into a principal.
+    :ivar identity: The OIDC provider the login uses, or ``None`` when none is configured.
     """
 
     settings: Settings
+    records: RecordStore
+    blobs: BlobStore
     reader: StoreReader
     registry: TargetRegistry
-    feedback: FeedbackChannel
-    groom: GroomChannel
-    writer: StoreWriter
+    catalog: ProjectCatalog
+    users: UserDirectory
+    sessions: SessionStore
+    resolver: PrincipalResolver
+    identity: IdentityProvider | None = None
 
 
 def context() -> WebContext:

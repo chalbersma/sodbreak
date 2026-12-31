@@ -658,7 +658,7 @@ class TestThePrivateValues:
             }
         assert names, "nothing sets a SODBREAK_ name"
         for name in sorted(names):
-            if name.startswith("SODBREAK_COUNCIL__"):
+            if name.startswith(("SODBREAK_COUNCIL__", "SODBREAK_PROVIDERS__")):
                 continue
             assert name in known, f"{name} matches no setting"
 
@@ -867,3 +867,19 @@ class TestTheLintTarget:
         :param makefile: The whole Makefile text.
         """
         assert "$(CHART)/values-*.yaml" in makefile
+
+
+class TestBedrockIsOff:
+    """The local values export throwaway AWS keys, so nothing may opt Bedrock in for them."""
+
+    @pytest.mark.parametrize("name", VALUES_FILES)
+    def test_no_values_file_opts_bedrock_in(self, name: str) -> None:
+        parsed = yaml.safe_load((CHART / name).read_text(encoding="utf-8"))
+        config = parsed.get("config") or {}
+        assert not config.get("SODBREAK_PROVIDERS__BEDROCK__CREDENTIALS")
+        written = (parsed.get("secrets") or {}).get("values") or {}
+        assert not written.get("AWS_BEARER_TOKEN_BEDROCK")
+
+    def test_the_install_forwards_the_opt_in_from_the_shell(self, makefile: str) -> None:
+        """An operator who wants the chain sets one word in `.envrc`, and the install carries it."""
+        assert "forward-config,SODBREAK_PROVIDERS__BEDROCK__CREDENTIALS" in makefile

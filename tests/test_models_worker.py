@@ -295,3 +295,28 @@ class TestTheAgePhrase:
     def test_the_phrase_picks_a_readable_unit(self, age: float, phrase: str) -> None:
         fleet = WorkerFleet.of([make_beat(age=age, interval=1.0)], NOW)
         assert phrase in fleet.detail
+
+
+class TestTheProjectOnTheHeartbeat:
+    """One worker serves every project, so the record says whose work runs."""
+
+    def test_the_project_fields_default_to_nothing(self) -> None:
+        beat = make_beat()
+        assert beat.project_id is None
+        assert beat.projects == []
+
+    def test_a_running_worker_names_the_project_and_the_fleet(self) -> None:
+        beat = make_beat(
+            state=WorkerState.RUNNING,
+            issue_key="PAY-1",
+            project_id="payments",
+            projects=["billing", "payments"],
+        )
+        assert beat.project_id == "payments"
+        assert beat.projects == ["billing", "payments"]
+
+    def test_an_older_record_without_the_fields_still_reads(self) -> None:
+        data = make_beat().model_dump(mode="json")
+        del data["project_id"]
+        del data["projects"]
+        assert WorkerHeartbeat.model_validate(data).projects == []

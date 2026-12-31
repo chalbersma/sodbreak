@@ -1947,3 +1947,89 @@ class TestTheRunnerTable:
 
     def test_the_base_scoring_stage_defaults_to_improve(self) -> None:
         assert ScoringStage.stage is Stage.IMPROVE
+
+
+class TestTheRejectionHistory:
+    """Both stages read what a person rejected, from the store the cycle runs over."""
+
+    @staticmethod
+    def seeded() -> tuple[MemoryRecordStore, WorkItem]:
+        import datetime as dt
+
+        from sodbreak.loop.rejections import rejection_record
+        from sodbreak.models.project import Rejection
+
+        records = MemoryRecordStore()
+        records.put(
+            rejection_record(
+                Rejection(
+                    issue_key="SOD-412",
+                    cycle_id="cy-0",
+                    note="the parser was rewritten for nothing",
+                    by="you@example.com",
+                    at=dt.datetime(2026, 12, 30, 12, 0, tzinfo=dt.UTC),
+                )
+            )
+        )
+        return records, WorkItem(key="SOD-412", summary="Add the central log sink")
+
+    def test_the_plan_inputs_carry_the_rejections(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        records, item = self.seeded()
+        ctx = make_context(settings, registry, targets, tmp_path, records=records, work_item=item)
+        found = PlanStage().inputs(ctx).rejections
+        assert [one.cycle_id for one in found] == ["cy-0"]
+
+    def test_the_act_request_carries_the_history(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        records, item = self.seeded()
+        ctx = make_context(settings, registry, targets, tmp_path, records=records, work_item=item)
+        request = ActStage().request(ctx, make_plan())
+        assert "the parser was rewritten for nothing" in request.history
+
+    def test_no_store_and_no_issue_carry_nothing(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        ctx = make_context(settings, registry, targets, tmp_path)
+        assert PlanStage().inputs(ctx).rejections == []
+        assert ActStage().request(ctx, make_plan()).history == ""
+
+
+class TestTheBranchBrief:
+    """Every plan reads what the branch already holds, when it holds anything."""
+
+    def test_a_first_cycle_carries_no_brief(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        item = WorkItem(key="SOD-412", summary="Add the central log sink")
+        ctx = make_context(
+            settings, registry, targets, tmp_path, records=MemoryRecordStore(), work_item=item
+        )
+        assert PlanStage().inputs(ctx).brief is None
+
+    def test_an_earlier_act_run_reaches_the_plan_inputs(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        from sodbreak.storage.keys import stage_key
+
+        records = MemoryRecordStore()
+        record = StageRecord(
+            cycle_id="cy-0",
+            index=2,
+            stage=Stage.ACT,
+            status=StageStatus.FAILED,
+            summary="1/7 steps",
+            error="a plan step failed",
+        )
+        pk, sk = stage_key("cy-0", 2, "act")
+        records.put(
+            Record(pk=pk, sk=sk, kind=RecordKind.STAGE, data=record.model_dump(mode="json"))
+        )
+        item = WorkItem(key="SOD-412", summary="Add the central log sink", cycle_ids=["cy-0"])
+        ctx = make_context(settings, registry, targets, tmp_path, records=records, work_item=item)
+        brief = PlanStage().inputs(ctx).brief
+        assert brief is not None
+        assert [run.cycle_id for run in brief.runs] == ["cy-0"]
+        assert brief.runs[0].error == "a plan step failed"

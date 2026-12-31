@@ -27,7 +27,13 @@ from sodbreak.jira.client import JiraClient
 from sodbreak.jira.feedback import DENIAL, FeedbackChannel, answer_pattern, marker_for
 from sodbreak.jira.queries import epic_queue
 from sodbreak.jira.queue import WorkQueue, clear_reset_flags, work_record, worker_id
-from sodbreak.models.work import WAIT_LABEL, QuestionKind, QuestionStatus, WorkItemStatus
+from sodbreak.models.work import (
+    WAIT_LABEL,
+    QuestionKind,
+    QuestionStatus,
+    WorkItem,
+    WorkItemStatus,
+)
 from sodbreak.storage.base import Record, RecordKind
 from sodbreak.storage.keys import question_key, work_key
 from sodbreak.storage.memory import MemoryRecordStore
@@ -1362,3 +1368,38 @@ class TestAChannelWithNoJiraClient:
         settings = load_settings(None)
         channel = FeedbackChannel.from_settings(settings, records=MemoryRecordStore())
         assert channel.client is None
+
+
+class TestAProjectBoundStatusRead:
+    """The status index is shared, so a project's queue keeps its own items."""
+
+    def test_another_projects_items_are_dropped(
+        self, queue: WorkQueue, records: MemoryRecordStore
+    ) -> None:
+        queue.refresh()
+        other = WorkItem(key="OTH-1", summary="Theirs", status=WorkItemStatus.QUEUED)
+        other = other.model_copy(update={"project_id": "other"})
+        records.put(work_record(other, version=0))
+        bound = WorkQueue(client=queue.client, records=records, project_id="sodbreak")
+        assert [item.key for item in bound.by_status(WorkItemStatus.QUEUED)] == ["SOD-1"]
+
+    def test_an_unbound_queue_reads_every_project(
+        self, queue: WorkQueue, records: MemoryRecordStore
+    ) -> None:
+        queue.refresh()
+        other = WorkItem(key="OTH-1", summary="Theirs", status=WorkItemStatus.QUEUED)
+        records.put(work_record(other.model_copy(update={"project_id": "other"}), version=0))
+        unbound = WorkQueue(client=queue.client, records=records)
+        assert {item.key for item in unbound.by_status(WorkItemStatus.QUEUED)} == {
+            "SOD-1",
+            "OTH-1",
+        }
+
+    def test_an_item_with_no_project_stays_visible(
+        self, queue: WorkQueue, records: MemoryRecordStore
+    ) -> None:
+        """The next refresh stamps it, and hiding it meanwhile would hide a live lease."""
+        old = WorkItem(key="OLD-1", summary="Older build", status=WorkItemStatus.QUEUED)
+        records.put(work_record(old, version=0))
+        bound = WorkQueue(client=queue.client, records=records, project_id="sodbreak")
+        assert [item.key for item in bound.by_status(WorkItemStatus.QUEUED)] == ["OLD-1"]

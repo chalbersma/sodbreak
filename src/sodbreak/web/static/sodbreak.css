@@ -55,9 +55,19 @@ pre {
   color: var(--ink);
 }
 
+/* The project bar sits under the platform bar inside a project. A tinted background and a
+   smaller type size say that everything on this row belongs to the named project, and that
+   the row above belongs to the platform. */
+.bar.scope {
+  padding-top: 0.4rem;
+  padding-bottom: 0.4rem;
+  background: var(--paper);
+  font-size: 0.95rem;
+}
+
 .bar .project {
-  color: var(--muted);
-  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--ink);
 }
 
 .bar nav {
@@ -334,6 +344,52 @@ select {
    of its own. The cursor is the hint that the title text is worth reading. */
 .bar .tag {
   cursor: help;
+}
+
+/* Who is signed in, at the end of the navigation. The title carries the full id. */
+.bar .who {
+  margin-left: auto;
+  color: var(--muted);
+}
+
+/* The project switcher beside the project name. A details element needs no script. */
+.bar .switcher {
+  position: relative;
+  font-size: 0.85rem;
+}
+
+.bar .switcher summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.bar .switcher ul {
+  position: absolute;
+  z-index: 2;
+  margin: 0.25rem 0 0;
+  padding: 0.5rem 0.75rem;
+  list-style: none;
+  background: var(--bg, #fff);
+  border: 1px solid var(--line, #ccc);
+  border-radius: 0.25rem;
+  white-space: nowrap;
+}
+
+/* A one button form that sits inline with links, such as the sign out in the bar. The
+   button renders as a link, because a bar full of links wants no bordered box in it. */
+form.inline {
+  display: inline;
+  margin: 0;
+}
+
+button.link {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-decoration: underline;
 }
 
 /* One form field with its label, its control, and its hint stacked. */

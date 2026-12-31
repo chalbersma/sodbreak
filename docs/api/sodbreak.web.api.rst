@@ -17,7 +17,9 @@ Submodules
    sodbreak.web.api.councils
    sodbreak.web.api.cycles
    sodbreak.web.api.health
+   sodbreak.web.api.projects
    sodbreak.web.api.questions
+   sodbreak.web.api.queue
    sodbreak.web.api.schemas
    sodbreak.web.api.targets
    sodbreak.web.api.work

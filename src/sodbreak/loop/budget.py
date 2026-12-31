@@ -53,6 +53,7 @@ __all__ = [
     "CycleBudget",
     "act_limits",
     "council_limits",
+    "rebase_limits",
     "repair_limits",
     "summary_limits",
     "turn_limits",
@@ -120,6 +121,37 @@ def repair_limits(settings: Settings, *, test_models: bool = False) -> UsageLimi
         request_limit=limits.request_limit,
         tool_calls_limit=limits.tool_calls_limit,
         cost_limit=Decimal(str(budget.repair_run_usd)),
+    )
+
+
+def rebase_limits(settings: Settings, *, test_models: bool = False) -> UsageLimits | None:
+    """Build the limits one conflict resolving round of a rebase carries, or refuse it.
+
+    This reads the ``rebase_*`` ceilings alone, for the reason :func:`repair_limits` does.
+    A rebase a person asked for belongs to no cycle budget, and a cycle that spent its whole
+    ceiling is still a branch worth rebasing.
+
+    A rebase that conflicts on several commits runs one round per commit, and each round
+    carries these limits again. :data:`sodbreak.loop.rebase.MAX_ROUNDS` bounds the count.
+
+    :param settings: The resolved settings.
+    :param test_models: The run answers with ``TestModel`` rather than a provider.
+    :returns: The limits, or ``None`` when ``rebase_run_usd`` is zero and a conflict aborts
+        the rebase rather than reaching a model.
+    """
+    budget = settings.budget
+    if budget.rebase_run_usd <= 0.0:
+        return None
+    limits = UsageLimits(
+        request_limit=budget.rebase_request_limit,
+        tool_calls_limit=budget.rebase_tool_calls_limit,
+    )
+    if test_models:
+        return limits
+    return UsageLimits(
+        request_limit=limits.request_limit,
+        tool_calls_limit=limits.tool_calls_limit,
+        cost_limit=Decimal(str(budget.rebase_run_usd)),
     )
 
 

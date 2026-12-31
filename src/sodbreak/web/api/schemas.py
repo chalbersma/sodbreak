@@ -29,8 +29,9 @@ from __future__ import annotations
 import marshmallow as ma
 
 from sodbreak.config import Aggregator, ElectionStrategy
+from sodbreak.models.auth import Role
 from sodbreak.models.council import TranscriptEventType
-from sodbreak.models.cycle import CycleStatus, Stage, StageStatus
+from sodbreak.models.cycle import AskKind, ContinuationStatus, CycleStatus, Stage, StageStatus
 from sodbreak.models.plan import Risk
 from sodbreak.models.score import ComplianceStatus, Direction, MaturityMove
 from sodbreak.models.target import TargetStatus
@@ -38,6 +39,7 @@ from sodbreak.models.work import QuestionKind, QuestionStatus, TicketState, Work
 
 __all__ = [
     "ActUnverifiedSchema",
+    "AskSchema",
     "BallotSchema",
     "BandSchema",
     "CitationSchema",
@@ -50,12 +52,16 @@ __all__ = [
     "HealthSchema",
     "LeaseSchema",
     "MaturityProposalSchema",
+    "MemberSchema",
     "PlanSchema",
     "PlanStepSchema",
+    "ProjectSchema",
     "ProjectStateSchema",
     "QuestionSchema",
+    "QueueSchema",
     "ScorecardSchema",
     "StageRecordSchema",
+    "StatusSchema",
     "TargetSchema",
     "TargetScoreSchema",
     "TargetSummarySchema",
@@ -406,6 +412,7 @@ class CouncilRunSchema(_Base):
     council_id = ma.fields.String(required=True)
     target_id = ma.fields.String(required=True)
     cycle_id = ma.fields.String(load_default="")
+    project_id = ma.fields.String(load_default="")
     shape_name = ma.fields.String(load_default="default")
     members = ma.fields.Integer(required=True, validate=ma.validate.Range(min=1))
     rounds = ma.fields.Integer(required=True, validate=ma.validate.Range(min=1))
@@ -531,6 +538,12 @@ class CycleSchema(_Base):
     stages = ma.fields.List(ma.fields.Nested(StageRecordSchema), load_default=list)
     dry_run = ma.fields.Boolean(load_default=False)
     branch = ma.fields.String(allow_none=True, load_default=None)
+    rejected_at = ma.fields.AwareDateTime(
+        allow_none=True,
+        load_default=None,
+        metadata={"description": "When a person rejected what this cycle delivered."},
+    )
+    rejected_by = ma.fields.String(load_default="")
     discarded_commits = ma.fields.Boolean(
         load_default=False,
         metadata={
@@ -579,6 +592,7 @@ class WorkItemSchema(_Base):
     """One Jira issue the loop works on."""
 
     key = ma.fields.String(required=True, metadata={"description": "The Jira issue key."})
+    project_id = ma.fields.String(load_default="")
     summary = ma.fields.String(load_default="")
     description = ma.fields.String(load_default="")
     issue_type = ma.fields.String(load_default="")
@@ -657,6 +671,16 @@ class WorkItemSchema(_Base):
             )
         },
     )
+    requeued_by = ma.fields.String(
+        load_default="",
+        metadata={"description": "Who last returned the item to the queue or rejected a cycle."},
+    )
+    started_by = ma.fields.String(
+        load_default="", metadata={"description": "Who waived the start delay."}
+    )
+    released_by = ma.fields.String(
+        load_default="", metadata={"description": "Who last released the sb:wait hold."}
+    )
     report_key = ma.fields.String(
         load_default="",
         metadata={
@@ -680,6 +704,7 @@ class QuestionSchema(_Base):
 
     id = ma.fields.String(required=True)
     issue_key = ma.fields.String(required=True)
+    project_id = ma.fields.String(load_default="")
     kind = ma.fields.Enum(QuestionKind, by_value=True, load_default=QuestionKind.CLARIFICATION)
     text = ma.fields.String(required=True)
     context = ma.fields.String(load_default="")
@@ -720,3 +745,93 @@ class HealthSchema(_Base):
     )
     records = ma.fields.Dict(dump_only=True)
     blobs = ma.fields.Dict(dump_only=True)
+
+
+class StatusSchema(_Base):
+    """One word about the worker fleet, for a monitor with no credential.
+
+    The word is the one the page header shows. Nothing else is here on purpose: the endpoint
+    is public, so it names no project, no issue, and no person.
+    """
+
+    worker = ma.fields.String(
+        dump_only=True,
+        metadata={
+            "description": "running, idle, paused, waiting, down, none, or unknown.",
+        },
+    )
+
+
+# --- projects and the platform queue ---------------------------------------------------
+
+
+class ProjectSchema(_Base):
+    """One project, as the platform lists it.
+
+    The members and the secrets stay out. The members have their own endpoint, which an
+    owner reads, and a secret is never serialized by anything.
+    """
+
+    id = ma.fields.String(dump_only=True)
+    name = ma.fields.String(dump_only=True)
+    enabled = ma.fields.Boolean(dump_only=True)
+    jira_url = ma.fields.String(dump_only=True)
+    jira_project_key = ma.fields.String(dump_only=True)
+    jira_epic = ma.fields.String(dump_only=True)
+    forge_kind = ma.fields.String(dump_only=True)
+    forge_org = ma.fields.String(dump_only=True)
+    forge_repo = ma.fields.String(dump_only=True)
+    maturity = ma.fields.Integer(dump_only=True)
+    pass_level = ma.fields.Integer(dump_only=True)
+    created_at = ma.fields.AwareDateTime(dump_only=True, allow_none=True)
+    updated_at = ma.fields.AwareDateTime(dump_only=True, allow_none=True)
+
+
+class MemberSchema(_Base):
+    """One entry of a project's ACL."""
+
+    user_id = ma.fields.String(dump_only=True)
+    role = ma.fields.Enum(Role, by_value=True, dump_only=True)
+
+
+class AskSchema(_Base):
+    """One ask a person made of a cycle, as the cycle and the platform queue list it."""
+
+    id = ma.fields.String(dump_only=True)
+    cycle_id = ma.fields.String(dump_only=True)
+    project_id = ma.fields.String(dump_only=True)
+    kind = ma.fields.Enum(AskKind, by_value=True, dump_only=True)
+    message = ma.fields.String(dump_only=True)
+    status = ma.fields.Enum(ContinuationStatus, by_value=True, dump_only=True)
+    asked_by = ma.fields.String(dump_only=True)
+    claimed_by = ma.fields.String(dump_only=True)
+    turn = ma.fields.Integer(dump_only=True)
+    error = ma.fields.String(dump_only=True, allow_none=True)
+    result_key = ma.fields.String(dump_only=True)
+    filed_issue_keys = ma.fields.List(ma.fields.String(), dump_only=True)
+    result_text = ma.fields.String(dump_only=True)
+    created_at = ma.fields.AwareDateTime(dump_only=True, allow_none=True)
+    updated_at = ma.fields.AwareDateTime(dump_only=True, allow_none=True)
+
+
+class RejectionSchema(_Base):
+    """A person rejected what one delivered cycle produced."""
+
+    issue_key = ma.fields.String(required=True)
+    cycle_id = ma.fields.String(required=True)
+    note = ma.fields.String(load_default="")
+    by = ma.fields.String(required=True)
+    at = ma.fields.AwareDateTime(required=True)
+
+
+class QueueSchema(_Base):
+    """What waits or runs across every project the caller may read.
+
+    Every row carries its project id, so a client can group or link without a second call.
+    """
+
+    projects = ma.fields.List(ma.fields.String(), dump_only=True)
+    cycles = ma.fields.List(ma.fields.Nested(CycleSummarySchema), dump_only=True)
+    work = ma.fields.List(ma.fields.Nested(WorkItemSchema), dump_only=True)
+    questions = ma.fields.List(ma.fields.Nested(QuestionSchema), dump_only=True)
+    asks = ma.fields.List(ma.fields.Nested(AskSchema), dump_only=True)

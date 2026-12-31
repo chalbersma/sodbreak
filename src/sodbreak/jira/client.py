@@ -130,7 +130,7 @@ class JiraUnavailableError(JiraError):
     A 400, a 401 and a 404 stay on the other classes. Jira answered those, and the answer
     will not change until somebody changes a setting.
 
-    The split exists for one caller. :meth:`~sodbreak.worker.runner.Worker.run` waits and
+    The split exists for one caller. :meth:`~sodbreak.worker.runner.ProjectWorker.run` waits and
     polls again on this class, and it ends the run on every other one. A worker that
     retried a wrong credential would hold a broken process open for minutes and then die
     anyway. See :data:`sodbreak.config.WorkerSettings.jira_backoff_seconds`.

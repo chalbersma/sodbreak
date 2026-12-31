@@ -17,3 +17,4 @@ Submodules
    sodbreak.storage.dynamo
    sodbreak.storage.keys
    sodbreak.storage.memory
+   sodbreak.storage.migrate

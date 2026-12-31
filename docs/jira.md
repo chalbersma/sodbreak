@@ -271,6 +271,26 @@ it reaches the issue.
 
 So a delivered cycle writes that answer onto the issue, in prose, grouped by day.
 
+### Every row the week holds
+
+A delivered cycle is one kind of row. Five more exist, so the week reads as a timeline of the
+issue rather than of the agent alone.
+
+| Row | Written when | Reads as | On the chart |
+| --- | --- | --- | --- |
+| `cycle` | a cycle delivered | the headline, the paragraph, and the pull request | one bar per stage |
+| `failed` | a cycle failed | `(failed)` and the error of the stage that failed | the same bars, tagged critical |
+| `rejected` | the rerun of a rejected issue starts | `(rejected by ...)` and the first line of the note | one critical bar at its moment |
+| `ask` | an ask finished | `(<kind> ask by ...)` and what it concluded | one bar from its start to its end |
+| `foreign_commit` | a rebase carried a commit a person pushed | `(commit <sha7> by ...)` and the subject | a milestone |
+| `rebase` | a rebase finished or was abandoned | `(rebased)` and the summary | a milestone |
+
+The rows sort by moment, then by kind, then by cycle id and sha, and every minute is a whole
+number the record already holds, so two renders of one record produce one byte sequence.
+`tests/test_jira_summary.py` renders a week holding every kind in two orders and asserts the
+bytes match. The header counts delivered cycles alone, so a failed row inflates nothing. See
+[asks, rejection, and the rebase](asks.md).
+
 ### One comment per ISO week
 
 A long lived issue runs many cycles. One comment per cycle would bury the issue under noise.

@@ -55,6 +55,11 @@ config:
   AWS_DEFAULT_REGION: us-east-1
   # No AWS_ACCESS_KEY_ID and no AWS_SECRET_ACCESS_KEY. The ServiceAccount below carries the
   # identity instead, and a key in a Secret is the thing that replaces.
+  # Who may log in. Fill these in for your provider. A release with no issuer answers every
+  # page with the login redirect and nobody can sign in.
+  # SODBREAK_AUTH_ISSUER: https://login.example.com
+  # SODBREAK_AUTH_CLIENT_ID: sodbreak
+  # SODBREAK_AUTH_ADMINS: '["you@example.com"]'
 
 # Every credential arrives from an External Secrets operator, a sealed secret, or whatever
 # writes this Secret. The chart writes none of them.
@@ -71,8 +76,10 @@ serviceAccount:
     # outside the chart, against this account's name. Either way the role needs
     # dynamodb:* on the one table and s3:* on the one bucket, and nothing else.
 
-# The dashboard has no authentication. Put an authenticating proxy in front of this host.
-# templates/ingress.yaml says the same thing.
+# The dashboard authenticates every request against the OIDC issuer named in `config`, and the
+# API takes a bearer token. Set SODBREAK_AUTH_ISSUER, SODBREAK_AUTH_CLIENT_ID, and
+# SODBREAK_AUTH_ADMINS here, and put SODBREAK_OIDC_CLIENT_SECRET, SODBREAK_API_TOKEN_KEY, and
+# SODBREAK_SECRETS_KEY in the Secret named above. templates/ingress.yaml says the same thing.
 ingress:
   enabled: true
   className: alb

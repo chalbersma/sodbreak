@@ -41,6 +41,7 @@ from sodbreak.loop.stages import scorecard_from, scoring_cycle_id
 from sodbreak.models.council import Ballot, CouncilRun, TranscriptEvent, Verdict
 from sodbreak.models.cycle import Cycle, CycleStatus, Stage, StageRecord
 from sodbreak.models.plan import Plan
+from sodbreak.models.project import Rejection
 from sodbreak.models.score import ProjectState, Scorecard
 from sodbreak.models.work import Question, QuestionStatus, WorkItem, WorkItemStatus
 from sodbreak.models.worker import WorkerFleet, WorkerHeartbeat
@@ -54,6 +55,7 @@ from sodbreak.storage.keys import (
     project_key,
     question_key,
     question_prefix,
+    rejection_prefix,
     stage_prefix,
     target_state_key,
     transcript_blob_key,
@@ -118,17 +120,28 @@ class MaturityBand:
 
 @dataclass(slots=True)
 class StoreReader:
-    """Read what the loop recorded.
+    """Read what the loop recorded, for one project.
+
+    Every read that names an object checks the object against :attr:`project_id`. A cycle,
+    a council, a work item, and a question each carry the project they belong to, and a
+    reader bound to another project returns ``None`` for them, exactly as it does for an id
+    that exists nowhere. So a page cannot forget the object check, because the reader never
+    hands it the object.
+
+    The three store-wide reads, :meth:`health`, :meth:`workers`, and :meth:`fleet`, name no
+    project. A worker serves every project, so its heartbeat belongs to none.
 
     :ivar records: The record store.
     :ivar blobs: The blob store, which holds the transcripts.
-    :ivar project_id: Which project to read. One table can hold several.
+    :ivar project_id: Which project to read. One table holds several, and this is required
+        rather than defaulted, so a reader bound to no project fails at construction rather
+        than reading another project's records.
     :ivar pass_level: The rubric level that counts as a pass.
     """
 
     records: RecordStore
     blobs: BlobStore
-    project_id: str = "sodbreak"
+    project_id: str
     pass_level: int = 4
 
     @classmethod
@@ -240,7 +253,7 @@ class StoreReader:
         if found is None:
             return None
         cycle = _validated(Cycle, found.data)
-        if cycle is None:
+        if cycle is None or cycle.project_id != self.project_id:
             return None
         cycle.stages = _models(StageRecord, self.records.query(pk, sk_prefix=stage_prefix()))
         return cycle
@@ -300,7 +313,10 @@ class StoreReader:
         """
         pk, sk = council_key(council_id)
         found = self.records.get(pk, sk)
-        return None if found is None else _validated(CouncilRun, found.data)
+        run = None if found is None else _validated(CouncilRun, found.data)
+        if run is None or run.project_id != self.project_id:
+            return None
+        return run
 
     def ballots(self, council_id: str, *, round_number: int | None = None) -> list[Ballot]:
         """Read the ballots of one council.
@@ -430,18 +446,47 @@ class StoreReader:
         :returns: The items, newest first.
         """
         wanted = (status,) if status is not None else WORK_STATUSES
-        found = _models(WorkItem, self._by_status(RecordKind.WORK, wanted, limit))
+        found = [
+            item
+            for item in _models(WorkItem, self._by_status(RecordKind.WORK, wanted, limit))
+            if item.project_id == self.project_id
+        ]
         return [item for item in found if item.in_active_sprint] if sprint else found
 
     def work_item(self, issue_key: str) -> WorkItem | None:
         """Read one work item.
 
         :param issue_key: The Jira issue key, such as ``SOD-412``.
-        :returns: The item, or ``None`` when the store holds none.
+        :returns: The item, or ``None`` when the store holds none for this project.
         """
         pk, sk = work_key(issue_key)
         found = self.records.get(pk, sk)
-        return None if found is None else _validated(WorkItem, found.data)
+        item = None if found is None else _validated(WorkItem, found.data)
+        if item is None or item.project_id != self.project_id:
+            return None
+        return item
+
+    def rejections(self, issue_key: str) -> list[Rejection]:
+        """Read every rejection a person wrote on one item, oldest first.
+
+        The work page lists them beside the cycles, so a reader sees what was delivered
+        and why it was sent back. The item itself is read first, so an issue another
+        project owns answers with nothing, as :meth:`work_item` does.
+
+        :param issue_key: The Jira issue key.
+        :returns: The rejections. Empty when the item is absent or nobody rejected a cycle.
+        """
+        if self.work_item(issue_key) is None:
+            return []
+        pk, _ = work_key(issue_key)
+        found = [
+            rejection
+            for record in self.records.query(pk, sk_prefix=rejection_prefix())
+            if record.kind is RecordKind.REJECTION
+            and (rejection := _validated(Rejection, record.data)) is not None
+        ]
+        found.sort(key=lambda rejection: rejection.at)
+        return found
 
     def report(self, item: WorkItem) -> str:
         """Read the markdown one ``sb:report`` errand wrote.
@@ -487,9 +532,14 @@ class StoreReader:
         """
         if issue_key is None:
             wanted = (status,) if status is not None else QUESTION_STATUSES
-            return _models(Question, self._by_status(RecordKind.QUESTION, wanted, limit))
+            found = _models(Question, self._by_status(RecordKind.QUESTION, wanted, limit))
+            return [question for question in found if question.project_id == self.project_id]
         pk, _ = work_key(issue_key)
-        found = _models(Question, self.records.query(pk, sk_prefix=question_prefix()))
+        found = [
+            question
+            for question in _models(Question, self.records.query(pk, sk_prefix=question_prefix()))
+            if question.project_id == self.project_id
+        ]
         if status is not None:
             found = [question for question in found if question.status is status]
         return found[:limit]
@@ -499,11 +549,14 @@ class StoreReader:
 
         :param issue_key: The Jira issue key.
         :param question_id: The question id.
-        :returns: The question, or ``None`` when the store holds none.
+        :returns: The question, or ``None`` when the store holds none for this project.
         """
         pk, sk = question_key(issue_key, question_id)
         found = self.records.get(pk, sk)
-        return None if found is None else _validated(Question, found.data)
+        question = None if found is None else _validated(Question, found.data)
+        if question is None or question.project_id != self.project_id:
+            return None
+        return question
 
     def open_questions(self, limit: int = DEFAULT_LIMIT) -> list[Question]:
         """List the questions that still wait on a person.

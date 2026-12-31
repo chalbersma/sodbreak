@@ -49,9 +49,16 @@ export OLLAMA_API_KEY=
 export LITELLM_API_BASE=
 export LITELLM_API_KEY=
 
-# AWS Bedrock, for the `bedrock:` model prefix. With no bearer token this signs through the
-# ordinary boto3 chain, so AWS_PROFILE and EKS Pod Identity both work with nothing set here.
+# AWS Bedrock, for the `bedrock:` model prefix. Bedrock is off until one of these two names
+# it. A bearer token here, or the word `chain` in the second variable, which signs through
+# the ordinary boto3 chain so AWS_PROFILE and EKS Pod Identity both work. The opt-in exists
+# because the local stack exports throwaway AWS keys for its own DynamoDB, and the chain
+# would otherwise pick those up and report Bedrock as reachable.
+#
+# The second line stays commented out, and that is deliberate. The only value it takes is
+# `chain`, and a blank export would declare a [providers.bedrock] table that says nothing.
 export AWS_BEARER_TOKEN_BEDROCK=
+# export SODBREAK_PROVIDERS__BEDROCK__CREDENTIALS=chain
 
 # A backend the [providers] section of config/sodbreak.toml declares. The entry key sets
 # the variable names. An entry named vllm reads VLLM_BASE_URL, and the endpoint variable
@@ -124,6 +131,30 @@ export SODBREAK_FORGE_REPO_URL=
 # Generate one with: python -c 'import secrets; print(secrets.token_urlsafe(48))'
 # ---------------------------------------------------------------------------------------
 export SODBREAK_WEB_SECRET_KEY=
+
+# ---------------------------------------------------------------------------------------
+# Who may log in. An OIDC provider owns the password and the second factor; sodbreak owns
+# the session. The issuer and the client id are private rather than secret, so they follow
+# the Jira rule above: set them here or in config/sodbreak.local.toml.
+#
+# SODBREAK_AUTH_ADMINS is a JSON list of email addresses that become platform admins on
+# their first login. That is how the first admin exists on a fresh store.
+#
+# SODBREAK_AUTH_DEV_USER signs every page request in as that address, as an admin, with no
+# provider at all. `make dev` sets it. It refuses to coexist with an issuer, and it stays
+# commented out here because a blank export would read as a dev user named nothing.
+#   export SODBREAK_AUTH_ISSUER=https://login.example.com
+#   export SODBREAK_AUTH_CLIENT_ID=sodbreak
+#   export SODBREAK_AUTH_ADMINS='["you@example.com"]'
+#   export SODBREAK_AUTH_DEV_USER=dev@example.invalid
+#
+# The OIDC client secret, for the login code exchange.
+export SODBREAK_OIDC_CLIENT_SECRET=
+# Signs the API tokens sodbreak mints. Leave it unset to reuse SODBREAK_WEB_SECRET_KEY.
+export SODBREAK_API_TOKEN_KEY=
+# Encrypts the per project secret store. Generate one with: sodbreak secret new-key
+# Several keys joined by a comma, newest first, is how a rotation works.
+export SODBREAK_SECRETS_KEY=
 
 # ---------------------------------------------------------------------------------------
 # AWS. Leave the endpoint variables unset in the cloud. boto3 then reaches real AWS.

@@ -75,6 +75,9 @@ CREDENTIALS = (
     "SODBREAK_GITHUB_TOKEN",
     "SODBREAK_BITBUCKET_TOKEN",
     "SODBREAK_WEB_SECRET_KEY",
+    "SODBREAK_API_TOKEN_KEY",
+    "SODBREAK_SECRETS_KEY",
+    "SODBREAK_OIDC_CLIENT_SECRET",
 )
 
 #: Every value the stack forwards from the shell that is not a credential and not a model
@@ -377,7 +380,7 @@ class TestTheSecrets:
     def test_every_published_port_binds_to_loopback(self, compose: dict[str, Any]) -> None:
         """A bare "8000:8000" answers every host on your network.
 
-        The stack holds a dashboard with no authentication, so the prefix is what keeps it
+        The stack signs every request in as the dev user, so the prefix is what keeps it
         private.
         """
         for name, service in compose["services"].items():
@@ -783,15 +786,16 @@ class TestTheVariableNames:
     def test_every_name_resolves_to_a_real_setting(self, compose: dict[str, Any]) -> None:
         """A name no field claims reaches nothing, because ``extra="ignore"`` is set.
 
-        ``council`` is the one table a field tree cannot enumerate, so a name under it is
-        exempt. No service sets one today, and the check records that rather than assumes it.
+        ``council`` and ``providers`` are the two tables a field tree cannot enumerate,
+        because an operator names their keys, so a name under either is exempt.
         """
         known = set(single_underscore_aliases(Settings))
         known |= set(single_underscore_aliases(Settings).values())
         known |= {f"SODBREAK_{field.upper()}" for field in Settings.model_fields}
+        keyed = ("SODBREAK_COUNCIL__", "SODBREAK_PROVIDERS__")
         for service in compose["services"].values():
             for name in service.get("environment") or {}:
-                if not name.startswith("SODBREAK_") or name.startswith("SODBREAK_COUNCIL__"):
+                if not name.startswith("SODBREAK_") or name.startswith(keyed):
                     continue
                 assert name in known, f"{name} matches no setting"
 
@@ -826,3 +830,15 @@ class TestTheModelVariables:
         """
         example = (ROOT / ".envrc.example").read_text(encoding="utf-8")
         assert f"export {name}=" in example, f"{name} is missing from .envrc.example"
+
+
+class TestBedrockIsOff:
+    """A local stack exports throwaway AWS keys, so Bedrock must read as off until named."""
+
+    def test_the_opt_in_passes_through_from_the_shell_and_carries_no_value(
+        self, compose: dict[str, Any]
+    ) -> None:
+        env = compose["services"]["worker"]["environment"]
+        assert "SODBREAK_PROVIDERS__BEDROCK__CREDENTIALS" in env
+        assert not env["SODBREAK_PROVIDERS__BEDROCK__CREDENTIALS"]
+        assert not env["AWS_BEARER_TOKEN_BEDROCK"]

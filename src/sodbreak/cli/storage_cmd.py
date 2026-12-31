@@ -1,8 +1,10 @@
 """The ``sodbreak storage`` command.
 
-Two actions. ``init`` creates the record table and the blob bucket. ``describe`` reports what
-exists. The Helm chart runs ``init`` once as a hook Job, and the health endpoint calls the
-same code ``describe`` calls.
+Three actions. ``init`` creates the record table and the blob bucket. ``describe`` reports
+what exists. ``migrate`` stamps the configured project onto the work, question, turn, and
+council records an older build wrote without one, so the project-bound pages show them. The
+Helm chart runs ``init`` once as a hook Job, and the health endpoint calls the same code
+``describe`` calls.
 
 The command passes no endpoint URL. boto3 reads ``AWS_ENDPOINT_URL_DYNAMODB`` and
 ``AWS_ENDPOINT_URL_S3`` from the environment. So the same command reaches DynamoDB Local and
@@ -18,7 +20,9 @@ import sys
 from sodbreak.cli.common import (
     EXIT_OK,
     EXIT_USAGE,
+    ProjectChoiceError,
     add_global_arguments,
+    project_settings,
     settings_from_args,
 )
 from sodbreak.storage import StorageError, blob_store, record_store
@@ -65,10 +69,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "action",
         nargs="?",
         default="describe",
-        choices=["init", "describe"],
+        choices=["init", "describe", "migrate"],
         help=(
             "init creates the table, the status index, and the bucket if any is absent. "
-            "describe reports what exists, and it fails when a store is missing."
+            "describe reports what exists, and it fails when a store is missing. migrate "
+            "stamps the configured project (or --project) onto the records an older build "
+            "wrote without one. It is safe to repeat."
         ),
     )
     parser.add_argument(
@@ -124,6 +130,13 @@ def run(args: argparse.Namespace) -> int:
                 report["records_created"] = record_store(settings).ensure()
             if want_blobs:
                 report["blobs_created"] = blob_store(settings).ensure()
+        elif args.action == "migrate":
+            from sodbreak.storage.migrate import stamp_project
+
+            records = record_store(settings)
+            project_id = project_settings(args, settings, records).project.id
+            report["project"] = project_id
+            report.update(stamp_project(records, project_id).as_dict())
         else:
             if want_records:
                 report["records"] = record_store(settings).describe()
@@ -131,6 +144,9 @@ def run(args: argparse.Namespace) -> int:
                 report["blobs"] = blob_store(settings).describe()
     except StorageError as exc:
         print(f"storage error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except ProjectChoiceError as exc:
+        print(f"project error: {exc}", file=sys.stderr)
         return EXIT_USAGE
 
     json.dump(report, sys.stdout, indent=2, sort_keys=True, default=str)

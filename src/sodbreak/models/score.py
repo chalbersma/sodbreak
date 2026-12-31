@@ -356,6 +356,10 @@ class ScoreRequest(BaseModel):
     )
     status: ScoreRequestStatus = ScoreRequestStatus.QUEUED
     asked_by: str = Field(default="web", description="Who asked. It goes into the log line.")
+    claimed_by: str = Field(
+        default="",
+        description="The worker that claimed it. Empty until one does, so a page can say who.",
+    )
     scored: int = Field(
         default=0,
         ge=0,

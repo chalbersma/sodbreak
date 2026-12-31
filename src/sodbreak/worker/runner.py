@@ -1,16 +1,24 @@
-"""The polling loop.
+"""The polling loop for one project.
 
-The worker holds six jobs. It claims one issue from the queue, it runs that issue, it
-reports the outcome back to the queue, it tells the issue what the run delivered, it runs
+The project worker holds six jobs. It claims one issue from the queue, it runs that issue,
+it reports the outcome back to the queue, it tells the issue what the run delivered, it runs
 the Act turns people ask for, and it runs the scores people ask for. Everything else arrives
 already built, so this module holds no construction logic and no stage logic.
+
+One process serves every enabled project, and :mod:`sodbreak.worker.fleet` is the loop that
+does so. It holds one :class:`ProjectWorker` per project and asks each for one
+:meth:`ProjectWorker.poll_once` in turn. :meth:`ProjectWorker.run` is the same loop over one
+project alone, and both run the same poll step, so the decisions below hold whichever loop
+is running. Each project worker reads its own queues and nothing else's. The status index is
+shared, so the turn queue, the score queue, and the work queue all filter by project, and a
+worker that claims a turn or a score writes its own id on it.
 
 Eleven behaviours in here need stating, because each one is a decision rather than an
 implementation detail.
 
 A claimed issue is not always a cycle
     Three Jira labels ask for something other than a pull request, and
-    :meth:`Worker.run_item` branches on the work kind to serve them. See
+    :meth:`ProjectWorker.run_item` branches on the work kind to serve them. See
     :mod:`sodbreak.loop.errands`. Everything around that branch is shared. One lease, one
     heartbeat, one set of status transitions and one ``except`` cover every kind, because
     none of those depends on what the run produced. A worker that holds no errand context
@@ -19,7 +27,7 @@ A claimed issue is not always a cycle
 
 A requested turn runs before a new issue
     A person waiting on a page is worth more than the next issue in the queue. A turn also
-    runs one stage rather than four, so it finishes far sooner. See :meth:`Worker.run_turn`.
+    runs one stage rather than four, so it finishes far sooner. See :meth:`ProjectWorker.run_turn`.
 
 A blocked issue keeps its lease
     A blocked cycle waits on a person. Releasing the lease would make the issue claimable
@@ -45,10 +53,10 @@ One bad cycle does not stop the worker
 
 A Jira that does not answer gets a few more tries
     The queue poll is one Jira search, and a site that times out once raised
-    :class:`~sodbreak.jira.client.JiraError` straight out of :meth:`Worker.run`. One read
+    :class:`~sodbreak.jira.client.JiraError` straight out of :meth:`ProjectWorker.run`. One read
     timeout then ended an unattended worker, which is the same bad trade the entry above
     rejects. So the loop now counts consecutive failures and waits between them. See
-    :meth:`Worker._poll_backoff`.
+    :meth:`ProjectWorker._poll_backoff`.
 
     Only :class:`~sodbreak.jira.client.JiraUnavailableError` waits. A wrong credential and a
     wrong epic are not transient, and retrying either one holds a broken process open for
@@ -64,24 +72,24 @@ The worker says whether it runs
     The web process shares nothing with the worker but the two stores, so it cannot see a
     process or a port. The worker writes one :class:`~sodbreak.models.worker.WorkerHeartbeat`
     record on a timer, and the page header reads it. A worker that dies writes nothing, and
-    the record then goes stale. See :meth:`Worker._pulse`.
+    the record then goes stale. See :meth:`ProjectWorker._pulse`.
 
 A failed summary never fails a cycle
     The weekly Jira comment reports work that already shipped. A model that refuses, a Jira
     that rejects the edit, and a chart that does not render are each a cosmetic loss. So
-    :meth:`Worker._summarize` catches everything and the cycle result still reaches the
+    :meth:`ProjectWorker._summarize` catches everything and the cycle result still reaches the
     caller. The worker is also the process that posts it, because it is the one that holds
     both the Jira client and the renderer.
 
 An idle poll grooms the framework
     A cycle starts only when the queue hands the worker an issue, so the maturity framework
-    needs a way to ask for one. :meth:`Worker._groom` files it. It runs on a poll that
+    needs a way to ask for one. :meth:`ProjectWorker._groom` files it. It runs on a poll that
     claimed nothing, so it never delays real work, and an empty queue is the moment the
     answer matters. A groom failure never stops the worker, for the reason above.
 
 A requested score runs before the groom, on the same idle poll
     A person presses a button on the targets page and the worker runs the councils. See
-    :meth:`Worker.run_score`. The score runs first and the groom reads what it wrote, so a
+    :meth:`ProjectWorker.run_score`. The score runs first and the groom reads what it wrote, so a
     target that drops below the pass level gets its Jira issue drafted in the same poll
     rather than in the next one. A score failure never stops the worker either. It records
     the reason on the request, and the targets page reads it there.
@@ -97,16 +105,25 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from sodbreak.councils.assessment import Assessor
+from sodbreak.councils.prompts import render
 from sodbreak.jira.client import JiraUnavailableError
 from sodbreak.jira.groom import GroomChannel
-from sodbreak.jira.summary import SummaryChannel
+from sodbreak.jira.summary import (
+    SummaryChannel,
+    ask_note,
+    failed_note,
+    rebase_notes,
+    rejected_note,
+)
 from sodbreak.loop.budget import council_limits
 from sodbreak.loop.continuations import ContinuationError, ContinuationQueue
 from sodbreak.loop.engine import CycleEngine
 from sodbreak.loop.errands import ErrandContext, ErrandResult, OpsRun, PlanningRun, errand_for
+from sodbreak.loop.rebase import RebaseRun
+from sodbreak.loop.rejections import rejections_for
 from sodbreak.loop.scoring_requests import ScoreRequestError, ScoreRequestQueue
 from sodbreak.loop.stages import ScoringStage, commit_subject, next_turn
-from sodbreak.models.cycle import CycleStatus, StageStatus
+from sodbreak.models.cycle import AskKind, CycleStatus, StageStatus
 from sodbreak.models.work import WorkItemStatus, WorkKind
 from sodbreak.models.worker import WorkerHeartbeat, WorkerState
 from sodbreak.storage.base import Record, RecordKind, StorageError
@@ -123,14 +140,25 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.jira.queue import WorkQueue
     from sodbreak.llm.registry import ModelRegistry
     from sodbreak.loop.engine import CycleResult
-    from sodbreak.models.cycle import Continuation
+    from sodbreak.models.cycle import Continuation, Cycle
     from sodbreak.models.score import ScoreRequest
     from sodbreak.models.target import Target
-    from sodbreak.models.work import WorkItem
+    from sodbreak.models.work import CycleNote, WorkItem
     from sodbreak.storage.base import BlobStore, RecordStore
     from sodbreak.targets.registry import TargetRegistry
 
-__all__ = ["MAX_PULSE_SECONDS", "MIN_HEARTBEAT_SECONDS", "Worker", "WorkerReport", "WorkerStop"]
+__all__ = [
+    "MAX_PULSE_SECONDS",
+    "MIN_HEARTBEAT_SECONDS",
+    "PollKind",
+    "PollOutcome",
+    "ProjectWorker",
+    "WorkerReport",
+    "WorkerStop",
+    "heartbeat_interval",
+    "pulse_interval",
+    "stop_task",
+]
 
 LOGGER = logging.getLogger(__name__)
 
@@ -154,6 +182,54 @@ class WorkerStop(enum.StrEnum):
     IDLE = "idle"
     PAUSED = "paused"
     INTERRUPT = "interrupt"
+
+
+class PollKind(enum.StrEnum):
+    """What one poll of one project did.
+
+    The loop reads this to decide what to count, whether to stop, and whether to sleep. The
+    fleet reads it to decide whether to move on to the next project.
+
+    ``PAUSED`` and ``IDLE`` are both polls that claimed nothing, and both count as idle. They
+    stay apart because a drained run stops with a different word for each. ``WAITING`` is a
+    poll Jira did not answer, which is neither idle nor a claim, and it carries the delay to
+    wait before asking again.
+    """
+
+    PAUSED = "paused"
+    TURN = "turn"
+    ITEM = "item"
+    IDLE = "idle"
+    WAITING = "waiting"
+
+
+@dataclass(slots=True, frozen=True)
+class PollOutcome:
+    """What one :meth:`ProjectWorker.poll_once` call did.
+
+    :ivar kind: What the poll did.
+    :ivar delay: How long to wait before polling this project again. Only a ``WAITING`` poll
+        sets it, and the loop sleeps for it in place of the usual poll interval.
+    """
+
+    kind: PollKind
+    delay: float = 0.0
+
+    @property
+    def claimed(self) -> bool:
+        """Report whether the poll took a unit of work.
+
+        :returns: True for a turn and for an item.
+        """
+        return self.kind in (PollKind.TURN, PollKind.ITEM)
+
+    @property
+    def idle(self) -> bool:
+        """Report whether the poll had nothing to claim.
+
+        :returns: True for a paused project and for an empty queue.
+        """
+        return self.kind in (PollKind.PAUSED, PollKind.IDLE)
 
 
 @dataclass(slots=True)
@@ -241,8 +317,13 @@ class WorkerReport:
 
 
 @dataclass(slots=True)
-class Worker:
-    """Poll the queue, run one cycle per claimed issue, and report the outcome.
+class ProjectWorker:
+    """Poll one project's queue, run one cycle per claimed issue, and report the outcome.
+
+    Every collaborator in here is bound to one project. The engine carries that project's
+    settings, the queue polls its Jira site, and the two ask queues filter the shared status
+    index down to its cycles. :attr:`project_id` reads the project off the engine, so the
+    worker and the engine cannot disagree about whose work this is.
 
     :ivar queue: The work queue that holds the lease.
     :ivar engine: The cycle engine. One engine serves every cycle, because the engine
@@ -292,6 +373,14 @@ class Worker:
     #: How many queue polls in a row Jira did not answer.
     poll_failures: int = field(default=0, init=False)
 
+    @property
+    def project_id(self) -> str:
+        """Return the project this worker serves.
+
+        :returns: The project id the engine's settings carry.
+        """
+        return str(self.engine.settings.project.id)
+
     @classmethod
     def from_settings(
         cls,
@@ -310,7 +399,7 @@ class Worker:
         use_cache: bool = True,
         test_models: bool = False,
         dry_run: bool = False,
-    ) -> Worker:
+    ) -> ProjectWorker:
         """Build the worker and its engine from the resolved settings.
 
         :param settings: The resolved settings.
@@ -419,20 +508,72 @@ class Worker:
             if runner is not None:
                 errand = await runner.run(item)
             else:
+                self._note_rejections(item)
                 result = await self.engine.run(work_item=item, dry_run=self.dry_run)
         except Exception:
             LOGGER.exception("the run for %s raised, so the item is failed", item.key)
             self.queue.set_status(item.key, WorkItemStatus.FAILED, release=True)
             return None
         finally:
-            await _stop(beat)
+            await stop_task(beat)
             self._state_is(WorkerState.IDLE)
         if runner is not None:
             self._report_errand(item, errand)
             return errand
         self._report(item, result)
+        if result.failed:
+            self._note(item.key, failed_note(result.cycle, headline=item.summary))
         await self._summarize(item, result)
         return result
+
+    # --- the weekly summary rows -----------------------------------------------------------
+
+    def _note(self, issue_key: str | None, note: CycleNote) -> None:
+        """Add one row to the issue's weekly Jira comment, and never raise doing it.
+
+        A failed cycle, a rejection, an ask, and a rebase each add a row beside the
+        delivered cycles, so the person who filed the ticket reads the whole week. The
+        comment reports work that already happened, so a failure here logs and returns,
+        for the reason :meth:`_summarize` gives.
+
+        :param issue_key: The Jira issue key, or ``None`` for a cycle no issue supplied,
+            which has no comment to add to.
+        :param note: The row.
+        """
+        if self.summary is None or self.dry_run or not issue_key:
+            return
+        try:
+            self.summary.note(issue_key, note)
+        except Exception:
+            LOGGER.exception(
+                "the weekly summary row for %s failed, so the comment is stale", issue_key
+            )
+
+    def _note_rejections(self, item: WorkItem) -> None:
+        """Add a row for every rejection the issue carries, once each.
+
+        This runs when a cycle starts rather than when a person presses the button, because
+        the web process holds no Jira client. The week already holding the row skips it, so
+        only the newest rejection lands here on each cycle.
+
+        :param item: The claimed work item.
+        """
+        if self.summary is None or self.dry_run or self.engine.records is None:
+            return
+        if not item.discard_commits:
+            return
+        try:
+            rejections = rejections_for(self.engine.records, item.key)
+        except StorageError:
+            LOGGER.exception("the rejections of %s could not be read for the summary", item.key)
+            return
+        for rejection in rejections:
+            self._note(
+                item.key,
+                rejected_note(
+                    rejection.cycle_id, by=rejection.by, at=rejection.at, note=rejection.note
+                ),
+            )
 
     def _errand_for(self, item: WorkItem) -> OpsRun | PlanningRun | None:
         """Pick the errand runner one claimed issue asks for.
@@ -547,13 +688,13 @@ class Worker:
     def turns(self) -> ContinuationQueue | None:
         """Return the queue of Act turns people asked for.
 
-        :returns: One queue over the engine's record store, or None when the engine holds
-            no store. A worker with no store runs nothing a person asked for, because
-            nothing durable holds the ask.
+        :returns: One queue over the engine's record store, bound to this project, or None
+            when the engine holds no store. A worker with no store runs nothing a person
+            asked for, because nothing durable holds the ask.
         """
         if self.engine.records is None:
             return None
-        return ContinuationQueue(records=self.engine.records)
+        return ContinuationQueue(records=self.engine.records, project_id=self.project_id)
 
     async def run_turn(self, ask: Continuation) -> CycleResult | None:
         """Run one Act turn a person asked for.
@@ -577,14 +718,26 @@ class Worker:
         if cycle is None:
             self._finish_turn(queue, ask, error=f"no cycle {ask.cycle_id!r} is in the store")
             return None
+        if ask.kind.runs_an_errand:
+            await self._run_errand_ask(queue, ask, cycle)
+            return None
+        if ask.kind is AskKind.REBASE:
+            await self._run_rebase_ask(queue, ask, cycle)
+            return None
         # Read the turn number before the run. The engine numbers the turn the same way, and
         # a run that fails before it writes a transcript records no label to count.
         number = next_turn(cycle)
+        instruction = ask.message
+        if ask.kind is AskKind.PR:
+            # The person's words, wrapped in the framing that says "finish and deliver". The
+            # framing lives in the prompt library, so a person can reword it without a release.
+            instruction = render("pr.ask", message=ask.message)
         self._state_is(WorkerState.RUNNING, issue_key=cycle.work_item_key, cycle_id=ask.cycle_id)
+        started = dt.datetime.now(tz=dt.UTC)
         try:
             result = await self.engine.continue_act(
                 cycle,
-                instruction=ask.message,
+                instruction=instruction,
                 work_item=self._stored_item(cycle.work_item_key),
             )
         except Exception as exc:
@@ -594,19 +747,158 @@ class Worker:
         finally:
             self._state_is(WorkerState.IDLE)
         outcome = result.outcomes[-1]
-        self._finish_turn(
-            queue,
-            ask,
-            turn=number,
-            error=outcome.error if outcome.status is StageStatus.FAILED else None,
+        error = outcome.error if outcome.status is StageStatus.FAILED else None
+        if error is None and ask.kind is AskKind.PR and not result.cycle.pull_request_url:
+            # A pull request ask succeeds when a pull request exists. A turn that edited and
+            # stopped delivered nothing a reviewer can merge, so it reads as failed.
+            error = "the turn ended with no pull request, so nothing was delivered"
+        self._finish_turn(queue, ask, turn=number, error=error)
+        self._note(
+            cycle.work_item_key,
+            ask_note(
+                cycle.id,
+                kind=str(ask.kind),
+                by=ask.asked_by,
+                started=started,
+                finished=dt.datetime.now(tz=dt.UTC),
+                headline=_headline(ask.message),
+                reason=error or "",
+                usd=outcome.usage.usd,
+            ),
         )
         LOGGER.info(
-            "cycle %s ran a turn for %s: %s",
+            "cycle %s ran a %s ask for %s: %s",
             ask.cycle_id,
+            ask.kind,
             ask.asked_by,
             result.stage_summary(),
         )
         return result
+
+    def rebase_run(self) -> RebaseRun:
+        """Build the run one rebase ask executes.
+
+        A method rather than a field, so a test replaces it with one that holds a scripted
+        resolver. The real one asks the rebaser model, and only when git stops on a
+        conflict.
+
+        :returns: The run, over this worker's engine.
+        """
+        from sodbreak.act.rebase import ConflictResolver
+
+        engine = self.engine
+        return RebaseRun(
+            engine=engine,
+            resolver=ConflictResolver(settings=engine.settings, registry=engine.registry),
+            dry_run=self.dry_run,
+        )
+
+    async def _run_rebase_ask(
+        self, queue: ContinuationQueue, ask: Continuation, cycle: Cycle
+    ) -> None:
+        """Rebase the cycle's branch onto the default branch, and record what happened.
+
+        The run adopts the cycle's worktree, so it holds the issue's lease the way a turn
+        does: by running while nothing else works in that worktree, which
+        :meth:`_cycle_is_free` already guards at the claim.
+
+        :param queue: The ask queue.
+        :param ask: The claimed ask.
+        :param cycle: The cycle it was asked of.
+        """
+        item = self._stored_item(cycle.work_item_key)
+        self._state_is(WorkerState.RUNNING, issue_key=cycle.work_item_key, cycle_id=ask.cycle_id)
+        try:
+            result = await self.rebase_run().run(cycle, item)
+        except Exception as exc:
+            LOGGER.exception("the rebase ask on cycle %s raised", ask.cycle_id)
+            self._finish_turn(queue, ask, error=f"{type(exc).__name__}: {exc}")
+            return
+        finally:
+            self._state_is(WorkerState.IDLE)
+        self._finish_turn(queue, ask, error=result.error, result_text=result.summarize())
+        for note in rebase_notes(
+            cycle.id,
+            at=dt.datetime.now(tz=dt.UTC),
+            headline=result.summarize(),
+            foreign=[(commit.sha, commit.author, commit.subject) for commit in result.foreign],
+            reason=result.error or "",
+            usd=result.usage.usd,
+        ):
+            self._note(cycle.work_item_key, note)
+        LOGGER.info(
+            "cycle %s ran a rebase ask for %s: %s", ask.cycle_id, ask.asked_by, result.summarize()
+        )
+
+    async def _run_errand_ask(
+        self, queue: ContinuationQueue, ask: Continuation, cycle: Cycle
+    ) -> None:
+        """Run the errand one ask names, over the cycle's issue, and record what it delivered.
+
+        A report, a tickets, and an ops ask reuse the three errand runners a Jira label
+        starts, with the person's message threaded into the prompt. The issue is the stored
+        one, so no Jira call happens before the run. The runner posts its own Jira comment,
+        as it does for a labelled issue, and the ask record carries the report key, the filed
+        issues, or the one sentence the run concluded with, so the cycle page can show it.
+
+        :param queue: The ask queue.
+        :param ask: The claimed ask.
+        :param cycle: The cycle it was asked of.
+        """
+        if self.errands is None:
+            self._finish_turn(queue, ask, error="this worker runs no errand")
+            return
+        item = self._stored_item(cycle.work_item_key)
+        if item is None:
+            self._finish_turn(
+                queue, ask, error="the cycle has no stored issue to run an errand against"
+            )
+            return
+        runner: OpsRun | PlanningRun
+        if ask.kind is AskKind.OPS:
+            runner = OpsRun(self.errands)
+        else:
+            kind = WorkKind.TICKET if ask.kind is AskKind.TICKETS else WorkKind.REPORT
+            runner = PlanningRun(self.errands, kind=kind)
+        self._state_is(WorkerState.RUNNING, issue_key=item.key, cycle_id=ask.cycle_id)
+        started = dt.datetime.now(tz=dt.UTC)
+        try:
+            result = await runner.run(item, instruction=ask.message)
+        except Exception as exc:
+            LOGGER.exception("the %s ask on cycle %s raised", ask.kind, ask.cycle_id)
+            self._finish_turn(queue, ask, error=f"{type(exc).__name__}: {exc}")
+            return
+        finally:
+            self._state_is(WorkerState.IDLE)
+        error = result.error if result.failed else None
+        self._finish_turn(
+            queue,
+            ask,
+            error=error,
+            result_key=result.report_key,
+            filed=list(result.filed),
+            result_text=result.summary,
+        )
+        self._note(
+            item.key,
+            ask_note(
+                cycle.id,
+                kind=str(ask.kind),
+                by=ask.asked_by,
+                started=started,
+                finished=dt.datetime.now(tz=dt.UTC),
+                headline=result.summary or _headline(ask.message),
+                reason=error or "",
+                usd=result.usage.usd,
+            ),
+        )
+        LOGGER.info(
+            "cycle %s ran a %s ask for %s: %s",
+            ask.cycle_id,
+            ask.kind,
+            ask.asked_by,
+            result.summarize(),
+        )
 
     def _claim_turn(self) -> Continuation | None:
         """Take one waiting turn, skipping a cycle another worker still runs.
@@ -620,7 +912,7 @@ class Worker:
         queue = self.turns
         if queue is None:
             return None
-        return queue.claim(accept=self._cycle_is_free)
+        return queue.claim(accept=self._cycle_is_free, by=self.queue.owner)
 
     def _cycle_is_free(self, ask: Continuation) -> bool:
         """Report whether nothing else is working in this cycle's worktree.
@@ -657,19 +949,32 @@ class Worker:
         *,
         turn: int = 0,
         error: str | None = None,
+        result_key: str = "",
+        filed: list[str] | None = None,
+        result_text: str = "",
     ) -> None:
-        """Record how one turn ended, and never raise doing it.
+        """Record how one ask ended, and never raise doing it.
 
         A lost conditional write means a person deleted or retried the ask while it ran.
         That is not worth ending the worker for, so this logs it and returns.
 
         :param queue: The continuation queue.
-        :param ask: The claimed turn.
+        :param ask: The claimed ask.
         :param turn: Which turn number the Act stage ran.
-        :param error: Why the turn failed, when it did.
+        :param error: Why the run failed, when it did.
+        :param result_key: The blob key of the report a report ask wrote.
+        :param filed: The Jira issues a tickets ask filed.
+        :param result_text: What an errand ask concluded.
         """
         try:
-            queue.finish(ask, turn=turn, error=error)
+            queue.finish(
+                ask,
+                turn=turn,
+                error=error,
+                result_key=result_key,
+                filed=filed,
+                result_text=result_text,
+            )
         except ContinuationError as exc:
             LOGGER.warning("the turn on cycle %s could not record its end: %s", ask.cycle_id, exc)
 
@@ -685,10 +990,7 @@ class Worker:
         """
         if self.engine.records is None:
             return None
-        return ScoreRequestQueue(
-            records=self.engine.records,
-            project_id=self.engine.settings.project.id,
-        )
+        return ScoreRequestQueue(records=self.engine.records, project_id=self.project_id)
 
     async def run_score(self, ask: ScoreRequest) -> int:
         """Run one score a person asked for.
@@ -783,7 +1085,7 @@ class Worker:
             registry=engine.registry,
             records=engine.records,
             blobs=engine.blobs,
-            project_id=settings.project.id,
+            project_id=self.project_id,
             shape_name="default",
             pass_level=settings.project.pass_level,
             use_cache=engine.use_cache,
@@ -801,7 +1103,7 @@ class Worker:
         if queue is None:
             return None
         try:
-            return queue.claim()
+            return queue.claim(by=self.queue.owner)
         except StorageError:
             LOGGER.exception("the score queue could not be read, so no requested score ran")
             return None
@@ -926,6 +1228,7 @@ class Worker:
         """
         if self.pulse_seconds <= 0.0:
             return
+        busy = self.cycle_id is not None or self.issue_key is not None
         beat = WorkerHeartbeat(
             worker_id=self.queue.owner,
             state=self.state if state is None else state,
@@ -934,6 +1237,8 @@ class Worker:
             cycles=len(report.cycles),
             cycle_id=self.cycle_id,
             issue_key=self.issue_key,
+            project_id=self.project_id if busy else None,
+            projects=[self.project_id],
             note=self.note if note is None else note,
             updated_at=dt.datetime.now(tz=dt.UTC),
         )
@@ -1028,6 +1333,71 @@ class Worker:
 
     # --- the loop ------------------------------------------------------------------------
 
+    async def poll_once(self, report: WorkerReport, *, jql: str | None = None) -> PollOutcome:
+        """Poll this project once, run whatever one poll claims, and say what happened.
+
+        The poll reads two queues, and a poll that claims nothing reads a third. It takes
+        one requested Act turn first, and it asks Jira for an issue only when no turn waits.
+        A person waiting on a page is worth more than the next issue, and a turn runs one
+        stage rather than four. A poll that finds no issue then runs one requested score and
+        grooms the framework, in that order.
+
+        A paused queue stops every one of those pickups before the first claim. A cycle that
+        was already running when the pause arrived finishes, because a poll starts only
+        after the last one returned. :meth:`~sodbreak.web.writer.StoreWriter.pause_queue` is
+        what a person presses.
+
+        A queue poll Jira did not answer returns :attr:`PollKind.WAITING` with the delay to
+        wait, up to :attr:`backoff_seconds` times. Such a poll claims nothing, and it is not
+        an idle poll either, because an empty queue and an unreadable one are different
+        answers. See :meth:`_poll_backoff`.
+
+        This method counts nothing on the report but the work it ran. The caller counts the
+        poll, because the fleet polls several projects in one of its own polls.
+
+        :param report: The running report. A turn, a cycle, or an errand lands on it.
+        :param jql: The query to poll. ``None`` composes one from ``jira.epic``.
+        :raises JiraUnavailableError: Jira did not answer the queue poll once more than
+            :attr:`backoff_seconds` allows for.
+        :returns: What the poll did.
+        """
+        if self._queue_is_paused():
+            self._state_is(WorkerState.PAUSED)
+            return PollOutcome(PollKind.PAUSED)
+        if self.state is WorkerState.PAUSED:
+            # The pause lifted. Say so now rather than when a cycle starts, because an empty
+            # queue would otherwise leave the page reading `paused`.
+            self._state_is(WorkerState.IDLE)
+        ask = self._claim_turn()
+        if ask is not None:
+            turn = await self.run_turn(ask)
+            if turn is not None:
+                report.turns.append(turn)
+            return PollOutcome(PollKind.TURN)
+        try:
+            item = self.queue.next_item(jql)
+        except JiraUnavailableError as exc:
+            delay = self._poll_backoff(exc)
+            if delay is None:
+                raise
+            return PollOutcome(PollKind.WAITING, delay)
+        self._poll_answered()
+        if item is None:
+            # The score first, then the groom. The groom reads the verdicts the score just
+            # wrote, so a target that dropped below the pass level gets its issue drafted in
+            # this poll rather than in the next one.
+            score = self._claim_score()
+            if score is not None:
+                await self.run_score(score)
+            self._groom()
+            return PollOutcome(PollKind.IDLE)
+        result = await self.run_item(item)
+        if isinstance(result, ErrandResult):
+            report.errands.append(result)
+        elif result is not None:
+            report.cycles.append(result)
+        return PollOutcome(PollKind.ITEM)
+
     async def run(
         self,
         *,
@@ -1036,29 +1406,18 @@ class Worker:
         stop_when_idle: bool = False,
         jql: str | None = None,
     ) -> WorkerReport:
-        """Poll the queue until a stop condition holds.
+        """Poll this one project until a stop condition holds.
 
-        Each poll reads two queues, and a poll that claims nothing reads a third. It takes
-        one requested Act turn first, and it asks Jira for an issue only when no turn waits.
-        A person waiting on a page is worth more than the next issue, and a turn runs one
-        stage rather than four. A poll that finds no issue then runs one requested score and
-        grooms the framework, in that order.
+        Each poll is one :meth:`poll_once`. Neither a turn nor a score counts toward
+        ``max_cycles``, because neither is a cycle. Both count one poll, so ``max_polls``
+        still bounds the whole run.
 
-        Neither a turn nor a score counts toward ``max_cycles``, because neither is a cycle.
-        Both count one poll, so ``max_polls`` still bounds the whole run.
+        A paused queue still polls, still counts, and still writes the heartbeat, so a held
+        worker reads as live rather than as dead. What it does not do is claim.
 
-        A paused queue stops every one of those pickups. The poll still happens and still
-        counts, and the heartbeat still writes, so a held worker reads as live rather than
-        as dead. What it does not do is claim. A cycle that was already running when the
-        pause arrived finishes, because the loop tests the switch between polls rather than
-        inside a cycle. :meth:`~sodbreak.web.writer.StoreWriter.pause_queue` is what a person
-        presses, and ``GET /project`` is what reports the switch.
-
-        A queue poll Jira did not answer waits and polls again, up to
-        :attr:`backoff_seconds` times. Such a poll counts, and it claims nothing, and it is
-        not an idle poll either, because an empty queue and an unreadable one are different
-        answers. ``stop_when_idle`` does not end the run on one, for the same reason. See
-        :meth:`_poll_backoff`.
+        A queue poll Jira did not answer waits the delay the poll returned and polls again.
+        Such a poll counts, and it claims nothing, and it is not an idle poll either, so
+        ``stop_when_idle`` does not end the run on one.
 
         :param max_cycles: Stop after this many cycles. ``0`` means no limit.
         :param max_polls: Stop after this many polls. ``0`` means no limit.
@@ -1079,76 +1438,32 @@ class Worker:
         try:
             while True:
                 report.polls += 1
-                if self._queue_is_paused():
-                    # Every pickup stops here, before the first claim. A cycle already
-                    # running is not in this branch at all, because the loop reaches a poll
-                    # only after the last one returned.
-                    report.idle_polls += 1
-                    self._state_is(WorkerState.PAUSED)
-                    if stop_when_idle:
-                        report.stop = WorkerStop.PAUSED
-                        break
-                    if 0 < max_polls <= report.polls:
-                        report.stop = WorkerStop.MAX_POLLS
-                        break
-                    await asyncio.sleep(self.poll_seconds)
-                    continue
-                if self.state is WorkerState.PAUSED:
-                    # The pause lifted. Say so now rather than when a cycle starts, because
-                    # an empty queue would otherwise leave the page reading `paused`.
-                    self._state_is(WorkerState.IDLE)
-                ask = self._claim_turn()
-                if ask is not None:
-                    turn = await self.run_turn(ask)
-                    if turn is not None:
-                        report.turns.append(turn)
-                    if 0 < max_polls <= report.polls:
-                        report.stop = WorkerStop.MAX_POLLS
-                        break
-                    continue
-                try:
-                    item = self.queue.next_item(jql)
-                except JiraUnavailableError as exc:
-                    # Wait and poll again, rather than end the run. The `continue` returns
-                    # to the top, so the pause switch and a requested Act turn both get
-                    # another look before the next search.
-                    delay = self._poll_backoff(exc)
-                    if delay is None:
-                        raise
+                outcome = await self.poll_once(report, jql=jql)
+                if outcome.kind is PollKind.WAITING:
                     # Write now rather than wait for the pulse timer. The whole point of the
                     # note is that a person reading the page during the outage sees it.
                     self._write_pulse(report)
                     if 0 < max_polls <= report.polls:
                         report.stop = WorkerStop.MAX_POLLS
                         break
-                    await asyncio.sleep(delay)
+                    await asyncio.sleep(outcome.delay)
                     continue
-                self._poll_answered()
-                if item is None:
+                if outcome.idle:
                     report.idle_polls += 1
-                    # The score first, then the groom. The groom reads the verdicts the
-                    # score just wrote, so a target that dropped below the pass level gets
-                    # its issue drafted in this poll rather than in the next one.
-                    score = self._claim_score()
-                    if score is not None:
-                        await self.run_score(score)
-                    self._groom()
                     if stop_when_idle:
-                        report.stop = WorkerStop.IDLE
+                        report.stop = (
+                            WorkerStop.PAUSED
+                            if outcome.kind is PollKind.PAUSED
+                            else WorkerStop.IDLE
+                        )
                         break
-                else:
-                    result = await self.run_item(item)
-                    if isinstance(result, ErrandResult):
-                        report.errands.append(result)
-                    elif result is not None:
-                        report.cycles.append(result)
-                    if 0 < max_cycles <= report.claims:
-                        report.stop = WorkerStop.MAX_CYCLES
-                        break
+                elif outcome.kind is PollKind.ITEM and 0 < max_cycles <= report.claims:
+                    report.stop = WorkerStop.MAX_CYCLES
+                    break
                 if 0 < max_polls <= report.polls:
                     report.stop = WorkerStop.MAX_POLLS
                     break
-                if item is None:
+                if outcome.idle:
                     await asyncio.sleep(self.poll_seconds)
         except KeyboardInterrupt:
             report.stop = WorkerStop.INTERRUPT
@@ -1159,11 +1474,27 @@ class Worker:
             note = f"{type(exc).__name__}: {exc}"
             raise
         finally:
-            await _stop(pulse)
+            await stop_task(pulse)
             self._state_is(WorkerState.STOPPED)
             self._write_pulse(report, note=note or str(report.stop))
         LOGGER.info("worker finished: %s", report.summary())
         return report
+
+
+#: How many characters of an ask's message the weekly summary row carries as its headline.
+HEADLINE_CHARS = 80
+
+
+def _headline(message: str) -> str:
+    """Shorten what a person asked to the one line a summary row shows.
+
+    :param message: The ask's message.
+    :returns: The first line, cut to :data:`HEADLINE_CHARS` with a marker when it was cut.
+    """
+    first = message.strip().splitlines()[0] if message.strip() else "an ask"
+    if len(first) <= HEADLINE_CHARS:
+        return first
+    return first[: HEADLINE_CHARS - 1].rstrip() + "…"
 
 
 def heartbeat_interval(settings: Settings) -> float:
@@ -1190,7 +1521,7 @@ def pulse_interval(settings: Settings) -> float:
     return min(settings.worker.poll_seconds, MAX_PULSE_SECONDS)
 
 
-async def _stop(task: asyncio.Task[None] | None) -> None:
+async def stop_task(task: asyncio.Task[None] | None) -> None:
     """Cancel one background task and wait for it to finish.
 
     The lease renewal and this worker's own heartbeat both run this way.

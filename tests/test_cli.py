@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -23,13 +24,17 @@ from sodbreak.cli import (
     cycle_cmd,
     llm_cmd,
     main,
+    project_cmd,
+    secret_cmd,
     serve_cmd,
     storage_cmd,
     targets_cmd,
+    user_cmd,
     work_cmd,
     worker_cmd,
 )
 from sodbreak.cli.common import EXIT_OK, EXIT_USAGE, add_global_arguments, settings_from_args
+from sodbreak.storage.memory import MemoryRecordStore
 
 #: Every module that `sphinx-argparse` documents. A new command joins this list.
 ARGPARSE_MODULES = [
@@ -38,9 +43,12 @@ ARGPARSE_MODULES = [
     council_cmd,
     cycle_cmd,
     llm_cmd,
+    project_cmd,
+    secret_cmd,
     serve_cmd,
     storage_cmd,
     targets_cmd,
+    user_cmd,
     work_cmd,
     worker_cmd,
 ]
@@ -273,3 +281,118 @@ class TestFlatten:
 
     def test_an_unserializable_value_renders_as_text(self) -> None:
         assert config_cmd._flatten({"p": Path("/tmp/x")})[0].startswith("p = ")
+
+
+class TestProjectSettings:
+    """A command acts on the project the catalog names, and the TOML seeds the first."""
+
+    @pytest.fixture
+    def records(self) -> MemoryRecordStore:
+        return MemoryRecordStore()
+
+    @pytest.fixture
+    def process(self, no_config_file: Path) -> Any:
+        parser = add_global_arguments(argparse.ArgumentParser())
+        return parser.parse_args([]), settings_from_args(parser.parse_args([]))
+
+    def test_an_empty_catalog_falls_back_to_the_toml(
+        self, records: MemoryRecordStore, process: Any
+    ) -> None:
+        args, settings = process
+        assert common.project_settings(args, settings, records) is settings
+
+    def test_the_flag_with_an_empty_catalog_keeps_the_pinned_id(
+        self, records: MemoryRecordStore, no_config_file: Path
+    ) -> None:
+        """A fresh checkout and every offline test run under the id the flag named."""
+        parser = add_global_arguments(argparse.ArgumentParser())
+        args = parser.parse_args(["--project", "scratch"])
+        settings = settings_from_args(args)
+        assert common.project_settings(args, settings, records).project.id == "scratch"
+
+    def test_one_enabled_project_is_the_one(self, records: MemoryRecordStore, process: Any) -> None:
+        from sodbreak.models.project import ProjectConfig
+        from sodbreak.projects.catalog import ProjectCatalog
+
+        args, settings = process
+        catalog = ProjectCatalog(records=records, settings=settings)
+        catalog.create(
+            ProjectConfig(id="payments", jira={"url": "https://x.atlassian.net"}), by="t"
+        )
+        resolved = common.project_settings(args, settings, records)
+        assert resolved.project.id == "payments"
+        assert resolved.jira.url == "https://x.atlassian.net"
+
+    def test_two_enabled_projects_refuse_to_guess(
+        self, records: MemoryRecordStore, process: Any
+    ) -> None:
+        from sodbreak.models.project import ProjectConfig
+        from sodbreak.projects.catalog import ProjectCatalog
+
+        args, settings = process
+        catalog = ProjectCatalog(records=records, settings=settings)
+        catalog.create(ProjectConfig(id="payments"), by="t")
+        catalog.create(ProjectConfig(id="billing"), by="t")
+        with pytest.raises(common.ProjectChoiceError, match="--project"):
+            common.project_settings(args, settings, records)
+
+    def test_the_flag_picks_one_of_several(
+        self, records: MemoryRecordStore, no_config_file: Path
+    ) -> None:
+        from sodbreak.models.project import ProjectConfig
+        from sodbreak.projects.catalog import ProjectCatalog
+
+        parser = add_global_arguments(argparse.ArgumentParser())
+        args = parser.parse_args(["--project", "billing"])
+        settings = settings_from_args(args)
+        catalog = ProjectCatalog(records=records, settings=settings)
+        catalog.create(ProjectConfig(id="payments"), by="t")
+        catalog.create(ProjectConfig(id="billing", name="Billing"), by="t")
+        resolved = common.project_settings(args, settings, records)
+        assert resolved.project.id == "billing"
+
+    def test_the_flag_naming_a_stranger_is_refused_once_the_catalog_has_projects(
+        self, records: MemoryRecordStore, no_config_file: Path
+    ) -> None:
+        from sodbreak.models.project import ProjectConfig
+        from sodbreak.projects.catalog import ProjectCatalog
+
+        parser = add_global_arguments(argparse.ArgumentParser())
+        args = parser.parse_args(["--project", "ghost"])
+        settings = settings_from_args(args)
+        ProjectCatalog(records=records, settings=settings).create(
+            ProjectConfig(id="payments"), by="t"
+        )
+        with pytest.raises(common.ProjectChoiceError, match="no project 'ghost'"):
+            common.project_settings(args, settings, records)
+
+    def test_a_disabled_project_is_still_reachable_by_name(
+        self, records: MemoryRecordStore, no_config_file: Path
+    ) -> None:
+        """An operator fixing a disabled project needs its commands to reach it."""
+        from sodbreak.models.project import ProjectConfig
+        from sodbreak.projects.catalog import ProjectCatalog
+
+        parser = add_global_arguments(argparse.ArgumentParser())
+        args = parser.parse_args(["--project", "old"])
+        settings = settings_from_args(args)
+        ProjectCatalog(records=records, settings=settings).create(
+            ProjectConfig(id="old", enabled=False), by="t"
+        )
+        assert common.project_settings(args, settings, records).project.id == "old"
+
+
+class TestTheCliActor:
+    def test_it_names_the_terminal_user(self) -> None:
+        actor = common.cli_actor()
+        assert actor.startswith("cli:")
+        assert len(actor) > len("cli:")
+
+    def test_a_host_with_no_user_still_names_one(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import getpass
+
+        def refuse() -> str:
+            raise OSError("no passwd entry")
+
+        monkeypatch.setattr(getpass, "getuser", refuse)
+        assert common.cli_actor() == "cli:unknown"

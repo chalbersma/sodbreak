@@ -85,6 +85,9 @@ A dotted name belongs to the type before the dot. `brief.previous` is one block 
 | `plan.revision.no-others` | `plan.revision`, when no other draft arrived | the empty case |
 | `plan.nomination` | the meta election | one vote for president |
 | `plan.merge` | the elected meta president | the merged plan |
+| `plan.rejection` | `plan.draft` and `plan.merge`, when a person rejected an earlier cycle | the rejection notes |
+| `plan.branch` | `plan.draft` and `plan.merge`, when the branch already holds work | what the branch holds and what earlier runs reported |
+| `pr.ask` | the worker, for a `pr` ask | the framing around the person's words |
 
 ## Editing a persona changes the measurement
 

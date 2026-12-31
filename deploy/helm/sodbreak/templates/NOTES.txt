@@ -26,6 +26,7 @@ a privileged container, so it holds root on the node in practice. See
 templates/deployment-worker.yaml for why, and turn worker.dockerSocket.enabled off to drop it.
 {{- end }}{{ end }}
 {{- if .Values.ingress.enabled }}
-The Ingress is on. The dashboard has no authentication, and every page that writes a record is
-reachable by whoever reaches the host. Put an authenticating proxy in front of it.
+The Ingress is on. Every page needs an OIDC login and every API call needs a bearer token, so
+set SODBREAK_AUTH_ISSUER, SODBREAK_AUTH_CLIENT_ID, SODBREAK_AUTH_ADMINS, and the client secret,
+or nobody can sign in. Never publish a release that sets SODBREAK_AUTH_DEV_USER.
 {{- end }}

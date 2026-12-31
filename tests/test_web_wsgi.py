@@ -59,9 +59,17 @@ class TestTheEntryPoint:
         monkeypatch: pytest.MonkeyPatch,
         no_config_file: Path,
     ) -> None:
-        """One worker serves the pages and the API, the same as the development server."""
+        """One worker serves the pages and the API, the same as the development server.
+
+        No login is configured here, so the page half answers with the redirect to the login
+        rather than with the page. That is the gate working, and the redirect is the proof
+        that the page half is wired.
+        """
         client = load(monkeypatch).application.test_client()
-        assert client.get("/").status_code == 200
+        response = client.get("/")
+        assert response.status_code == 302
+        assert "/auth/login" in response.headers["Location"]
+        assert client.get("/auth/login").status_code == 200
         assert client.get("/api/v1/health").status_code == 200
 
     def test_the_environment_configures_it(

@@ -13,6 +13,7 @@ Subpackages
    :maxdepth: 4
 
    sodbreak.act
+   sodbreak.auth
    sodbreak.cli
    sodbreak.councils
    sodbreak.forges
@@ -20,6 +21,7 @@ Subpackages
    sodbreak.llm
    sodbreak.loop
    sodbreak.models
+   sodbreak.projects
    sodbreak.storage
    sodbreak.targets
    sodbreak.web

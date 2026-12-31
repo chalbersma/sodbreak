@@ -15,7 +15,9 @@ from __future__ import annotations
 
 from flask import Blueprint, abort, render_template
 
-from sodbreak.web.context import context
+from sodbreak.models.auth import Role
+from sodbreak.web.scope import scope
+from sodbreak.web.security import requires
 
 __all__ = ["POLL_SECONDS", "bp"]
 
@@ -26,13 +28,14 @@ bp = Blueprint("councils", __name__, url_prefix="/councils")
 
 
 @bp.route("/<council_id>")
+@requires(Role.WATCHER)
 def detail(council_id: str) -> str:
     """Render one council run with its ballots and its transcript.
 
     :param council_id: The council id.
     :returns: The page.
     """
-    ctx = context()
+    ctx = scope()
     run = ctx.reader.council(council_id)
     if run is None:
         abort(404)
@@ -48,6 +51,7 @@ def detail(council_id: str) -> str:
 
 
 @bp.route("/<council_id>/transcript")
+@requires(Role.WATCHER)
 def transcript(council_id: str) -> str:
     """Render the transcript fragment alone.
 
@@ -57,7 +61,7 @@ def transcript(council_id: str) -> str:
     :param council_id: The council id.
     :returns: The fragment.
     """
-    ctx = context()
+    ctx = scope()
     run = ctx.reader.council(council_id)
     if run is None:
         abort(404)

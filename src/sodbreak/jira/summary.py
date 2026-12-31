@@ -47,7 +47,7 @@ from sodbreak.llm.registry import UnknownRoleError
 from sodbreak.loop.budget import summary_limits
 from sodbreak.mermaid import MermaidError, render
 from sodbreak.models.cycle import CycleStatus
-from sodbreak.models.work import CycleNote, IssueSummary, StageBar
+from sodbreak.models.work import CycleNote, IssueSummary, NoteKind, StageBar
 from sodbreak.storage.base import Record, RecordKind
 from sodbreak.storage.keys import summary_key, summary_prefix, work_key
 
@@ -71,9 +71,13 @@ __all__ = [
     "SUMMARIZER_ROLE",
     "CycleSummary",
     "SummaryChannel",
+    "ask_note",
     "chart_name",
     "comment_body",
+    "failed_note",
     "gantt_source",
+    "rebase_notes",
+    "rejected_note",
     "summary_marker",
     "week_of",
 ]
@@ -185,7 +189,7 @@ def comment_body(summary: IssueSummary, *, chart: str = "") -> str:
     :returns: The comment text, in Jira wiki markup.
     """
     days = summary.days()
-    cycles = sum(len(notes) for _, notes in days)
+    cycles = len(summary.cycle_notes())
     lines = [
         summary_marker(summary.issue_key, summary.week),
         "",
@@ -199,11 +203,7 @@ def comment_body(summary: IssueSummary, *, chart: str = "") -> str:
     for day, notes in days:
         lines += ["", f"h4. {day:%A} {day.day} {day:%B}", ""]
         for note in notes:
-            lines.append(f"* {note.headline or note.cycle_id}")
-            if note.body:
-                lines.append(f"** {note.body}")
-            if note.pull_request_url:
-                lines.append(f"** [Pull request|{note.pull_request_url}]")
+            lines += _note_lines(note)
     lines += [
         "",
         "----",
@@ -211,6 +211,66 @@ def comment_body(summary: IssueSummary, *, chart: str = "") -> str:
         f"Days read in {summary.timezone}.",
     ]
     return "\n".join(lines)
+
+
+def _note_lines(note: CycleNote) -> list[str]:
+    """Render one row of the comment, by its kind.
+
+    A delivered cycle reads as it always did. Every other kind opens with a word in
+    parentheses that says what happened, and the reason or the author follows, so the
+    week reads as a timeline of the issue rather than of the agent alone.
+
+    :param note: The row.
+    :returns: The wiki markup lines.
+    """
+    kind = note.kind
+    if kind is NoteKind.CYCLE:
+        lines = [f"* {note.headline or note.cycle_id}"]
+        if note.body:
+            lines.append(f"** {note.body}")
+        if note.pull_request_url:
+            lines.append(f"** [Pull request|{note.pull_request_url}]")
+        return lines
+    if kind is NoteKind.FAILED:
+        lines = [f"* (failed) {note.headline or note.cycle_id}"]
+        if note.reason:
+            lines.append(f"** {note.reason}")
+        return lines
+    if kind is NoteKind.REJECTED:
+        who = f" by {note.author}" if note.author else ""
+        lines = [f"* (rejected{who}) {note.headline or note.cycle_id}"]
+        if note.reason:
+            lines.append(f"** {note.reason}")
+        return lines
+    if kind is NoteKind.ASK:
+        who = f" by {note.author}" if note.author else ""
+        what = note.ask_kind or "ask"
+        lines = [f"* ({what} ask{who}) {note.headline or note.cycle_id}"]
+        if note.reason:
+            lines.append(f"** {note.reason}")
+        return lines
+    if kind is NoteKind.FOREIGN_COMMIT:
+        who = f" by {note.author}" if note.author else ""
+        return [f"* (commit {note.sha[:7]}{who}) {note.headline}"]
+    lines = [f"* (rebased) {note.headline or note.cycle_id}"]
+    if note.reason:
+        lines.append(f"** {note.reason}")
+    return lines
+
+
+def _chart_label(note: CycleNote) -> str:
+    """Return the word a non cycle row carries on the chart.
+
+    :param note: The row.
+    :returns: The label, with no space in it, because Mermaid reads the first space as the
+        end of the task name.
+    """
+    kind = note.kind
+    if kind is NoteKind.ASK:
+        return f"ask-{note.ask_kind}" if note.ask_kind else "ask"
+    if kind is NoteKind.FOREIGN_COMMIT:
+        return f"commit-{note.sha[:7]}"
+    return str(kind)
 
 
 def gantt_source(summary: IssueSummary) -> str:
@@ -231,6 +291,16 @@ def gantt_source(summary: IssueSummary) -> str:
     against the render clock, and a render that straddled midnight would then place two
     bars on two different days.
 
+    Every row kind draws. A delivered cycle draws one bar per stage, as it always did. A
+    failed or a rejected cycle draws the same bars tagged ``crit``, so the eye finds them. A
+    row with no bars, which a rejection and an ask without timing are, draws one bar at its
+    moment. A foreign commit and a rebase draw as a milestone at their moment, labelled by
+    the seven character sha or the word.
+
+    The output is a pure function of the record. :meth:`~sodbreak.models.work.IssueSummary
+    .days` orders the rows, the minutes are whole numbers the record already holds, and no
+    model text reaches the chart, so two renders of one record produce one byte sequence.
+
     :param summary: The week record.
     :raises ZoneInfoNotFoundError: The record names a zone this system cannot resolve.
     :returns: The Mermaid source.
@@ -247,19 +317,51 @@ def gantt_source(summary: IssueSummary) -> str:
     for day, notes in summary.days():
         lines.append(f"    section {day:%a} {day.day}")
         for note in notes:
-            short = note.cycle_id[-4:]
-            for bar in note.stage_bars:
-                started = bar.started_at
-                if started.tzinfo is None:
-                    started = started.replace(tzinfo=dt.UTC)
-                local = started.astimezone(zone)
-                # The date is the constant. The day this bar belongs to is the section
-                # above it, and a bar that runs past midnight rolls onto the next
-                # reference day on its own.
-                stamp = f"{CHART_DATE} {local:%H:%M}"
-                minutes = max(bar.minutes, MIN_BAR_MINUTES)
-                lines.append(f"    {bar.stage} {short} :{stamp}, {minutes}m")
+            lines += _chart_lines(note, zone)
     return "\n".join(lines) + "\n"
+
+
+def _stamp(moment: dt.datetime, zone: ZoneInfo) -> str:
+    """Render one moment as the chart's reference date and the local time of day.
+
+    :param moment: The moment, in UTC or naive.
+    :param zone: The display zone.
+    :returns: The stamp, such as ``2000-01-01 09:30``.
+    """
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=dt.UTC)
+    local = moment.astimezone(zone)
+    # The date is the constant. The day this bar belongs to is the section above it, and a
+    # bar that runs past midnight rolls onto the next reference day on its own.
+    return f"{CHART_DATE} {local:%H:%M}"
+
+
+def _chart_lines(note: CycleNote, zone: ZoneInfo) -> list[str]:
+    """Render the chart entries one row draws.
+
+    :param note: The row.
+    :param zone: The display zone.
+    :returns: The Mermaid task lines, indented for the section they sit in.
+    """
+    short = note.cycle_id[-4:]
+    kind = note.kind
+    if kind.is_milestone:
+        return [
+            f"    {_chart_label(note)} {short} :milestone, {_stamp(note.finished_at, zone)}, 0m"
+        ]
+    tag = "crit, " if kind.is_critical else ""
+    if not note.stage_bars:
+        # A row with no timing of its own still marks its moment, so a rejection written
+        # from a page shows beside the cycle it rejected.
+        return [
+            f"    {_chart_label(note)} {short} :{tag}{_stamp(note.finished_at, zone)}, "
+            f"{MIN_BAR_MINUTES}m"
+        ]
+    lines = []
+    for bar in note.stage_bars:
+        minutes = max(bar.minutes, MIN_BAR_MINUTES)
+        lines.append(f"    {bar.stage} {short} :{tag}{_stamp(bar.started_at, zone)}, {minutes}m")
+    return lines
 
 
 class CycleSummary(BaseModel):
@@ -599,12 +701,57 @@ class SummaryChannel:
         )
         # The work item is the authority on the running total, because it carries every
         # cycle id across every week. A stale item would undercount, so the week it holds
-        # is the floor.
-        cycles = max(len(work_item.cycle_ids), len(summary.notes) + 1)
+        # is the floor. Only delivered cycles count, so a failed row does not inflate it.
+        cycles = max(len(work_item.cycle_ids), len(summary.cycle_notes()) + 1)
+        return self._append(summary, note, now, issue_cycles=cycles)
+
+    def note(self, issue_key: str, note: CycleNote) -> IssueSummary | None:
+        """Add one row that is not a delivered cycle to its week, and post or edit the comment.
+
+        A failed cycle, a rejection, an ask, a foreign commit, and a rebase all arrive here.
+        No model runs, because each row already has its one line. The week is the one the
+        row's moment falls in, the same way :meth:`record` picks it, and a row the week
+        already holds is skipped, so a replay doubles nothing.
+
+        :param issue_key: The Jira issue key.
+        :param note: The row, with its kind set to something other than a cycle.
+        :raises ZoneInfoNotFoundError: The configured zone is not an IANA zone.
+        :returns: The stored week, or None when the channel is off.
+        """
+        if not self.enabled:
+            return None
+        now = _now()
+        week = week_of(note.finished_at, self.timezone)
+        summary = self.get(issue_key, week) or IssueSummary(
+            issue_key=issue_key,
+            week=week,
+            timezone=self.timezone,
+            created_at=now,
+        )
+        if summary.holds(note.cycle_id, kind=note.kind, sha=note.sha):
+            return summary
+        return self._append(summary, note, now, issue_cycles=summary.issue_cycles)
+
+    def _append(
+        self,
+        summary: IssueSummary,
+        note: CycleNote,
+        now: dt.datetime,
+        *,
+        issue_cycles: int,
+    ) -> IssueSummary:
+        """Add one row to a week, store it, publish it, and store the published form.
+
+        :param summary: The week.
+        :param note: The row to add.
+        :param now: The time the record carries.
+        :param issue_cycles: The running count of delivered cycles on the issue.
+        :returns: The stored week.
+        """
         summary = summary.model_copy(
             update={
                 "notes": [*summary.notes, note],
-                "issue_cycles": cycles,
+                "issue_cycles": issue_cycles,
                 "updated_at": now,
             }
         )
@@ -612,3 +759,139 @@ class SummaryChannel:
         summary = self._publish(summary)
         self.records.put(self._record(summary))
         return summary
+
+
+# --- the rows the worker writes -----------------------------------------------------------------
+
+
+def failed_note(cycle: Cycle, *, headline: str = "") -> CycleNote:
+    """Build the row one failed cycle adds to its week.
+
+    The reason is the error of the stage that failed, which the stage record already holds
+    in one line. The bars are the stages that ran, so the chart shows where the cycle
+    stopped.
+
+    :param cycle: The failed cycle.
+    :param headline: The one line, or empty for the cycle id.
+    :returns: The row.
+    """
+    failed = next(
+        (record for record in cycle.stages if record.status.value == "failed" and record.error),
+        None,
+    )
+    reason = failed.error if failed is not None and failed.error else "the cycle failed"
+    usage = cycle.usage()
+    return CycleNote(
+        cycle_id=cycle.id,
+        kind=NoteKind.FAILED,
+        finished_at=cycle.finished_at or cycle.created_at or _now(),
+        headline=headline or cycle.id,
+        stage_bars=_bars(cycle),
+        usd=usage.usd,
+        tokens=usage.total_tokens,
+        reason=reason,
+    )
+
+
+def rejected_note(cycle_id: str, *, by: str, at: dt.datetime, note: str) -> CycleNote:
+    """Build the row one rejection adds to its week.
+
+    :param cycle_id: The cycle a person rejected.
+    :param by: Who rejected it.
+    :param at: When.
+    :param note: What they wrote. The first line is the reason the comment shows.
+    :returns: The row.
+    """
+    first = note.strip().splitlines()[0] if note.strip() else ""
+    return CycleNote(
+        cycle_id=cycle_id,
+        kind=NoteKind.REJECTED,
+        finished_at=at,
+        headline=f"cycle {cycle_id} was sent back",
+        author=by,
+        reason=first,
+    )
+
+
+def ask_note(
+    cycle_id: str,
+    *,
+    kind: str,
+    by: str,
+    started: dt.datetime,
+    finished: dt.datetime,
+    headline: str,
+    reason: str = "",
+    usd: float = 0.0,
+) -> CycleNote:
+    """Build the row one ask adds to its week, with one bar from its start to its end.
+
+    :param cycle_id: The cycle the ask was made of.
+    :param kind: What was asked for, as the ask kind value.
+    :param by: Who asked.
+    :param started: When the worker started it.
+    :param finished: When it ended.
+    :param headline: The one line, such as what the ask concluded.
+    :param reason: Why it failed, when it did.
+    :param usd: What it spent.
+    :returns: The row.
+    """
+    minutes = max(0, round((finished - started).total_seconds() / 60))
+    return CycleNote(
+        cycle_id=cycle_id,
+        kind=NoteKind.ASK,
+        finished_at=finished,
+        headline=headline,
+        stage_bars=[StageBar(stage=f"ask-{kind}", started_at=started, minutes=minutes)],
+        usd=usd,
+        author=by,
+        ask_kind=kind,
+        reason=reason,
+    )
+
+
+def rebase_notes(
+    cycle_id: str,
+    *,
+    at: dt.datetime,
+    headline: str,
+    foreign: list[tuple[str, str, str]],
+    reason: str = "",
+    usd: float = 0.0,
+) -> list[CycleNote]:
+    """Build the rows one rebase adds to its week.
+
+    One ``rebase`` row says what happened, and one ``foreign_commit`` row per commit a
+    person pushed by hand says that their work rode along. Each foreign commit row carries
+    the sha and the author, and the chart draws it as a milestone.
+
+    :param cycle_id: The cycle that was rebased.
+    :param at: When the rebase finished.
+    :param headline: The one line, from the run's summary.
+    :param foreign: ``(sha, author, subject)`` per commit a person pushed by hand.
+    :param reason: Why the rebase was abandoned, when it was.
+    :param usd: What the conflict rounds spent.
+    :returns: The rows, the rebase row first.
+    """
+    rows = [
+        CycleNote(
+            cycle_id=cycle_id,
+            kind=NoteKind.REBASE,
+            finished_at=at,
+            headline=headline,
+            usd=usd,
+            reason=reason,
+        )
+    ]
+    rows += [
+        CycleNote(
+            cycle_id=cycle_id,
+            kind=NoteKind.FOREIGN_COMMIT,
+            finished_at=at,
+            headline=subject,
+            sha=sha,
+            author=author,
+        )
+        for sha, author, subject in foreign
+    ]
+    return rows

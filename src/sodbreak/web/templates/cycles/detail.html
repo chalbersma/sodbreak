@@ -183,9 +183,19 @@
       It counts nothing this cycle already spent, so a cycle that ran out of tokens still
       answers. Each turn costs that ceiling again, and nothing asks for a turn except you.
     </p>
-    {% if cycle.conversation_id() %}
+    <p class="note">
+      A turn is one kind of ask. The same form asks for a pull request, a report, Jira
+      issues, an ops errand, or a rebase. An errand runs over this cycle's issue, read only,
+      and narrows to what you write. The result lands in the table above.
+    </p>
+    {% if cycle.conversation_id() or cycle.work_item_key %}
       <form method="post" action="{{ url_for('cycles.say', cycle_id=cycle.id) }}">
         {{ say_form.hidden_tag() }}
+        <p class="field">
+          {{ say_form.kind.label }}
+          {{ say_form.kind() }}
+          <span class="meta">{{ say_form.kind.description }}</span>
+        </p>
         <p class="field">
           {{ say_form.message.label }}
           {{ say_form.message(rows=3) }}
@@ -195,11 +205,49 @@
       </form>
     {% else %}
       <p class="note warn">
-        No Act run on this cycle saved a conversation, so there is nothing to continue.
+        No Act run on this cycle saved a conversation and no issue supplied the work, so
+        there is nothing to continue and nothing to run an errand against.
       </p>
     {% endif %}
     {% include "cycles/_turns.html" %}
   </section>
+
+  {% if rejectable %}
+  <section>
+    <h2>Reject this cycle</h2>
+    <p class="note">
+      This cycle delivered, and the pull request is open. If what it delivered is wrong,
+      say so here. The issue returns to the queue, the next cycle starts from the default
+      branch and force pushes with a lease, and both the planning council and the agent read
+      your note before they start. sodbreak closes no pull request. The forced push replaces
+      its content.
+    </p>
+    <p class="note warn">
+      A rejection discards every commit on the branch. If you want no rerun at all, label the
+      issue <code>sb:wait</code> or pause the queue instead.
+    </p>
+    <form method="post" action="{{ url_for('work.reject', issue_key=cycle.work_item_key) }}">
+      {{ reject_form.hidden_tag() }}
+      <input type="hidden" name="cycle_id" value="{{ cycle.id }}">
+      <input type="hidden" name="back" value="cycle">
+      <p class="field">
+        {{ reject_form.note.label }}
+        {{ reject_form.note(rows=4) }}
+        <span class="meta">{{ reject_form.note.description }}</span>
+      </p>
+      {{ reject_form.reject(class="button") }}
+    </form>
+  </section>
+  {% elif cycle.rejected_at %}
+  <section>
+    <h2>Rejected</h2>
+    <p class="note">
+      {{ cycle.rejected_by }} rejected what this cycle delivered on {{ cycle.rejected_at }}.
+      The issue returned to the queue with the branch reset, and the next cycle read the
+      note. See the issue page for the note.
+    </p>
+  </section>
+  {% endif %}
 
   <section>
     <h2>Scorecards</h2>

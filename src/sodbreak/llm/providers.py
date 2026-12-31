@@ -115,6 +115,9 @@ class ProviderArg:
         not how loudly it fails without it. An absent Anthropic key raises a clear error, and
         an absent LiteLLM endpoint misroutes in silence. Both are required, because neither
         one lets a run finish.
+    :ivar accepts: The only values this argument takes. Empty accepts anything. An argument
+        that is an opt-in switch rather than a credential names its one word here, so a
+        typo reads as unset rather than as consent.
     :ivar help: One line for the generated help output.
     """
 
@@ -124,6 +127,7 @@ class ProviderArg:
     default: str | None = None
     secret: bool = False
     required: bool = False
+    accepts: tuple[str, ...] = ()
     help: str = ""
 
     @property
@@ -140,11 +144,13 @@ class ProviderArg:
         """Resolve this argument from a flag value, then the environment, then the default.
 
         :param value: The command line value, when the caller passed one.
-        :returns: The resolved value, or ``None`` when nothing supplies one.
+        :returns: The resolved value, or ``None`` when nothing supplies one or the supplied
+            value is not one this argument accepts.
         """
-        if value:
-            return value
-        return os.environ.get(self.env_var) or self.default
+        resolved = value or os.environ.get(self.env_var) or self.default
+        if resolved and self.accepts and resolved not in self.accepts:
+            return None
+        return resolved
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +174,10 @@ class ProviderSpec:
     :ivar url_key: Which constructor keyword takes the endpoint, such as ``api_base``. An
         empty string means the provider takes no endpoint, which is true of a hosted API.
         ``[providers]`` reads this to know where a configured ``base_url`` belongs.
+    :ivar requires_any: Flags of which at least one has to resolve before the provider
+        counts as configured. ``required`` on an argument says "this one, always". This says
+        "one of these". Bedrock uses it, because a bearer token and the boto3 chain are two
+        ways in and a deployment that has neither has none.
     """
 
     name: str
@@ -179,6 +189,7 @@ class ProviderSpec:
     notes: str = ""
     kind: ProviderKind = ProviderKind.BUILT_IN
     url_key: str = ""
+    requires_any: tuple[str, ...] = ()
 
     @property
     def dest(self) -> str:
@@ -320,15 +331,28 @@ PROVIDERS: dict[str, ProviderSpec] = {
                 flag="--bedrock-token",
                 env_var="AWS_BEARER_TOKEN_BEDROCK",
                 secret=True,
-                help="A bearer token. Leave it unset to sign with the boto3 chain instead.",
+                help="A bearer token. The other way in is --bedrock-credentials chain.",
+            ),
+            ProviderArg(
+                flag="--bedrock-credentials",
+                env_var="SODBREAK_PROVIDERS__BEDROCK__CREDENTIALS",
+                accepts=("chain",),
+                help=(
+                    "Pass chain to sign with the boto3 credential chain on purpose. "
+                    '[providers.bedrock] credentials = "chain" says the same thing.'
+                ),
             ),
         ),
+        requires_any=("--bedrock-token", "--bedrock-credentials"),
         notes=(
-            "With no bearer token this signs with SigV4 through the ordinary boto3 "
-            "credential chain. So AWS_PROFILE and EKS Pod Identity both work with no extra "
-            "configuration, which is why neither argument is required. The provider itself "
-            "does not read AWS_REGION. boto3 does, so the region works either way, and the "
-            "flag passes it as region_name for a one-off run against another region."
+            "Bedrock is off until one of two things names it. A bearer token in "
+            "AWS_BEARER_TOKEN_BEDROCK, or the word chain under [providers.bedrock] or in "
+            "SODBREAK_PROVIDERS__BEDROCK__CREDENTIALS, which signs with SigV4 through the boto3 "
+            "chain, so AWS_PROFILE and EKS Pod Identity both work. The opt-in exists because "
+            "a local stack exports throwaway AWS keys for its own DynamoDB, and the chain "
+            "would otherwise pick those up and report Bedrock as reachable. The provider "
+            "itself does not read AWS_REGION. boto3 does, so the region works either way, "
+            "and the flag passes it as region_name for a one-off run against another region."
         ),
     ),
 }
@@ -418,6 +442,8 @@ def _adjusted_arg(arg: ProviderArg, entry: ProviderSettings, url_key: str) -> Pr
         return replace(arg, default=entry.base_url)
     if entry.api_key_var and arg.secret:
         return replace(arg, env_var=entry.api_key_var)
+    if entry.credentials and arg.accepts and entry.credentials in arg.accepts:
+        return replace(arg, default=entry.credentials)
     return arg
 
 
@@ -452,6 +478,11 @@ def _adjusted_spec(name: str, entry: ProviderSettings, spec: ProviderSpec) -> Pr
                 f"[providers.{name}] sets model = {entry.model!r}, which names the provider "
                 f"{prefix!r} rather than {spec.prefix!r}."
             )
+    if entry.credentials and not any(entry.credentials in arg.accepts for arg in spec.args):
+        raise ValueError(
+            f"[providers.{name}] sets credentials = {entry.credentials!r}, and that backend "
+            "takes no such switch. Only bedrock reads credentials, and it accepts chain."
+        )
 
     return replace(
         spec,
@@ -730,6 +761,12 @@ def check_provider(
             present.append(arg.flag)
         elif arg.required:
             missing.append(f"{arg.flag} (${arg.env_var})")
+    if spec.requires_any and not any(flag in present for flag in spec.requires_any):
+        # None of the alternatives resolved. Name them all, so the message says both ways in.
+        named = " or ".join(
+            f"{arg.flag} (${arg.env_var})" for arg in spec.args if arg.flag in spec.requires_any
+        )
+        missing.append(f"one of {named}")
 
     return ProviderCheck(
         provider=provider,

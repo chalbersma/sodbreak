@@ -25,9 +25,11 @@ from typing import TYPE_CHECKING
 from flask import Blueprint, flash, redirect, render_template, url_for
 from werkzeug.wrappers import Response
 
+from sodbreak.models.auth import Role
 from sodbreak.models.score import MaturityMove
-from sodbreak.web.context import context
 from sodbreak.web.forms import ProposalForm, QueuePauseForm
+from sodbreak.web.scope import scope
+from sodbreak.web.security import actor, requires
 from sodbreak.web.writer import PauseError, ProposalError
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
@@ -48,19 +50,20 @@ RECENT_CYCLES = 5
 #: and nothing about this form needs a target the application does not already know.
 RETURN_PAGES: dict[str, str] = {
     "dashboard": "dashboard.index",
-    "settings": "settings.index",
+    "settings": "project_settings.index",
 }
 
 bp = Blueprint("dashboard", __name__)
 
 
 @bp.route("/")
+@requires(Role.WATCHER)
 def index() -> str:
     """Render the dashboard.
 
     :returns: The page.
     """
-    ctx = context()
+    ctx = scope()
     state = ctx.reader.project()
     return render_template(
         "dashboard.html",
@@ -76,11 +79,15 @@ def index() -> str:
 
 
 @bp.route("/project/proposal", methods=["POST"])
+@requires(Role.OWNER)
 def decide() -> Response:
     """Confirm or refuse the open maturity proposal.
 
     The pressed button names the decision. A post that names neither does nothing, which is
     what a replayed form with no button value should do.
+
+    A maturity change is an owner's decision. It changes what every later cycle scores, so
+    the actor role is not enough.
 
     :returns: A redirect back to the dashboard.
     """
@@ -88,13 +95,13 @@ def decide() -> Response:
     if not form.validate_on_submit():
         flash("that form is stale. Reload the page and decide again.", "error")
         return redirect(url_for("dashboard.index"))
-    writer = context().writer
+    writer = scope().writer
     try:
         if form.confirm.data:
-            state = writer.confirm_proposal()
+            state = writer.confirm_proposal(by=actor())
             flash(f"the project now runs at maturity {state.maturity}.", "ok")
         elif form.reject.data:
-            writer.reject_proposal()
+            writer.reject_proposal(by=actor())
             flash("the maturity stays where it is.", "ok")
     except ProposalError as exc:
         flash(str(exc), "error")
@@ -102,11 +109,13 @@ def decide() -> Response:
 
 
 @bp.route("/project/pause", methods=["POST"])
+@requires(Role.OWNER)
 def pause() -> Response:
     """Hold every new pickup, or let them resume.
 
     The pressed button names the decision, which is what :func:`decide` does for the same
-    reason. A post that names neither does nothing.
+    reason. A post that names neither does nothing. The switch is an owner's, because it
+    holds every actor's work at once.
 
     The flash says the hold is not immediate. A worker tests the switch between polls, so a
     cycle already running finishes first, and a person who presses pause and then watches an
@@ -122,17 +131,17 @@ def pause() -> Response:
     if not form.validate_on_submit():
         flash("that form is stale. Reload the page and decide again.", "error")
         return redirect(back)
-    writer = context().writer
+    writer = scope().writer
     try:
         if form.pause.data:
-            writer.pause_queue(True)
+            writer.pause_queue(True, by=actor())
             flash(
                 "the queue is paused. A cycle already running finishes, and no worker "
                 "claims anything new.",
                 "ok",
             )
         elif form.resume.data:
-            writer.pause_queue(False)
+            writer.pause_queue(False, by=actor())
             flash("the queue is running. A worker claims again on its next poll.", "ok")
     except PauseError as exc:
         flash(str(exc), "error")

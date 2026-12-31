@@ -35,8 +35,11 @@ from sodbreak.cli.common import (
     EXIT_OK,
     EXIT_POLICY,
     EXIT_USAGE,
+    ProjectChoiceError,
     UnreachableRolesError,
     add_global_arguments,
+    cli_actor,
+    project_settings,
     refuse_unreachable_roles,
     settings_from_args,
 )
@@ -47,7 +50,7 @@ from sodbreak.llm.registry import ModelRegistry
 from sodbreak.loop.engine import CycleEngine
 from sodbreak.loop.stages import scorecard_from, scoring_cycle_id
 from sodbreak.models.council import Verdict
-from sodbreak.models.cycle import Cycle, Stage, StageRecord
+from sodbreak.models.cycle import AskKind, Cycle, Stage, StageRecord
 from sodbreak.models.score import ComplianceStatus
 from sodbreak.models.work import WorkItem
 from sodbreak.sarif import sarif_log
@@ -76,7 +79,7 @@ __all__ = [
 ]
 
 #: The actions the command accepts.
-ACTIONS = ("run", "show", "report", "say")
+ACTIONS = ("run", "show", "report", "say", "ask")
 
 #: The output formats the command accepts. ``table`` is a spelling of ``text``.
 FORMATS = ("text", "table", "json", "sarif")
@@ -235,7 +238,20 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "table, which does call a provider and does cost money."
         ),
     )
-    say_group = parser.add_argument_group("say options", "Flags the say action reads.")
+    say_group = parser.add_argument_group(
+        "say and ask options", "Flags the say and ask actions read."
+    )
+    say_group.add_argument(
+        "--kind",
+        default="turn",
+        choices=[kind.value for kind in AskKind],
+        help=(
+            "ask only. What to ask the cycle for. turn runs another Act turn. pr finishes "
+            "the work and delivers a pull request. report, tickets, and ops run an errand "
+            "over the cycle's issue, narrowed to the message. rebase moves the branch onto "
+            "the default branch. The worker runs it on its next poll."
+        ),
+    )
     say_group.add_argument(
         "--message",
         default="",
@@ -291,24 +307,33 @@ def run(args: argparse.Namespace) -> int:
     :returns: A process exit code. 2 means a bad argument or a missing cycle. 3 means a
         policy refusal, such as a failing target under ``--strict``.
     """
-    if args.action in ("show", "report", "say") and not args.cycle:
+    if args.action in ("show", "report", "say", "ask") and not args.cycle:
         print(f"{args.action} needs --cycle with a cycle id.", file=sys.stderr)
         return EXIT_USAGE
-    if args.action == "say" and not args.message.strip():
-        print("say needs --message with what to tell the run.", file=sys.stderr)
+    if args.action in ("say", "ask") and not args.message.strip():
+        print(f"{args.action} needs --message with what to tell the run.", file=sys.stderr)
         return EXIT_USAGE
     if args.output_format == "sarif" and args.action != "report":
         print("--format sarif belongs to the report action.", file=sys.stderr)
         return EXIT_USAGE
 
     settings = settings_from_args(args)
-    if args.action == "show":
-        return _show(args, settings)
-    if args.action == "report":
-        return _report(args, settings)
-    if args.action == "say":
-        return _say(args, settings)
-    return _run_one(args, settings)
+    try:
+        if args.action == "show":
+            return _show(args, settings)
+        if args.action == "report":
+            return _report(args, settings)
+        if args.action == "say":
+            return _say(args, settings)
+        if args.action == "ask":
+            return _ask(args, settings)
+        return _run_one(args, settings)
+    except ProjectChoiceError as exc:
+        # Every action opens the store and then asks the catalog which project it acts
+        # on. The catalog is the truth once a project exists in it, so a command that ran
+        # against the TOML alone would run against a project an owner may have changed.
+        print(f"project error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
 
 
 # --- run ---------------------------------------------------------------------------------
@@ -329,6 +354,7 @@ def _run_one(args: argparse.Namespace, settings: Settings) -> int:
 
     test_models = args.models == TEST_MODELS
     records, blobs = _stores(args, settings)
+    settings = project_settings(args, settings, records)
     try:
         engine = _engine(args, settings, targets, records, blobs, test_models=test_models)
     except (ForgeError, GitError, JiraError, UnreachableRolesError) as exc:
@@ -614,6 +640,7 @@ def _say(args: argparse.Namespace, settings: Settings) -> int:
 
     test_models = args.models == TEST_MODELS
     records, blobs = record_store(settings), blob_store(settings)
+    settings = project_settings(args, settings, records)
     try:
         engine = _engine(args, settings, targets, records, blobs, test_models=test_models)
     except (ForgeError, GitError, JiraError, UnreachableRolesError) as exc:
@@ -643,6 +670,39 @@ def _say(args: argparse.Namespace, settings: Settings) -> int:
     return EXIT_OK
 
 
+# --- ask ---------------------------------------------------------------------------------
+
+
+def _ask(args: argparse.Namespace, settings: Settings) -> int:
+    """Queue one ask on a stored cycle, for the worker to run.
+
+    ``say`` runs a turn in this process. ``ask`` writes the same record the web form writes
+    and leaves the run to the worker, which is the only process that can run an errand or a
+    rebase, because it holds the Jira client and the mirror. The command prints the ask id,
+    and the cycle page shows what came of it.
+
+    :param args: The parsed arguments.
+    :param settings: The resolved settings.
+    :returns: A process exit code. 2 means no such cycle, or an ask already waits.
+    """
+    from sodbreak.loop.continuations import ContinuationError
+    from sodbreak.web.writer import StoreWriter
+
+    records = record_store(settings)
+    settings = project_settings(args, settings, records)
+    writer = StoreWriter(records=records, project_id=settings.project.id)
+    if _load(records, args.cycle, settings.project.id) is None:
+        print(f"no cycle {args.cycle!r} in the store.", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        ask = writer.say(args.cycle, args.message, by=cli_actor(), kind=AskKind(args.kind))
+    except ContinuationError as exc:
+        print(f"ask error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    print(f"{ask.kind} ask {ask.id} is queued on {ask.cycle_id}. The worker takes it next poll.")
+    return EXIT_OK
+
+
 # --- show --------------------------------------------------------------------------------
 
 
@@ -654,7 +714,8 @@ def _show(args: argparse.Namespace, settings: Settings) -> int:
     :returns: A process exit code.
     """
     records = record_store(settings)
-    cycle = _load(records, args.cycle)
+    settings = project_settings(args, settings, records)
+    cycle = _load(records, args.cycle, settings.project.id)
     if cycle is None:
         print(f"no cycle {args.cycle!r} in the store.", file=sys.stderr)
         return EXIT_USAGE
@@ -675,22 +736,26 @@ def _show(args: argparse.Namespace, settings: Settings) -> int:
     return EXIT_OK
 
 
-def _load(records: RecordStore, cycle_id: str) -> Cycle | None:
+def _load(records: RecordStore, cycle_id: str, project_id: str) -> Cycle | None:
     """Read one cycle and its stage records.
 
     This repeats what :meth:`~sodbreak.loop.engine.CycleEngine.load_cycle` does, because
     ``show`` needs no engine and building one would need the target library and a model
-    table it never reads.
+    table it never reads. A cycle of another project reads as absent, as it does on every
+    page, so one command cannot print work its project does not own.
 
     :param records: The record store.
     :param cycle_id: The cycle id.
-    :returns: The cycle, or None when the store holds none.
+    :param project_id: The project the command acts on.
+    :returns: The cycle, or None when the store holds none for this project.
     """
     pk, sk = cycle_key(cycle_id)
     found = records.get(pk, sk)
     if found is None:
         return None
     cycle = Cycle.model_validate(found.data)
+    if cycle.project_id != project_id:
+        return None
     cycle.stages = [
         StageRecord.model_validate(record.data)
         for record in records.query(pk, sk_prefix=stage_prefix())
@@ -709,7 +774,8 @@ def _report(args: argparse.Namespace, settings: Settings) -> int:
     :returns: A process exit code. 3 means ``--strict`` found a blocking failure.
     """
     records = record_store(settings)
-    cycle = _load(records, args.cycle)
+    settings = project_settings(args, settings, records)
+    cycle = _load(records, args.cycle, settings.project.id)
     if cycle is None:
         print(f"no cycle {args.cycle!r} in the store.", file=sys.stderr)
         return EXIT_USAGE

@@ -110,6 +110,56 @@ score request
 forge
 : GitHub or Bitbucket.
 
+user
+: A person or a service principal the platform knows. A person's id is the lower cased email
+  the OIDC provider reported. A service principal's id starts with `svc:`.
+
+principal
+: Who a request is, once the gate resolved it: the user, how they authenticated, and the role
+  they hold in every enabled project.
+
+role
+: What a user may do inside one project. `watcher` reads, `actor` runs things, `owner`
+  configures the project. A platform admin holds every role everywhere.
+
+ACL
+: The map from user id to role that one project record carries.
+
+session
+: What a login opens and a logout closes. A page authenticates by its cookie alone.
+
+API token
+: A JWT sodbreak minted for one user, or one an accepted external issuer signed. An API path
+  authenticates by its bearer header alone.
+
+issuer
+: An OIDC provider. `auth.issuer` is the one people log in through. `[auth.issuers]` names
+  the external ones whose tokens the API accepts.
+
+project
+: One Jira queue, one repository, one maturity rule, and one set of members and overrides.
+  One deployment serves several, and one worker polls them all.
+
+project secret
+: An encrypted value one project owns. An owner sets it, nobody reads it back, and a run
+  reads it in place of the global credential or inside the Act sandbox.
+
+target override
+: A target a project supplies or replaces, as markdown with frontmatter, laid over the
+  shipped library for that project alone.
+
+ask
+: What a person asked one cycle for. A `turn`, a `pr`, a `report`, `tickets`, `ops`, or a
+  `rebase`. The worker runs it on its next poll.
+
+rejection
+: A person sent a delivered cycle back with a note. The issue returns to the queue, the
+  branch resets onto the default branch, and the next cycle reads the note.
+
+rebase
+: An ask that moves a finished work branch onto the default branch, resolves what conflicts
+  with a model, and pushes with a lease.
+
 ## The `sb:` labels
 
 Every label below goes on a Jira issue, and the Jira board stays the control surface. A

@@ -272,6 +272,7 @@ class Assessor:
             rotation=self.rotation,
             usage_limits=self.usage_limits,
             concurrency=self.concurrency,
+            project_id=self.project_id,
         )
         outcome = await session.run()
         return self._store_outcome(outcome, pack)

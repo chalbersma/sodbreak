@@ -72,7 +72,7 @@ from sodbreak.storage.keys import (
 )
 from sodbreak.storage.memory import MemoryRecordStore
 from sodbreak.targets.registry import TargetRegistry
-from sodbreak.worker import Worker, WorkerReport, WorkerStop
+from sodbreak.worker import ProjectWorker, WorkerReport, WorkerStop
 from sodbreak.worker import runner as runner_module
 from sodbreak.worker.runner import (
     MAX_PULSE_SECONDS,
@@ -279,7 +279,7 @@ def ask_score(
     :param by: Who asked.
     :returns: The queued request.
     """
-    return ScoreRequestQueue(records=records).ask(target_id, by=by)
+    return ScoreRequestQueue(records=records, project_id="sodbreak").ask(target_id, by=by)
 
 
 def stored_score(records: MemoryRecordStore, target_id: str = EVERY_TARGET) -> ScoreRequest:
@@ -289,7 +289,7 @@ def stored_score(records: MemoryRecordStore, target_id: str = EVERY_TARGET) -> S
     :param target_id: The target the request names.
     :returns: The stored request.
     """
-    found = ScoreRequestQueue(records=records).get(target_id)
+    found = ScoreRequestQueue(records=records, project_id="sodbreak").get(target_id)
     assert found is not None
     return found
 
@@ -383,13 +383,13 @@ def refuse_query(*_args: Any, **_kwargs: Any) -> None:
 def use_assessor(monkeypatch: pytest.MonkeyPatch, assessor: FakeAssessor) -> None:
     """Make every worker build the fake assessor rather than a real one.
 
-    The patch lands on the class rather than the instance, because :class:`Worker` is a
+    The patch lands on the class rather than the instance, because :class:`ProjectWorker` is a
     slots dataclass and holds no room for a new attribute.
 
     :param monkeypatch: The pytest patcher.
     :param assessor: The fake to hand back.
     """
-    monkeypatch.setattr(Worker, "_assessor", lambda _self: assessor)
+    monkeypatch.setattr(ProjectWorker, "_assessor", lambda _self: assessor)
 
 
 class FakeQueue:
@@ -410,7 +410,7 @@ class FakeQueue:
         """
         self.owner = "box-123"
         self.records = records if records is not None else MemoryRecordStore()
-        # The real queue holds a Jira client, and `Worker.from_settings` reads it to build
+        # The real queue holds a Jira client, and `ProjectWorker.from_settings` reads it to build
         # the summary channel. None builds a channel that stores a week and posts nothing.
         self.client = None
         self.items: list[WorkItem | BaseException | None] = list(items or [])
@@ -680,7 +680,7 @@ def make_worker(
     queue: FakeQueue,
     engine: FakeEngine,
     **overrides: Any,
-) -> Worker:
+) -> ProjectWorker:
     """Build a worker over the two fakes.
 
     :param queue: The fake queue.
@@ -696,7 +696,7 @@ def make_worker(
         "backoff_seconds": (0.0, 0.0, 0.0, 0.0),
     }
     options.update(overrides)
-    return Worker(queue=queue, engine=engine, **options)  # type: ignore[arg-type]
+    return ProjectWorker(queue=queue, engine=engine, **options)  # type: ignore[arg-type]
 
 
 @pytest.fixture
@@ -807,7 +807,7 @@ class TestRunningOneItem:
 class TestAnErrandItem:
     """A claimed issue carrying a kind label runs an errand rather than a cycle.
 
-    :meth:`~sodbreak.worker.runner.Worker.run_item` is the one branch, so these ask what the
+    :meth:`~sodbreak.worker.runner.ProjectWorker.run_item` is the one branch, so these ask what the
     branch decides and nothing about what an errand does inside. Five properties carry the
     weight. An ops or planning item reaches the runner and never the engine. A cycle item
     still reaches the engine. A worker that runs no errand fails a labelled item rather than
@@ -823,11 +823,11 @@ class TestAnErrandItem:
         errand: FakeErrand,
         monkeypatch: pytest.MonkeyPatch,
         **overrides: Any,
-    ) -> Worker:
+    ) -> ProjectWorker:
         """Build a worker whose errand factory answers with one fake runner.
 
         The factory is patched rather than the method, so the ``errands is None`` refusal in
-        :meth:`~sodbreak.worker.runner.Worker._errand_for` stays under test.
+        :meth:`~sodbreak.worker.runner.ProjectWorker._errand_for` stays under test.
 
         :param queue: The fake queue.
         :param engine: The fake engine.
@@ -1047,10 +1047,21 @@ class TestTheWeeklySummary:
         await make_worker(queue, engine, summary=channel, dry_run=True).run_item(make_item())
         assert channel.weeks("SOD-1") == []
 
-    async def test_a_failed_cycle_writes_nothing(self) -> None:
-        """The comment reports delivered work, and a failed cycle delivered none."""
+    async def test_a_failed_cycle_writes_a_failed_row_rather_than_a_cycle(self) -> None:
+        """The week says the cycle failed, and the header counts no delivered cycle for it."""
+        from sodbreak.models.work import NoteKind
+
         queue, engine, channel = self.build(status=CycleStatus.FAILED)
         await make_worker(queue, engine, summary=channel).run_item(make_item())
+        weeks = channel.weeks("SOD-1")
+        assert len(weeks) == 1
+        assert [note.kind for note in weeks[0].notes] == [NoteKind.FAILED]
+        assert weeks[0].cycle_notes() == []
+        assert weeks[0].notes[0].headline == "Add the missing logger"
+
+    async def test_a_failed_dry_run_writes_nothing(self) -> None:
+        queue, engine, channel = self.build(status=CycleStatus.FAILED)
+        await make_worker(queue, engine, summary=channel, dry_run=True).run_item(make_item())
         assert channel.weeks("SOD-1") == []
 
     async def test_a_blocked_cycle_writes_nothing(self) -> None:
@@ -1272,7 +1283,7 @@ class TestARequestedTurn:
         queue, engine, records = self.build()
         with caplog.at_level("INFO"):
             await make_worker(queue, engine).run_turn(ask_turn(records))
-        assert "ran a turn for web" in caplog.text
+        assert "ran a turn ask for web" in caplog.text
 
     async def test_a_deleted_ask_does_not_stop_the_worker(
         self, caplog: pytest.LogCaptureFixture
@@ -2292,14 +2303,14 @@ class TestTheAssessorOneScoreRuns:
     """A requested score belongs to no cycle, so it builds its own assessor."""
 
     @staticmethod
-    def build(settings: Settings, root: Path) -> Worker:
+    def build(settings: Settings, root: Path) -> ProjectWorker:
         """Build a worker over a real engine.
 
         :param settings: The resolved settings.
         :param root: The tree the assessor would read.
         :returns: The worker.
         """
-        return Worker.from_settings(
+        return ProjectWorker.from_settings(
             settings,
             queue=FakeQueue(),  # type: ignore[arg-type]
             registry=ModelRegistry(test_models={}),
@@ -2333,7 +2344,7 @@ class TestBuildingFromSettings:
         settings.worker.poll_seconds = 12.0
         settings.jira.lease_seconds = 600
         settings.worker.heartbeat_fraction = 0.25
-        worker = Worker.from_settings(
+        worker = ProjectWorker.from_settings(
             settings,
             queue=FakeQueue(),  # type: ignore[arg-type]
             registry=ModelRegistry(test_models={}),
@@ -2350,7 +2361,7 @@ class TestBuildingFromSettings:
     ) -> None:
         """A tuple rather than the list, because nothing in the loop may edit the schedule."""
         settings.worker.jira_backoff_seconds = [1.0, 2.0]
-        worker = Worker.from_settings(
+        worker = ProjectWorker.from_settings(
             settings,
             queue=FakeQueue(),  # type: ignore[arg-type]
             registry=ModelRegistry(test_models={}),
@@ -2363,7 +2374,7 @@ class TestBuildingFromSettings:
         self, settings: Settings, tmp_path: Path
     ) -> None:
         targets = TargetRegistry([])
-        worker = Worker.from_settings(
+        worker = ProjectWorker.from_settings(
             settings,
             queue=FakeQueue(),  # type: ignore[arg-type]
             registry=ModelRegistry(test_models={}),
@@ -2379,7 +2390,7 @@ class TestBuildingFromSettings:
         """The queue already holds the store and the client, so no caller passes either one."""
         queue = FakeQueue()
         settings.jira.summary_timezone = "Europe/Berlin"
-        worker = Worker.from_settings(
+        worker = ProjectWorker.from_settings(
             settings,
             queue=queue,  # type: ignore[arg-type]
             registry=ModelRegistry(test_models={}),
@@ -2395,7 +2406,7 @@ class TestBuildingFromSettings:
     ) -> None:
         """``jira.comment_summary = false`` is the off switch, and it rides on the channel."""
         settings.jira.comment_summary = False
-        worker = Worker.from_settings(
+        worker = ProjectWorker.from_settings(
             settings,
             queue=FakeQueue(),  # type: ignore[arg-type]
             registry=ModelRegistry(test_models={}),
@@ -2411,7 +2422,7 @@ class TestBuildingFromSettings:
         """The groom files an issue and then waives its start delay, so it holds the queue."""
         queue = FakeQueue()
         targets = TargetRegistry([])
-        worker = Worker.from_settings(
+        worker = ProjectWorker.from_settings(
             settings,
             queue=queue,  # type: ignore[arg-type]
             registry=ModelRegistry(test_models={}),
@@ -2422,3 +2433,375 @@ class TestBuildingFromSettings:
         assert worker.groom.queue is queue
         assert worker.groom.records is queue.records
         assert worker.groom.targets is targets
+
+
+class TestTheAskKinds:
+    """The worker dispatches on what a person asked for."""
+
+    @staticmethod
+    def build(**overrides: Any) -> tuple[FakeQueue, FakeEngine, MemoryRecordStore]:
+        records = MemoryRecordStore()
+        options: dict[str, Any] = {
+            "records": records,
+            "cycles": {"cy-1": make_cycle()},
+            "turns": [make_turn()],
+        }
+        options.update(overrides)
+        return FakeQueue(), FakeEngine(**options), records
+
+    @staticmethod
+    def ask(records: MemoryRecordStore, kind: Any, message: str = "do the thing") -> Continuation:
+        from sodbreak.models.cycle import AskKind
+
+        pk, sk = cycle_key("cy-1")
+        records.put(Record(pk=pk, sk=sk, kind=RecordKind.CYCLE, data={}))
+        return ContinuationQueue(records=records).ask("cy-1", message, kind=AskKind(kind))
+
+    @staticmethod
+    def stored(records: MemoryRecordStore) -> Continuation:
+        return ContinuationQueue(records=records).for_cycle("cy-1")[0]
+
+    async def test_a_pr_ask_wraps_the_message(self) -> None:
+        queue, engine, records = self.build()
+        await make_worker(queue, engine).run_turn(self.ask(records, "pr", "finish it"))
+        instruction = engine.said[0]["instruction"]
+        assert "finish it" in instruction
+        assert "pull request" in instruction
+
+    async def test_a_pr_ask_fails_without_a_pull_request(self) -> None:
+        queue, engine, records = self.build()
+        await make_worker(queue, engine).run_turn(self.ask(records, "pr"))
+        found = self.stored(records)
+        assert found.status is ContinuationStatus.FAILED
+        assert found.error is not None
+        assert "no pull request" in found.error
+
+    async def test_a_pr_ask_succeeds_with_one(self) -> None:
+        turn = make_turn()
+        turn.cycle.pull_request_url = "https://example.invalid/pr/1"
+        queue, engine, records = self.build(turns=[turn])
+        await make_worker(queue, engine).run_turn(self.ask(records, "pr"))
+        assert self.stored(records).status is ContinuationStatus.DONE
+
+    @staticmethod
+    def rebase_fake(monkeypatch: pytest.MonkeyPatch, result: Any) -> list[tuple[Any, Any]]:
+        """Replace the rebase run with one that answers a canned result.
+
+        :param monkeypatch: The pytest patcher.
+        :param result: What the run returns.
+        :returns: The ``(cycle, item)`` pairs the run was asked for.
+        """
+        calls: list[tuple[Any, Any]] = []
+
+        class FakeRun:
+            async def run(self, cycle: Any, item: Any) -> Any:
+                calls.append((cycle, item))
+                return result
+
+        monkeypatch.setattr(ProjectWorker, "rebase_run", lambda _self: FakeRun())
+        return calls
+
+    async def test_a_rebase_ask_runs_the_rebase_and_records_the_summary(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from sodbreak.loop.rebase import RebaseResult
+
+        calls = self.rebase_fake(monkeypatch, RebaseResult(run_id="r-1", rebased=True, pushed=True))
+        queue, engine, records = self.build()
+        queue.held["SOD-1"] = make_item()
+        await make_worker(queue, engine).run_turn(self.ask(records, "rebase"))
+        found = self.stored(records)
+        assert found.status is ContinuationStatus.DONE
+        assert found.result_text == "rebased with no conflict, and pushed"
+        assert calls[0][1] is queue.held["SOD-1"]
+        assert engine.said == []
+
+    async def test_an_abandoned_rebase_records_the_reason(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from sodbreak.loop.rebase import RebaseResult
+
+        self.rebase_fake(monkeypatch, RebaseResult(run_id="r-1", error="markers remain"))
+        queue, engine, records = self.build()
+        await make_worker(queue, engine).run_turn(self.ask(records, "rebase"))
+        found = self.stored(records)
+        assert found.status is ContinuationStatus.FAILED
+        assert found.error == "markers remain"
+
+    async def test_a_rebase_that_raises_does_not_stop_the_worker(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Exploding:
+            async def run(self, cycle: Any, item: Any) -> Any:
+                raise RuntimeError("the mirror is gone")
+
+        monkeypatch.setattr(ProjectWorker, "rebase_run", lambda _self: Exploding())
+        queue, engine, records = self.build()
+        worker = make_worker(queue, engine)
+        await worker.run_turn(self.ask(records, "rebase"))
+        assert "RuntimeError" in (self.stored(records).error or "")
+        assert worker.state is WorkerState.IDLE
+
+    def test_the_real_run_asks_the_rebaser_model(self) -> None:
+        from sodbreak.act.rebase import ConflictResolver
+
+        queue, engine, _ = self.build()
+        run = make_worker(queue, engine, dry_run=True).rebase_run()
+        assert isinstance(run.resolver, ConflictResolver)
+        assert run.dry_run is True
+        assert run.engine is engine
+
+    @pytest.fixture
+    def runners(self, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+        """Replace both errand runners with fakes that record what they were asked.
+
+        :param monkeypatch: The pytest patcher.
+        :returns: The calls, keyed by runner name, and the answer under ``answer``.
+        """
+        calls: dict[str, Any] = {
+            "ops": [],
+            "planning": [],
+            "answer": make_errand(report_key="reports/SOD-1/run.md", filed=["SOD-9"]),
+        }
+
+        class FakeOps:
+            def __init__(self, context: Any) -> None:
+                self.context = context
+
+            async def run(self, item: WorkItem, *, instruction: str = "") -> ErrandResult:
+                calls["ops"].append((item.key, instruction))
+                return calls["answer"]
+
+        class FakePlanning:
+            def __init__(self, context: Any, kind: WorkKind = WorkKind.REPORT) -> None:
+                self.context = context
+                self.kind = kind
+
+            async def run(self, item: WorkItem, *, instruction: str = "") -> ErrandResult:
+                calls["planning"].append((item.key, instruction, self.kind))
+                return calls["answer"]
+
+        monkeypatch.setattr(runner_module, "OpsRun", FakeOps)
+        monkeypatch.setattr(runner_module, "PlanningRun", FakePlanning)
+        return calls
+
+    async def test_an_ops_ask_runs_the_ops_errand_with_the_message(
+        self, runners: dict[str, Any]
+    ) -> None:
+        queue, engine, records = self.build()
+        queue.held["SOD-1"] = make_item()
+        worker = make_worker(queue, engine, errands=ERRAND_CONTEXT)
+        await worker.run_turn(self.ask(records, "ops", "check the queue"))
+        assert runners["ops"] == [("SOD-1", "check the queue")]
+        assert engine.said == []
+
+    async def test_a_report_and_a_tickets_ask_pick_the_planning_kind(
+        self, runners: dict[str, Any]
+    ) -> None:
+        queue, engine, records = self.build()
+        queue.held["SOD-1"] = make_item()
+        worker = make_worker(queue, engine, errands=ERRAND_CONTEXT)
+        await worker.run_turn(self.ask(records, "report", "write it up"))
+        await worker.run_turn(self.ask(records, "tickets", "file them"))
+        kinds = [call[2] for call in runners["planning"]]
+        assert kinds == [WorkKind.REPORT, WorkKind.TICKET]
+
+    async def test_what_the_errand_delivered_lands_on_the_ask(
+        self, runners: dict[str, Any]
+    ) -> None:
+        queue, engine, records = self.build()
+        queue.held["SOD-1"] = make_item()
+        worker = make_worker(queue, engine, errands=ERRAND_CONTEXT)
+        await worker.run_turn(self.ask(records, "report"))
+        found = self.stored(records)
+        assert found.status is ContinuationStatus.DONE
+        assert found.result_key == "reports/SOD-1/run.md"
+        assert found.filed_issue_keys == ["SOD-9"]
+        assert found.result_text == "read the queue page and reported what it holds"
+
+    async def test_a_failed_errand_records_its_error(self, runners: dict[str, Any]) -> None:
+        runners["answer"] = make_errand(error="the model refused")
+        queue, engine, records = self.build()
+        queue.held["SOD-1"] = make_item()
+        worker = make_worker(queue, engine, errands=ERRAND_CONTEXT)
+        await worker.run_turn(self.ask(records, "ops"))
+        found = self.stored(records)
+        assert found.status is ContinuationStatus.FAILED
+        assert found.error == "the model refused"
+
+    async def test_a_worker_with_no_errand_context_refuses(self) -> None:
+        queue, engine, records = self.build()
+        queue.held["SOD-1"] = make_item()
+        await make_worker(queue, engine, errands=None).run_turn(self.ask(records, "ops"))
+        assert "runs no errand" in (self.stored(records).error or "")
+
+    async def test_a_cycle_with_no_stored_issue_refuses(self, runners: dict[str, Any]) -> None:
+        queue, engine, records = self.build()
+        await make_worker(queue, engine, errands=ERRAND_CONTEXT).run_turn(
+            self.ask(records, "report")
+        )
+        assert "no stored issue" in (self.stored(records).error or "")
+        assert runners["planning"] == []
+
+    async def test_an_errand_that_raises_does_not_stop_the_worker(
+        self, runners: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Exploding:
+            def __init__(self, context: Any) -> None:
+                pass
+
+            async def run(self, item: WorkItem, *, instruction: str = "") -> ErrandResult:
+                raise RuntimeError("the sandbox is gone")
+
+        monkeypatch.setattr(runner_module, "OpsRun", Exploding)
+        queue, engine, records = self.build()
+        queue.held["SOD-1"] = make_item()
+        worker = make_worker(queue, engine, errands=ERRAND_CONTEXT)
+        await worker.run_turn(self.ask(records, "ops"))
+        assert "RuntimeError" in (self.stored(records).error or "")
+        assert worker.state is WorkerState.IDLE
+
+
+class TestTheSummaryRows:
+    """The worker adds the other rows of the weekly comment beside the delivered cycles."""
+
+    @staticmethod
+    def build(**overrides: Any) -> tuple[FakeQueue, FakeEngine, SummaryChannel, MemoryRecordStore]:
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        options: dict[str, Any] = {
+            "records": records,
+            "cycles": {"cy-1": make_cycle()},
+            "turns": [make_turn()],
+        }
+        options.update(overrides)
+        return queue, FakeEngine(**options), SummaryChannel(records=records), records
+
+    async def test_a_rejection_lands_when_the_rerun_starts(self) -> None:
+        """The web process holds no Jira client, so the worker writes the row."""
+        from sodbreak.loop.rejections import rejection_record
+        from sodbreak.models.project import Rejection
+        from sodbreak.models.work import NoteKind
+
+        queue, engine, channel, records = self.build()
+        records.put(
+            rejection_record(
+                Rejection(
+                    issue_key="SOD-1",
+                    cycle_id="cy-0",
+                    note="wrong file\nmore",
+                    by="you@example.com",
+                    at=dt.datetime(2026, 12, 30, 12, 0, tzinfo=dt.UTC),
+                )
+            )
+        )
+        item = make_item().model_copy(update={"discard_commits": True})
+        await make_worker(queue, engine, summary=channel).run_item(item)
+        kinds = [note.kind for week in channel.weeks("SOD-1") for note in week.notes]
+        assert NoteKind.REJECTED in kinds
+        rejected = next(
+            note
+            for week in channel.weeks("SOD-1")
+            for note in week.notes
+            if note.kind is NoteKind.REJECTED
+        )
+        assert rejected.author == "you@example.com"
+        assert rejected.reason == "wrong file"
+        assert rejected.cycle_id == "cy-0"
+
+    async def test_an_item_with_no_discard_reads_no_rejection(self) -> None:
+        from sodbreak.loop.rejections import rejection_record
+        from sodbreak.models.project import Rejection
+        from sodbreak.models.work import NoteKind
+
+        queue, engine, channel, records = self.build()
+        records.put(
+            rejection_record(
+                Rejection(
+                    issue_key="SOD-1",
+                    cycle_id="cy-0",
+                    note="x",
+                    by="a@b.c",
+                    at=dt.datetime(2026, 12, 30, 12, 0, tzinfo=dt.UTC),
+                )
+            )
+        )
+        await make_worker(queue, engine, summary=channel).run_item(make_item())
+        kinds = [note.kind for week in channel.weeks("SOD-1") for note in week.notes]
+        assert NoteKind.REJECTED not in kinds
+
+    async def test_a_turn_adds_an_ask_row_with_one_bar(self) -> None:
+        from sodbreak.models.work import NoteKind
+
+        queue, engine, channel, records = self.build()
+        ask = ask_turn(records, message="fix the lint error\nand the test")
+        await make_worker(queue, engine, summary=channel).run_turn(ask)
+        notes = [note for week in channel.weeks("SOD-1") for note in week.notes]
+        assert [note.kind for note in notes] == [NoteKind.ASK]
+        assert notes[0].ask_kind == "turn"
+        assert notes[0].headline == "fix the lint error"
+        assert notes[0].author == "web"
+        assert len(notes[0].stage_bars) == 1
+        assert notes[0].stage_bars[0].stage == "ask-turn"
+
+    async def test_a_failed_turn_records_its_reason_on_the_row(self) -> None:
+        queue, engine, channel, records = self.build(
+            turns=[make_turn(status=StageStatus.FAILED, error="the agent gave up")]
+        )
+        await make_worker(queue, engine, summary=channel).run_turn(ask_turn(records))
+        notes = [note for week in channel.weeks("SOD-1") for note in week.notes]
+        assert notes[0].reason == "the agent gave up"
+
+    async def test_a_turn_on_a_cycle_with_no_issue_adds_no_row(self) -> None:
+        cycle = make_cycle().model_copy(update={"work_item_key": None})
+        queue, engine, channel, records = self.build(cycles={"cy-1": cycle})
+        await make_worker(queue, engine, summary=channel).run_turn(ask_turn(records))
+        assert channel.weeks("SOD-1") == []
+
+    async def test_a_rebase_adds_its_rows(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sodbreak.forges.workspace import Commit
+        from sodbreak.loop.rebase import RebaseResult
+        from sodbreak.models.cycle import AskKind
+        from sodbreak.models.work import NoteKind
+
+        result = RebaseResult(
+            run_id="r-1",
+            rebased=True,
+            pushed=True,
+            foreign=[Commit(sha="a" * 40, author="A Person", subject="fix: by hand")],
+        )
+
+        class FakeRun:
+            async def run(self, cycle: Any, item: Any) -> Any:
+                return result
+
+        monkeypatch.setattr(ProjectWorker, "rebase_run", lambda _self: FakeRun())
+        queue, engine, channel, records = self.build()
+        pk, sk = cycle_key("cy-1")
+        records.put(Record(pk=pk, sk=sk, kind=RecordKind.CYCLE, data={}))
+        ask = ContinuationQueue(records=records).ask("cy-1", "rebase it", kind=AskKind.REBASE)
+        await make_worker(queue, engine, summary=channel).run_turn(ask)
+        notes = [note for week in channel.weeks("SOD-1") for note in week.notes]
+        assert [note.kind for note in notes] == [NoteKind.REBASE, NoteKind.FOREIGN_COMMIT]
+        assert notes[1].sha == "a" * 40
+        assert notes[1].author == "A Person"
+
+    async def test_a_channel_that_raises_does_not_fail_the_turn(self) -> None:
+        class Refusing(SummaryChannel):
+            def note(self, issue_key: str, note: Any) -> Any:
+                raise RuntimeError("jira refused")
+
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        engine = FakeEngine(records=records, cycles={"cy-1": make_cycle()}, turns=[make_turn()])
+        channel = Refusing(records=records)
+        worker = make_worker(queue, engine, summary=channel)
+        result = await worker.run_turn(ask_turn(records))
+        assert result is not None
+
+    def test_the_headline_is_the_first_line_cut_short(self) -> None:
+        assert runner_module._headline("first\nsecond") == "first"
+        assert runner_module._headline("   ") == "an ask"
+        long = "x" * 200
+        assert len(runner_module._headline(long)) == runner_module.HEADLINE_CHARS
+        assert runner_module._headline(long).endswith("…")

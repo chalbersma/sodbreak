@@ -60,9 +60,12 @@ from typing import TYPE_CHECKING
 
 from sodbreak.jira.queue import work_record
 from sodbreak.logging import get_logger
-from sodbreak.loop.continuations import ContinuationQueue
+from sodbreak.loop.continuations import MAX_MESSAGE, ContinuationQueue
 from sodbreak.loop.engine import apply_proposal, project_record
+from sodbreak.loop.rejections import rejection_record
 from sodbreak.loop.scoring_requests import ScoreRequestQueue
+from sodbreak.models.cycle import AskKind, Cycle, CycleStatus
+from sodbreak.models.project import Rejection
 from sodbreak.models.score import (
     MAX_MATURITY,
     MIN_MATURITY,
@@ -70,7 +73,7 @@ from sodbreak.models.score import (
     ProjectState,
 )
 from sodbreak.models.work import WAIT_LABEL, TicketState, WorkItem, WorkItemStatus
-from sodbreak.storage.keys import EVERY_TARGET, project_key, work_key
+from sodbreak.storage.keys import EVERY_TARGET, cycle_key, project_key, work_key
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.jira.groom import GroomChannel
@@ -86,6 +89,7 @@ __all__ = [
     "MaturityError",
     "PauseError",
     "ProposalError",
+    "RejectError",
     "RequeueError",
     "ScoreError",
     "StartNowError",
@@ -142,6 +146,14 @@ class ProposalError(Exception):
     """A maturity decision cannot apply.
 
     The message says why in one sentence, because a form shows it to a person.
+    """
+
+
+class RejectError(Exception):
+    """A rejection cannot be recorded.
+
+    The item is not done, the cycle is not its latest, the cycle is already rejected, or
+    another writer won the race. The message says which, because a form shows it.
     """
 
 
@@ -206,13 +218,15 @@ class StoreWriter:
     """Write the project decision a person makes.
 
     :ivar records: The record store.
-    :ivar project_id: Which project the decision applies to.
+    :ivar project_id: Which project the decision applies to. It is required rather than
+        defaulted, so a writer bound to no project fails at construction rather than writing
+        into another project's records.
     :ivar groom: The framework issue channel, or ``None`` to request no issue. The channel
         this process holds carries no queue, so it writes a record and reaches no board.
     """
 
     records: RecordStore
-    project_id: str = "sodbreak"
+    project_id: str
     groom: GroomChannel | None = None
 
     def confirm_proposal(self, *, by: str = "web") -> ProjectState:
@@ -361,6 +375,7 @@ class StoreWriter:
                 "token_multiplier": multiplier,
                 "refresh_from_origin": refresh_from_origin,
                 "discard_commits": discard_commits,
+                "requeued_by": by,
                 "updated_at": dt.datetime.now(tz=dt.UTC),
             }
         )
@@ -413,6 +428,7 @@ class StoreWriter:
         started = item.model_copy(
             update={
                 "skip_start_delay": True,
+                "started_by": by,
                 "updated_at": dt.datetime.now(tz=dt.UTC),
             }
         )
@@ -460,6 +476,7 @@ class StoreWriter:
         released = item.model_copy(
             update={
                 "skip_wait_label": True,
+                "released_by": by,
                 "updated_at": dt.datetime.now(tz=dt.UTC),
             }
         )
@@ -652,21 +669,115 @@ class StoreWriter:
         )
         return moved
 
-    def say(self, cycle_id: str, message: str, *, by: str = "web") -> Continuation:
-        """Tell one cycle to run one more Act turn.
+    def say(
+        self,
+        cycle_id: str,
+        message: str,
+        *,
+        by: str = "web",
+        kind: AskKind = AskKind.TURN,
+    ) -> Continuation:
+        """Ask one cycle for something, from another Act turn to a rebase.
 
-        The turn re-opens the saved Act conversation, so the agent keeps what it already
+        A turn re-opens the saved Act conversation, so the agent keeps what it already
         knows and the message tells it what to do next. ``sodbreak cycle say`` runs the same
         turn in process. This path queues it, because a web request cannot wait minutes.
+        Every other kind queues the same way, and the worker dispatches on the kind. See
+        :class:`~sodbreak.models.cycle.AskKind`.
 
         :param cycle_id: The cycle to continue.
-        :param message: What to tell the Act run.
+        :param message: What to tell the run.
         :param by: Who asked. It goes into the record and the log line.
+        :param kind: What the person asked for.
         :raises ContinuationError: The message is blank or too long, the store holds no such
-            cycle, or a turn already waits on it.
-        :returns: The queued turn.
+            cycle, or an ask already waits on it.
+        :returns: The queued ask.
         """
-        return self.turns.ask(cycle_id, message, by=by)
+        return self.turns.ask(cycle_id, message, by=by, kind=kind)
+
+    def reject(self, issue_key: str, cycle_id: str, note: str, *, by: str = "web") -> Rejection:
+        """Reject what one finished cycle delivered, and send the issue back to the queue.
+
+        Three writes, in an order a crash leaves sensible. The rejection record lands first,
+        because it is the note the next cycle reads and losing it loses the reason. The cycle
+        is marked second, so the page says who rejected it. The item moves last, because the
+        move is what makes a worker claim it, and a worker must not claim an issue whose note
+        is not yet written.
+
+        The item returns to the queue with ``discard_commits`` set, so the next cycle starts
+        from the default branch and its push forces with a lease. That is the same move a
+        requeue with the discard box offers. sodbreak still closes no pull request. The
+        forced push replaces its content, and a person who wants no rerun at all labels the
+        issue ``sb:wait`` or pauses the queue instead.
+
+        Only the item's latest cycle can be rejected, and only when both the item and the
+        cycle read ``done``. A rejection of an older cycle would describe a branch that no
+        longer exists, and a rejection of a running one would race the worker.
+
+        :param issue_key: The Jira issue key.
+        :param cycle_id: The cycle to reject. It has to be the item's latest.
+        :param note: What went wrong, and what to do instead.
+        :param by: Who rejected it.
+        :raises RejectError: The store holds no such item or cycle, either is not done, the
+            cycle is not the item's latest, the cycle is already rejected, the note is too
+            long, or another writer changed a record first.
+        :returns: The recorded rejection.
+        """
+        text = note.strip()
+        if len(text) > MAX_MESSAGE:
+            raise RejectError(f"a note over {MAX_MESSAGE} characters is refused")
+        pk, sk = work_key(issue_key)
+        found = self.records.get(pk, sk)
+        if found is None:
+            raise RejectError(f"no work item exists for {issue_key}")
+        item = WorkItem.model_validate(found.data)
+        if item.status is not WorkItemStatus.DONE:
+            raise RejectError(f"{issue_key} reads {item.status.value}. A rejection needs done")
+        if not item.cycle_ids or item.cycle_ids[-1] != cycle_id:
+            raise RejectError(
+                f"{cycle_id} is not the latest cycle of {issue_key}, so rejecting it would "
+                "describe a branch that no longer exists"
+            )
+        cpk, csk = cycle_key(cycle_id)
+        held = self.records.get(cpk, csk)
+        if held is None:
+            raise RejectError(f"no cycle exists for {cycle_id}")
+        cycle = Cycle.model_validate(held.data)
+        if cycle.status is not CycleStatus.DONE:
+            raise RejectError(
+                f"cycle {cycle_id} reads {cycle.status.value}. A rejection needs done"
+            )
+        if cycle.rejected_at is not None:
+            raise RejectError(f"cycle {cycle_id} is already rejected")
+
+        now = dt.datetime.now(tz=dt.UTC)
+        rejection = Rejection(issue_key=issue_key, cycle_id=cycle_id, note=text, by=by, at=now)
+        self.records.put(rejection_record(rejection))
+        marked = cycle.model_copy(update={"rejected_at": now, "rejected_by": by})
+        if not self.records.put_if_unchanged(
+            held.bumped(data=marked.model_dump(mode="json", exclude={"stages"})), held.version
+        ):
+            raise RejectError(f"another writer changed cycle {cycle_id}. Reload and try again")
+        queued = item.model_copy(
+            update={
+                "status": WorkItemStatus.QUEUED,
+                "lease": None,
+                "token_multiplier": None,
+                "refresh_from_origin": False,
+                "discard_commits": True,
+                "requeued_by": by,
+                "updated_at": now,
+            }
+        )
+        if not self.records.put_if_unchanged(
+            work_record(queued, version=found.version + 1), found.version
+        ):
+            raise RejectError(f"another writer changed {issue_key}. Reload and try again")
+        LOGGER.info(
+            "a person rejected a delivered cycle",
+            extra={"project": self.project_id, "issue": issue_key, "cycle": cycle_id, "by": by},
+        )
+        return rejection
 
     def said(self, cycle_id: str, *, limit: int | None = None) -> list[Continuation]:
         """Return every turn asked of one cycle, newest first.
@@ -684,9 +795,9 @@ class StoreWriter:
     def turns(self) -> ContinuationQueue:
         """Return the queue of requested Act turns.
 
-        :returns: One queue over the same record store.
+        :returns: One queue over the same record store, for this project.
         """
-        return ContinuationQueue(records=self.records)
+        return ContinuationQueue(records=self.records, project_id=self.project_id)
 
     @property
     def scores(self) -> ScoreRequestQueue:

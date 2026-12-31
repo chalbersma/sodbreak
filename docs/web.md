@@ -6,6 +6,13 @@ an endpoint cannot disagree about what a cycle holds.
 
 [The command line tools](cli.md) covers `sodbreak serve`. This page covers what it serves.
 
+Every request is authenticated and every endpoint is authorized by default. A page needs a
+session an OIDC login opened, an API path needs a bearer token, and a route with no rule
+answers 403. [Authentication](auth.md) covers the gate. Every project page sits under
+`/p/<project_id>/` and every project API path under `/api/v1/projects/<project_id>/`, and the
+platform dashboard, the platform queue, and the platform settings sit at the root.
+[Projects](projects.md) covers the layout and the roles.
+
 ## Every read goes through one reader
 
 `StoreReader` is the only thing in `sodbreak.web` that touches a store. The pages read it and
@@ -31,9 +38,22 @@ A stale record drops rather than raising
 : A record an older version wrote fails validation. The reader returns `None` for that row.
   A page that loses one row is more useful than a page that returns a 500.
 
+## Two bars, one per scope
+
+Every page opens with the platform bar: the brand, the worker badge, and the links that
+read the whole deployment. Projects, the queue across projects, the platform settings for an
+admin, the API document, and who is signed in. Inside a project a second bar renders under
+it, with the project's name and the switcher on the left and the project's own pages on the
+right: dashboard, targets, cycles, work, questions, and for an owner the project settings.
+
+The split is the answer to one question a person kept asking: which of these links change
+when I switch projects. Everything on the lower bar does. Nothing on the upper bar does. The
+`queue: paused` badge sits on the lower bar for the same reason, because the pause is one
+project's.
+
 ## The header says whether a worker runs
 
-Every page header carries one badge beside the project name. It reads `worker: running`,
+The platform bar carries one badge beside the brand. It reads `worker: running`,
 `worker: idle`, `worker: paused`, `worker: waiting`, `worker: down`, `worker: none`, or
 `worker: unknown`. Hovering it shows the worker id and either the issue it holds or how long
 ago it last wrote.
@@ -124,7 +144,7 @@ anything outside the loop asks whether work is held.
 
 Setting it goes through the dashboard form rather than through the API. It is a human
 decision, and a form carries the CSRF token an API client does not have. See
-[the writes a person makes](#ten-writes-a-person-makes).
+[the writes a person makes](#twelve-writes-a-person-makes).
 
 The header carries a second badge, `queue: paused`, on every page while the queue is held. It
 renders only when paused, because a running queue is the normal case and needs no badge.
@@ -202,10 +222,12 @@ and Jinja escapes the result as ordinary text. No template on the transcript pag
 
 The API serves no twin of this page. `possible_todo.md` records it.
 
-## Ten writes a person makes
+## Twelve writes a person makes
 
-The loop and the worker own almost every write to the store. Ten decisions belong to a
-person, and the loop cannot make any of them.
+The loop and the worker own almost every write to the store. Twelve decisions belong to a
+person, and the loop cannot make any of them. Each one records the user who made it, and each
+one sits behind a role: a `watcher` reads, an `actor` runs things, and an `owner` configures.
+See [roles](projects.md#roles).
 
 A maturity change
 : The loop proposes a promotion or a demotion. `project.promote_confirm` makes it a proposal
@@ -222,9 +244,17 @@ A requeue
   worker skips it forever. The work detail page carries a button that puts the status back to
   `queued` and drops the lease.
 
-Another Act turn
+An ask
 : A run that stopped on a failed check or a token limit is not finished. The cycle page
-  carries a form that tells the run what to fix next. See the next section.
+  carries a form that tells the run what to do next, and the same form asks for a pull
+  request, a report, Jira issues, an ops errand, or a rebase. See the next section and
+  [asks](asks.md).
+
+A rejection
+: A cycle delivered the wrong thing. The issue page and the cycle page carry a form that
+  sends the issue back to the queue with a note, resets the branch onto the default branch,
+  and marks the cycle rejected. The next cycle reads the note. See
+  [rejection](asks.md#rejection).
 
 An early start
 : A new issue waits six hours after Jira created it, because a person writes an issue and
@@ -257,9 +287,14 @@ A paused queue
   every new pickup, and a worker reads the switch between polls. See
   [the queue switch](#a-person-can-pause-the-queue).
 
-Seven of the ten arrive as a form post alone. A form carries a CSRF token, a token belongs
-to a session, and a session belongs to a browser. The API has no way to carry one. A `POST`
-to any read endpoint answers 405.
+A project's configuration is the thirteenth, and it is an owner's alone. See
+[what an owner configures](projects.md#what-an-owner-configures).
+
+Most of the twelve arrive as a form post alone. A form carries a CSRF token, a token belongs
+to a session, and a session belongs to a browser. The API carries a bearer token instead, and
+the whole API is CSRF exempt for that reason: a browser cannot attach a bearer header on its
+own. Five writes have an API twin: the requeue, the start, the ticket request, the ask, and
+the rejection. A `POST` to any read endpoint answers 405.
 
 ## The requeue, and the three open writes
 
@@ -415,25 +450,31 @@ record on its next poll. A deployment that serves the dashboard and runs no work
 Jira token at all.
 :::
 
-## Asking for another Act turn
+## Asking a cycle for something
 
 The cycle page carries a second form, and it writes nothing to the work queue. A requeue runs
 a **new** cycle from the start. A turn continues the Act run this cycle already recorded, so
 the agent reads what it already wrote and what already failed. [The Act stage](act.md#a-person-can-re-open-a-run)
 covers the conversation the turn continues.
 
+The form carries a kind. A `turn` is what it always did. A `pr` finishes the work and delivers
+a pull request. A `report`, `tickets`, or `ops` ask runs the matching errand over the cycle's
+issue, narrowed to the message. A `rebase` moves the branch onto the default branch. The
+worker dispatches on the kind, and [asks](asks.md) covers each one.
+
 ```console
-$ curl -X POST http://127.0.0.1:8080/cycles/cy-20261208-120000/say \
-    -d 'message=fix the lint error'
+$ curl -X POST -H 'Authorization: Bearer ...' \
+    http://127.0.0.1:8080/api/v1/projects/sodbreak/cycles/cy-20261208-120000/asks \
+    -H 'Content-Type: application/json' -d '{"kind": "report", "message": "write it up"}'
 ```
 
-That call answers with the stale-form sentence, because the form needs a CSRF token. A person
-uses the page. There is no API twin, and `possible_todo.md` records it with the rest of the
-API work.
+The API twin answers 202 with the queued ask, and the GET on the same path lists them. The
+form posts to `/p/<project>/cycles/<id>/say`, and a call without a session answers with the
+login redirect.
 
-The form appears only when the Act stage saved a conversation. A cycle from an older run
-carries no `conversation_id`, so the page shows a note that says there is nothing to continue
-rather than a button that cannot work.
+The form appears when the Act stage saved a conversation or an issue supplied the work. A
+cycle with neither has nothing to continue and nothing to run an errand against, so the page
+says so rather than offering a form that cannot work.
 
 The form carries no multiplier, and the status does not gate it. A turn runs under
 `budget.turn_tokens` rather than `max_cycle_tokens`, so a cycle that spent its whole token
@@ -466,8 +507,9 @@ The claim is a conditional write
 
 ### The panel polls while a turn waits
 
-The page shows every turn this cycle holds, newest first, with its status and its message. A
-finished turn links the transcript it wrote.
+The page shows every ask this cycle holds, newest first, with its kind, its status, the
+worker that took it, and its message. A finished turn names the turn it wrote. An errand ask
+names the report it stored, the issues it filed, or the sentence it concluded with.
 
 htmx swaps the `/cycles/<cycle id>/turns` fragment into the panel every `POLL_SECONDS`
 seconds, which is 10. The detail page and the fragment render one partial, so the list cannot
@@ -557,9 +599,14 @@ shell answers the same question with four commands. `sodbreak llm list` names th
 run can start, and `sodbreak config show` prints the resolved values. A person who watches a
 stuck loop in a browser has no shell, so the page gathers all four.
 
-The page edits no configuration. A change goes in `config/sodbreak.toml` or in the
-environment, and the process restarts. See [Configuration](configuration.md) for the
-`[providers]` section the page reports on.
+`/settings/` is the platform settings page, and an admin reads it. It edits no process
+configuration: a change to the backends, the roles, or the providers goes in
+`config/sodbreak.toml` or in the environment, and the process restarts. It lists the users,
+with the admin flag, the disable switch, and the subject reset. The `[project]`, `[jira]`,
+and `[forge]` sections render with a note that they seed the first project only, because a
+project's own configuration lives on the record and an owner edits it at
+`/p/<project_id>/settings/`. See [projects](projects.md#what-an-owner-configures) and
+[Configuration](configuration.md) for the `[providers]` section the page reports on.
 
 It does carry one control. The worker queue section holds the same switch the dashboard
 holds, because this is the page a person opens to ask what the worker is doing, and holding
@@ -583,9 +630,7 @@ The configuration block comes from `Settings.redacted`
   `sodbreak config show` prints.
 
 One thing the page does expose is deployment topology. It names every endpoint and every
-variable the configuration reaches for. The whole web UI holds no authentication today, so
-this matches what the work queue and the council transcripts already show. It is still one
-more reason the `api-authn-authz` target matters.
+variable the configuration reaches for. That is why the page is an admin's alone.
 
 ## htmx is vendored, pinned, and served from this origin
 
@@ -660,10 +705,18 @@ at `{api_prefix}/openapi.json`, which is `/api/v1/openapi.json` by default.
 * - `api-councils`
   - One council run, its ballots by round, and its transcript.
 * - `api-work`
-  - The work queue, one issue with its lease, and its questions.
+  - The work queue, one issue with its lease, its questions, and its rejections.
 * - `api-questions`
   - The question queue, filtered by status.
+* - `api-projects`
+  - The projects the principal may read, one project, and its members.
+* - `api-queue`
+  - The platform queue across every readable project.
 ```
+
+Every blueprint but `api-health` registers under `/projects/<project_id>`, and the two
+health endpoints and the OpenAPI document are the only public paths. Everything else needs a
+bearer token. See [the API side of authentication](auth.md#the-api-a-bearer-token-and-nothing-else).
 
 One application holds the pages and the API, so the two share one blueprint namespace. The API
 blueprints therefore register under an `api-` prefix. flask-smorest uses the Flask blueprint

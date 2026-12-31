@@ -32,9 +32,11 @@ from flask import Blueprint, abort, flash, redirect, render_template, request, u
 from werkzeug.wrappers import Response
 
 from sodbreak.loop.continuations import ContinuationError
-from sodbreak.models.cycle import CycleStatus, Stage
-from sodbreak.web.context import context
-from sodbreak.web.forms import RequeueForm, SayForm
+from sodbreak.models.auth import Role
+from sodbreak.models.cycle import AskKind, Cycle, CycleStatus, Stage
+from sodbreak.web.forms import RejectForm, RequeueForm, SayForm
+from sodbreak.web.scope import scope
+from sodbreak.web.security import actor, requires
 
 __all__ = ["POLL_SECONDS", "TRANSCRIPT_LABEL", "bp"]
 
@@ -64,7 +66,7 @@ def _turn_panel(cycle_id: str) -> dict[str, object]:
     :param cycle_id: The cycle id.
     :returns: The template arguments.
     """
-    found = context().writer.said(cycle_id)
+    found = scope().writer.said(cycle_id)
     return {
         "cycle_id": cycle_id,
         "turns": found,
@@ -74,12 +76,13 @@ def _turn_panel(cycle_id: str) -> dict[str, object]:
 
 
 @bp.route("/")
+@requires(Role.WATCHER)
 def index() -> str:
     """List the cycles, newest first.
 
     :returns: The page.
     """
-    ctx = context()
+    ctx = scope()
     wanted = request.args.get("status")
     status = CycleStatus(wanted) if wanted in set(CycleStatus) else None
     return render_template(
@@ -91,13 +94,14 @@ def index() -> str:
 
 
 @bp.route("/<cycle_id>")
+@requires(Role.WATCHER)
 def detail(cycle_id: str) -> str:
     """Render one cycle with its stages, its plan, and both scorecards.
 
     :param cycle_id: The cycle id.
     :returns: The page.
     """
-    ctx = context()
+    ctx = scope()
     cycle = ctx.reader.cycle(cycle_id)
     if cycle is None:
         abort(404)
@@ -111,13 +115,33 @@ def detail(cycle_id: str) -> str:
         pass_level=ctx.reader.pass_level,
         form=RequeueForm(),
         say_form=SayForm(),
+        reject_form=RejectForm(),
+        rejectable=_rejectable(cycle),
         turn_tokens=ctx.settings.budget.turn_tokens,
         transcript_label=TRANSCRIPT_LABEL,
         **_turn_panel(cycle_id),
     )
 
 
+def _rejectable(cycle: Cycle) -> bool:
+    """Report whether the page should offer the reject form for one cycle.
+
+    The writer holds the rule. This repeats the cheap half of it, so the page shows the form
+    only where a press could succeed. A stale page still reaches the writer's check.
+
+    :param cycle: The cycle on the page.
+    :returns: True for a done, unrejected cycle whose issue's latest cycle this is.
+    """
+    if cycle.status is not CycleStatus.DONE or cycle.rejected_at is not None:
+        return False
+    if not cycle.work_item_key:
+        return False
+    item = scope().reader.work_item(cycle.work_item_key)
+    return item is not None and bool(item.cycle_ids) and item.cycle_ids[-1] == cycle.id
+
+
 @bp.route("/<cycle_id>/turns")
+@requires(Role.WATCHER)
 def turns(cycle_id: str) -> str:
     """Render the requested turns alone, for the page to poll.
 
@@ -129,12 +153,13 @@ def turns(cycle_id: str) -> str:
     :raises HTTPException: 404 when the store holds no such cycle.
     :returns: The fragment.
     """
-    if context().reader.cycle(cycle_id) is None:
+    if scope().reader.cycle(cycle_id) is None:
         abort(404)
     return render_template("cycles/_turns.html", **_turn_panel(cycle_id))
 
 
 @bp.route("/<cycle_id>/say", methods=["POST"])
+@requires(Role.ACTOR)
 def say(cycle_id: str) -> Response:
     """Ask one cycle to run one more Act turn.
 
@@ -152,7 +177,7 @@ def say(cycle_id: str) -> Response:
     :param cycle_id: The cycle id.
     :returns: A redirect back to the cycle.
     """
-    if context().reader.cycle(cycle_id) is None:
+    if scope().reader.cycle(cycle_id) is None:
         abort(404)
     form = SayForm()
     if not form.validate_on_submit():
@@ -161,16 +186,18 @@ def say(cycle_id: str) -> Response:
         else:
             flash("that form is stale. Reload the page and try again.", "error")
         return redirect(url_for("cycles.detail", cycle_id=cycle_id))
+    kind = AskKind(form.kind.data or AskKind.TURN.value)
     try:
-        context().writer.say(cycle_id, form.message.data or "")
+        scope().writer.say(cycle_id, form.message.data or "", by=actor(), kind=kind)
     except ContinuationError as exc:
         flash(str(exc), "error")
     else:
-        flash("the turn is queued. The worker takes it on the next poll.", "ok")
+        flash(f"the {kind} ask is queued. The worker takes it on the next poll.", "ok")
     return redirect(url_for("cycles.detail", cycle_id=cycle_id))
 
 
 @bp.route("/<cycle_id>/stages/<int:index>/transcript")
+@requires(Role.WATCHER)
 def transcript(cycle_id: str, index: int) -> str:
     """Render one transcript a stage recorded.
 
@@ -187,7 +214,7 @@ def transcript(cycle_id: str, index: int) -> str:
     :raises HTTPException: 404 when the cycle, the stage, or the label is absent.
     :returns: The page.
     """
-    ctx = context()
+    ctx = scope()
     cycle = ctx.reader.cycle(cycle_id)
     if cycle is None:
         abort(404)

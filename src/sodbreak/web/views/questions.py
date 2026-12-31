@@ -17,9 +17,11 @@ import datetime as dt
 from flask import Blueprint, abort, flash, redirect, render_template, request, url_for
 from werkzeug.wrappers import Response
 
+from sodbreak.models.auth import Role
 from sodbreak.models.work import QuestionStatus
-from sodbreak.web.context import context
 from sodbreak.web.forms import AnswerForm
+from sodbreak.web.scope import scope
+from sodbreak.web.security import actor, requires
 
 __all__ = ["bp"]
 
@@ -27,6 +29,7 @@ bp = Blueprint("questions", __name__, url_prefix="/questions")
 
 
 @bp.route("/")
+@requires(Role.WATCHER)
 def index() -> str:
     """List the questions, newest first.
 
@@ -34,7 +37,7 @@ def index() -> str:
 
     :returns: The page.
     """
-    ctx = context()
+    ctx = scope()
     wanted = request.args.get("status", QuestionStatus.OPEN.value)
     status = QuestionStatus(wanted) if wanted in set(QuestionStatus) else None
     return render_template(
@@ -47,6 +50,7 @@ def index() -> str:
 
 
 @bp.route("/<issue_key>/<question_id>")
+@requires(Role.WATCHER)
 def detail(issue_key: str, question_id: str) -> str:
     """Render one question with the form that answers it.
 
@@ -54,7 +58,7 @@ def detail(issue_key: str, question_id: str) -> str:
     :param question_id: The question id.
     :returns: The page.
     """
-    question = context().reader.question(issue_key, question_id)
+    question = scope().reader.question(issue_key, question_id)
     if question is None:
         abort(404)
     return render_template(
@@ -66,6 +70,7 @@ def detail(issue_key: str, question_id: str) -> str:
 
 
 @bp.route("/<issue_key>/<question_id>/answer", methods=["POST"])
+@requires(Role.ACTOR)
 def answer(issue_key: str, question_id: str) -> Response:
     """Record an answer to one question.
 
@@ -78,7 +83,7 @@ def answer(issue_key: str, question_id: str) -> Response:
     if not form.validate_on_submit():
         flash("that answer did not arrive. Type an answer and submit it again.", "error")
         return redirect(target)
-    answered = context().feedback.answer(issue_key, question_id, form.answer.data or "")
+    answered = scope().feedback.answer(issue_key, question_id, form.answer.data or "", by=actor())
     if answered is None:
         flash(
             "that answer was refused. The question is already closed, or the answer is "

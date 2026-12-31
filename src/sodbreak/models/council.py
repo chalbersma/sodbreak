@@ -257,6 +257,13 @@ class CouncilRun(BaseModel):
     council_id: str = Field(min_length=1)
     target_id: str = Field(min_length=1)
     cycle_id: str = Field(default="")
+    project_id: str = Field(
+        default="",
+        description=(
+            "The project the council scored. The council key carries no project, so a page "
+            "checks this before it shows the run. Empty means an older record."
+        ),
+    )
     shape_name: str = Field(default="default", description="The key under [council].")
     members: int = Field(ge=1)
     rounds: int = Field(ge=1)

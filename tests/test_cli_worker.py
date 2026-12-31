@@ -139,8 +139,14 @@ def jira_site(monkeypatch: pytest.MonkeyPatch, no_config_file: Path) -> Path:
     :returns: The working directory.
     """
     monkeypatch.setenv("SODBREAK_JIRA_URL", JIRA_URL)
+    monkeypatch.setenv("SODBREAK_JIRA_PROJECT_KEY", "SOD")
+    monkeypatch.setenv("SODBREAK_JIRA_EPIC", "SOD-1")
     monkeypatch.setenv("SODBREAK_JIRA_USER", "bot@example.com")
     monkeypatch.setenv("SODBREAK_JIRA_TOKEN", "not-a-real-token")
+    # A project that can poll Jira has to name its repository, or the catalog refuses to
+    # seed it. See the uniqueness rules in :mod:`sodbreak.projects.catalog`.
+    monkeypatch.setenv("SODBREAK_FORGE_ORG", "acme")
+    monkeypatch.setenv("SODBREAK_FORGE_REPO", "widgets")
     return no_config_file
 
 
@@ -219,19 +225,59 @@ class TestTheRefusals:
     """A configuration problem must exit 2 before the loop starts."""
 
     def test_no_jira_site_is_refused(
-        self, no_config_file: Path, capsys: pytest.CaptureFixture[str]
+        self,
+        no_config_file: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """A worker with no queue would otherwise sleep in a loop and look healthy."""
+        """A worker with no queue would otherwise sleep in a loop and look healthy.
+
+        The TOML names no Jira site, so the project it seeds cannot run, and the catalog
+        holds nothing else. That is the first refusal, ahead of the sandbox check, because
+        it needs no image to find out.
+        """
         code, _, err = run(capsys, "--once")
         assert code == EXIT_USAGE
         assert "needs a Jira site" in err
+        assert "sandbox" not in err
 
     def test_the_refusal_names_the_one_cycle_command(
-        self, no_config_file: Path, capsys: pytest.CaptureFixture[str]
+        self,
+        no_config_file: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        capsys: pytest.CaptureFixture[str],
     ) -> None:
         """A local run wants ``sodbreak cycle run``, so the message says so."""
         _, _, err = run(capsys, "--once")
         assert "sodbreak cycle run" in err
+
+    def test_a_pinned_project_that_does_not_exist_is_refused(
+        self,
+        jira_site: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """``--project`` names a project, and a typo must not fall back to serving everything."""
+        code, _, err = run(capsys, "--once", "--project", "no-such-project")
+        assert code == EXIT_USAGE
+        assert "no project 'no-such-project' exists" in err
+
+    def test_a_disabled_project_is_refused_by_name(
+        self,
+        jira_site: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from sodbreak.projects.catalog import ProjectCatalog
+
+        records, _ = stores
+        settings = settings_from_args(namespace())
+        catalog = ProjectCatalog(records=records, settings=settings)
+        catalog.seed_from_settings()
+        catalog.set_enabled(settings.project.id, False, by="test")
+        code, _, err = run(capsys, "--once", "--project", settings.project.id)
+        assert code == EXIT_USAGE
+        assert "is disabled" in err
 
     def test_a_bad_library_names_the_file(
         self, jira_site: Path, capsys: pytest.CaptureFixture[str]
@@ -691,19 +737,23 @@ class TestTheResolvedExecutor:
 
 
 class TestBuildingTheWorker:
-    """The real builder, over a named Jira site that no test reaches."""
+    """The real builder, over a named Jira site that no test reaches.
+
+    The builder returns the fleet, and the fleet holds one project worker per project the
+    catalog can serve. The TOML seeds the one project here, so the fleet holds one member.
+    """
 
     @pytest.fixture
-    def built(
+    def fleet(
         self,
         library: Path,
         stores: tuple[MemoryRecordStore, MemoryBlobStore],
     ) -> Any:
-        """Build one worker the way a dry run would.
+        """Build the fleet the way a dry run would.
 
         :param library: The one target library.
         :param stores: The patched stores.
-        :returns: The worker.
+        :returns: The fleet.
         """
         records, _ = stores
         args, settings = resolved(
@@ -725,8 +775,30 @@ class TestBuildingTheWorker:
             test_models=True,
         )
 
-    def test_the_owner_flag_reaches_the_lease(self, built: Any) -> None:
+    @pytest.fixture
+    def built(self, fleet: Any) -> Any:
+        """Return the one project worker the fleet built.
+
+        :param fleet: The fleet.
+        :returns: The project worker.
+        """
+        assert fleet.project_ids == ["sodbreak"]
+        return fleet.members["sodbreak"]
+
+    def test_the_toml_seeds_the_project_the_fleet_serves(
+        self, fleet: Any, stores: tuple[MemoryRecordStore, MemoryBlobStore]
+    ) -> None:
+        """A fresh store holds no project, so the worker writes the TOML one before polling."""
+        from sodbreak.projects.catalog import ProjectCatalog
+
+        records, _ = stores
+        catalog = ProjectCatalog(records=records, settings=settings_from_args(namespace()))
+        assert [config.id for config in catalog.list()] == ["sodbreak"]
+        assert catalog.require("sodbreak").created_by == "worker"
+
+    def test_the_owner_flag_reaches_the_fleet_and_the_lease(self, fleet: Any, built: Any) -> None:
         """The lease records the owner, so two workers never claim one issue."""
+        assert fleet.owner == "worker-7"
         assert built.queue.owner == "worker-7"
 
     def test_a_dry_run_opens_no_pull_request(self, built: Any) -> None:
@@ -736,13 +808,60 @@ class TestBuildingTheWorker:
     def test_no_git_creates_no_worktree(self, built: Any) -> None:
         assert built.engine.git is None
 
-    def test_the_poll_interval_comes_from_the_settings(self, built: Any) -> None:
+    def test_the_poll_interval_comes_from_the_settings(self, fleet: Any, built: Any) -> None:
+        assert fleet.poll_seconds == pytest.approx(30.0)
         assert built.poll_seconds == pytest.approx(30.0)
 
     def test_the_lease_renews_while_a_cycle_runs(self, built: Any) -> None:
         """An Act run outlives one lease period, so a worker that never renews loses it."""
         assert built.heartbeat_seconds > 0.0
 
+    def test_the_member_writes_no_heartbeat_of_its_own(self, fleet: Any, built: Any) -> None:
+        """One process is one heartbeat, so the fleet writes it and the member stays quiet."""
+        assert built.pulse_seconds == 0.0
+        assert fleet.pulse_seconds > 0.0
+
     def test_the_question_channel_is_wired(self, built: Any) -> None:
         """A question needs a Jira comment, because the worker has no other way to ask."""
         assert built.engine.feedback is not None
+
+    def test_the_member_runs_under_the_project_settings(self, built: Any) -> None:
+        """The engine reads the settings the catalog derived, not the process ones."""
+        assert built.project_id == "sodbreak"
+        assert built.engine.settings.project.id == "sodbreak"
+
+    def test_a_pinned_project_narrows_the_fleet(
+        self,
+        library: Path,
+        stores: tuple[MemoryRecordStore, MemoryBlobStore],
+    ) -> None:
+        """``--project`` serves that project alone, and a second one stays out."""
+        from sodbreak.models.project import ProjectConfig
+        from sodbreak.projects.catalog import ProjectCatalog
+
+        records, _ = stores
+        args, settings = resolved(
+            "--once",
+            "--library",
+            str(library),
+            "--dry-run",
+            "--no-git",
+            "--models",
+            "test",
+            "--project",
+            "other",
+        )
+        catalog = ProjectCatalog(records=records, settings=settings)
+        catalog.create(
+            ProjectConfig(
+                id="other",
+                jira={"url": JIRA_URL, "project_key": "OTH", "epic": "OTH-1"},
+                forge={"org": "acme", "repo": "other"},
+            ),
+            by="test",
+        )
+        fleet = worker_cmd._worker(
+            args, settings, records, load_registry(library), test_models=True
+        )
+        assert fleet.project_ids == ["other"]
+        assert fleet.members["other"].engine.settings.jira.project_key == "OTH"

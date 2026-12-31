@@ -51,9 +51,10 @@ $ make legacy-stack-reset  # stop, and discard the records
   `worker` wait for it to succeed.
 
 `web`
-: The dashboard and the JSON API, under gunicorn, on http://127.0.0.1:8000. The API reads,
-  except for one write. `POST /api/v1/work/<issue_key>/requeue` carries no authentication,
-  so the port binds to `127.0.0.1` on purpose. See [the web UI](web.md).
+: The dashboard and the JSON API, under gunicorn, on http://127.0.0.1:8000. The stack sets
+  `SODBREAK_AUTH_DEV_USER`, so every page request signs in as that address, as a platform
+  admin, with no identity provider. That is why the port binds to `127.0.0.1` on purpose.
+  See [the web UI](web.md) and [authentication](auth.md).
 
 `worker`
 : The queue poller. It claims a Jira issue and runs one cycle. Read the warning below before

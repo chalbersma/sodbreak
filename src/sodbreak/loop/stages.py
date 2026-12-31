@@ -61,8 +61,11 @@ from sodbreak.forges.base import ForgeError, PullRequestRequest
 from sodbreak.forges.workspace import GitError, commit_message
 from sodbreak.llm.authors import authors_for
 from sodbreak.llm.registry import UnknownRoleError
+from sodbreak.loop.briefing import brief_for
 from sodbreak.loop.budget import BudgetExceededError, council_limits
+from sodbreak.loop.rejections import rejection_history, rejections_for
 from sodbreak.models.cycle import CONTINUE_LABEL, ActUnverified, Stage, StageStatus
+from sodbreak.models.project import Rejection
 from sodbreak.models.score import Scorecard, TargetScore
 from sodbreak.models.usage import Usage
 from sodbreak.models.work import QuestionKind, QuestionStatus
@@ -647,6 +650,11 @@ class PlanStage:
         :param ctx: The stage context.
         :returns: The planning input.
         """
+        rejections: list[Rejection] = []
+        if ctx.records is not None and ctx.work_item is not None:
+            # A person rejected an earlier cycle on this issue. The council reads the notes
+            # beside the issue, so the next plan addresses them rather than repeating them.
+            rejections = rejections_for(ctx.records, ctx.work_item.key)
         return PlanningInput(
             cycle_id=ctx.cycle.id,
             maturity=ctx.cycle.maturity,
@@ -654,6 +662,18 @@ class PlanStage:
             targets={target.id: target for target in ctx.active_targets()},
             work_item=ctx.work_item,
             pass_level=ctx.settings.project.pass_level,
+            rejections=rejections,
+            # What the branch already holds. A cycle that keeps its branch would otherwise
+            # plan the whole feature again, and the Act agent would find a plan that does
+            # not match the code. Nothing on a fresh branch, so a first cycle pays nothing.
+            brief=brief_for(
+                git=ctx.git,
+                workspace=ctx.workspace,
+                records=ctx.records,
+                blobs=ctx.blobs,
+                work_item=ctx.work_item,
+                cycle_id=ctx.cycle.id,
+            ),
         )
 
     async def run(self, ctx: StageContext) -> StageOutcome:
@@ -751,13 +771,15 @@ class ActStage:
         :returns: The request.
         """
         advanced = [target for target in ctx.active_targets() if target.id in set(plan.targets())]
+        issue_key = None if ctx.work_item is None else ctx.work_item.key
         return ActRequest(
             cycle_id=ctx.cycle.id,
             root=ctx.root,
             plan=plan,
-            work_item_key=None if ctx.work_item is None else ctx.work_item.key,
+            work_item_key=issue_key,
             branch=ctx.branch,
             guidance=guidance_for(advanced, ctx.settings.project.pass_level),
+            history=rejection_history(ctx.records, issue_key),
             dry_run=ctx.dry_run,
             limits=ctx.budget.act_limits(ctx.settings, test_models=ctx.test_models),
             attempt=ctx.budget.act_runs,

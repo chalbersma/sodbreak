@@ -35,14 +35,16 @@ import datetime as dt
 from flask import Blueprint, abort, flash, redirect, render_template, request, url_for
 from werkzeug.wrappers import Response
 
+from sodbreak.models.auth import Role
 from sodbreak.storage.keys import EVERY_TARGET
-from sodbreak.web.context import context
 from sodbreak.web.forms import (
     MaturityGoalForm,
     RequestTicketForm,
     ScoreAllForm,
     ScoreTargetForm,
 )
+from sodbreak.web.scope import scope
+from sodbreak.web.security import actor, requires
 from sodbreak.web.writer import MaturityError, ScoreError, TicketError
 
 __all__ = ["bp"]
@@ -51,6 +53,7 @@ bp = Blueprint("targets", __name__, url_prefix="/targets")
 
 
 @bp.route("/")
+@requires(Role.WATCHER)
 def index() -> str:
     """List the targets.
 
@@ -63,7 +66,7 @@ def index() -> str:
 
     :returns: The page.
     """
-    ctx = context()
+    ctx = scope()
     registry = ctx.registry
     maturity = request.args.get("maturity", type=int)
     found = registry.active(maturity) if maturity is not None else list(registry)
@@ -94,6 +97,7 @@ def index() -> str:
 
 
 @bp.route("/<target_id>")
+@requires(Role.WATCHER)
 def detail(target_id: str) -> str:
     """Render one target with its rubric, its evidence rules, and its latest verdict.
 
@@ -109,7 +113,7 @@ def detail(target_id: str) -> str:
     :param target_id: The target id.
     :returns: The page.
     """
-    ctx = context()
+    ctx = scope()
     if target_id not in ctx.registry:
         abort(404)
     verdict = next(
@@ -135,6 +139,7 @@ def detail(target_id: str) -> str:
 
 
 @bp.route("/<target_id>/ticket", methods=["POST"])
+@requires(Role.ACTOR)
 def ticket(target_id: str) -> Response:
     """Ask the worker to file the Jira issue this target deserves.
 
@@ -152,7 +157,7 @@ def ticket(target_id: str) -> Response:
         flash("that form is stale. Reload the page and try again.", "error")
         return redirect(url_for("targets.detail", target_id=target_id))
     try:
-        context().writer.request_ticket(target_id)
+        scope().writer.request_ticket(target_id, by=actor())
     except TicketError as exc:
         flash(str(exc), "error")
     else:
@@ -165,6 +170,7 @@ def ticket(target_id: str) -> Response:
 
 
 @bp.route("/score", methods=["POST"])
+@requires(Role.ACTOR)
 def score_all() -> Response:
     """Ask the worker to score every active target.
 
@@ -179,7 +185,7 @@ def score_all() -> Response:
         flash("that form is stale. Reload the page and try again.", "error")
         return redirect(url_for("targets.index"))
     try:
-        context().writer.request_score()
+        scope().writer.request_score(by=actor())
     except ScoreError as exc:
         flash(str(exc), "error")
     else:
@@ -192,6 +198,7 @@ def score_all() -> Response:
 
 
 @bp.route("/<target_id>/score", methods=["POST"])
+@requires(Role.ACTOR)
 def score(target_id: str) -> Response:
     """Ask the worker to score one target.
 
@@ -201,14 +208,14 @@ def score(target_id: str) -> Response:
     :param target_id: The target id.
     :returns: A redirect back to the target.
     """
-    if target_id not in context().registry:
+    if target_id not in scope().registry:
         abort(404)
     form = ScoreTargetForm()
     if not form.validate_on_submit():
         flash("that form is stale. Reload the page and try again.", "error")
         return redirect(url_for("targets.detail", target_id=target_id))
     try:
-        context().writer.request_score(target_id)
+        scope().writer.request_score(target_id, by=actor())
     except ScoreError as exc:
         flash(str(exc), "error")
     else:
@@ -221,12 +228,14 @@ def score(target_id: str) -> Response:
 
 
 @bp.route("/maturity", methods=["POST"])
+@requires(Role.OWNER)
 def maturity() -> Response:
     """Set the maturity the project aims at.
 
     This decides which targets are active, so it decides what every later cycle scores. The
     flash says what a rise does to the dashboard, because a newly activated target reads as
-    level 1 until a council scores it and that looks like a regression.
+    level 1 until a council scores it and that looks like a regression. It is the widest write
+    in the web process, so it belongs to an owner.
 
     :returns: A redirect back to the list.
     """
@@ -235,7 +244,7 @@ def maturity() -> Response:
         flash("that form is stale. Reload the page and try again.", "error")
         return redirect(url_for("targets.index"))
     try:
-        state = context().writer.set_maturity(int(form.maturity.data))
+        state = scope().writer.set_maturity(int(form.maturity.data), by=actor())
     except MaturityError as exc:
         flash(str(exc), "error")
     else:

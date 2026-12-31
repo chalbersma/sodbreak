@@ -98,3 +98,13 @@ repo = "your-repo"
 # What git clones. Empty derives an HTTPS URL from the kind, the org, and the repo. A test
 # points this at a scratch repository on disk.
 repo_url = ""
+
+[auth]
+# The OIDC provider that owns the login. The issuer is the URL the provider's discovery
+# document sits under, with no trailing slash. The client id is what the provider issued for
+# sodbreak. Both name your identity provider, so they are private rather than secret. The
+# client secret is a secret and comes from SODBREAK_OIDC_CLIENT_SECRET alone.
+issuer = "https://login.example.com"
+client_id = "sodbreak"
+# Email addresses that become platform admins on their first login.
+admins = ["you@example.com"]

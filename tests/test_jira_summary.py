@@ -22,6 +22,7 @@ path and the module imports as a top level name.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
 from typing import TYPE_CHECKING, Any
@@ -40,19 +41,23 @@ from sodbreak.jira.summary import (
     SUMMARIZER_ROLE,
     CycleSummary,
     SummaryChannel,
+    ask_note,
     chart_name,
     comment_body,
+    failed_note,
     gantt_source,
+    rebase_notes,
+    rejected_note,
     summary_marker,
     week_of,
 )
 from sodbreak.llm.agents import AgentBuildError
 from sodbreak.llm.registry import ModelRegistry
 from sodbreak.mermaid import MermaidError, render
-from sodbreak.models.cycle import Cycle, CycleStatus, Stage, StageRecord, StageStatus
+from sodbreak.models.cycle import STAGE_ORDER, Cycle, CycleStatus, StageRecord, StageStatus
 from sodbreak.models.plan import Plan, PlanStep
 from sodbreak.models.usage import Usage
-from sodbreak.models.work import CycleNote, IssueSummary, StageBar, WorkItem
+from sodbreak.models.work import CycleNote, IssueSummary, NoteKind, StageBar, WorkItem
 from sodbreak.storage.keys import summary_key
 from sodbreak.storage.memory import MemoryRecordStore
 from test_jira_client import FakeApi, an_issue
@@ -154,7 +159,7 @@ def a_cycle(
     if stages:
         start = finished_at - dt.timedelta(minutes=109)
         for index, (stage, length) in enumerate(
-            zip(Stage, (4, 11, 94, 0), strict=True),
+            zip(STAGE_ORDER, (4, 11, 94, 0), strict=True),
         ):
             records.append(
                 StageRecord(
@@ -1040,3 +1045,219 @@ class TestARefusingJira:
         assert found.comment_id
         assert len(found.notes) == 2
         assert "Monday 21 December" in _body(api)
+
+
+# --- the other rows ---------------------------------------------------------------------------
+
+
+def every_kind(moment: dt.datetime = MONDAY) -> list[CycleNote]:
+    """Build one row of every kind, in a scrambled order.
+
+    :param moment: The moment the rows sit around.
+    :returns: Six rows, one per kind, none in time order.
+    """
+    return [
+        rebase_notes(
+            "cy-0003",
+            at=moment + dt.timedelta(hours=3),
+            headline="rebased with no conflict, and pushed",
+            foreign=[("0123456789abcdef0123456789abcdef01234567", "A Person", "fix: by hand")],
+        )[1],
+        a_note("cy-0001", finished_at=moment),
+        failed_note(
+            a_cycle(
+                "cy-0002", finished_at=moment + dt.timedelta(hours=1), status=CycleStatus.FAILED
+            )
+        ),
+        rejected_note(
+            "cy-0001",
+            by="you@example.com",
+            at=moment + dt.timedelta(hours=2),
+            note="wrong file\nmore",
+        ),
+        ask_note(
+            "cy-0001",
+            kind="report",
+            by="you@example.com",
+            started=moment + dt.timedelta(hours=2, minutes=10),
+            finished=moment + dt.timedelta(hours=2, minutes=25),
+            headline="two issues cover the topic",
+        ),
+        rebase_notes(
+            "cy-0003",
+            at=moment + dt.timedelta(hours=3),
+            headline="rebased with no conflict, and pushed",
+            foreign=[],
+        )[0],
+    ]
+
+
+class TestTheOtherRows:
+    """Every kind renders, the output is deterministic, and the chart marks what matters."""
+
+    def test_two_renders_of_one_record_are_one_byte_sequence(self) -> None:
+        """Rows sorted by moment, kind, cycle, and sha leave nothing to the store's order."""
+        first = a_summary(*every_kind())
+        second = a_summary(*reversed(every_kind()))
+        assert comment_body(first) == comment_body(second)
+        assert gantt_source(first) == gantt_source(second)
+        assert comment_body(first).encode() == comment_body(first).encode()
+
+    def test_the_header_counts_delivered_cycles_alone(self) -> None:
+        body = comment_body(a_summary(*every_kind()))
+        assert "1 cycle this week" in body
+
+    def test_a_failed_row_reads_failed_with_its_reason(self) -> None:
+        body = comment_body(a_summary(*every_kind()))
+        assert "* (failed) cy-0002" in body
+        assert "** the cycle failed" in body
+
+    def test_a_rejected_row_names_the_person_and_the_first_line(self) -> None:
+        body = comment_body(a_summary(*every_kind()))
+        assert "* (rejected by you@example.com) cycle cy-0001 was sent back" in body
+        assert "** wrong file" in body
+        assert "more" not in body.split("** wrong file")[1].splitlines()[0]
+
+    def test_an_ask_row_names_its_kind(self) -> None:
+        body = comment_body(a_summary(*every_kind()))
+        assert "* (report ask by you@example.com) two issues cover the topic" in body
+
+    def test_a_foreign_commit_row_carries_seven_characters_of_sha(self) -> None:
+        body = comment_body(a_summary(*every_kind()))
+        assert "* (commit 0123456 by A Person) fix: by hand" in body
+        assert "0123456789abcdef" not in body
+
+    def test_a_rebase_row_reads_rebased(self) -> None:
+        assert "* (rebased) rebased with no conflict, and pushed" in comment_body(
+            a_summary(*every_kind())
+        )
+
+    def test_failed_and_rejected_rows_are_critical_on_the_chart(self) -> None:
+        source = gantt_source(a_summary(*every_kind()))
+        failed = [line for line in source.splitlines() if " 0002 :" in line]
+        assert failed
+        assert all(":crit, " in line for line in failed)
+        rejected = [
+            line for line in source.splitlines() if line.strip().startswith("rejected 0001")
+        ]
+        assert rejected == [f"    rejected 0001 :crit, {CHART_DATE} 11:30, {MIN_BAR_MINUTES}m"]
+
+    def test_a_delivered_cycle_is_not_critical(self) -> None:
+        source = gantt_source(a_summary(*every_kind()))
+        assert "act 0001 :" in source
+        assert "act 0001 :crit" not in source
+
+    def test_a_commit_and_a_rebase_are_milestones(self) -> None:
+        source = gantt_source(a_summary(*every_kind()))
+        assert f"    commit-0123456 0003 :milestone, {CHART_DATE} 12:30, 0m" in source
+        assert f"    rebase 0003 :milestone, {CHART_DATE} 12:30, 0m" in source
+
+    def test_an_ask_draws_one_bar_from_its_start(self) -> None:
+        source = gantt_source(a_summary(*every_kind()))
+        assert f"    ask-report 0001 :{CHART_DATE} 11:40, 15m" in source
+
+    def test_the_milestone_and_critical_shapes_render(self, tmp_path: Path) -> None:
+        """Mermaid has to accept every shape this draws, so the real renderer judges it."""
+        out = render(
+            gantt_source(a_summary(*every_kind())), tmp_path / "chart.png", width=CHART_WIDTH
+        )
+        assert out.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+class TestTheRowBuilders:
+    def test_a_failed_note_carries_the_failing_stage_error(self) -> None:
+        cycle = a_cycle("cy-0002", status=CycleStatus.FAILED)
+        cycle.stages[2] = cycle.stages[2].model_copy(
+            update={"status": StageStatus.FAILED, "error": "git refused the worktree"}
+        )
+        note = failed_note(cycle, headline="Add the logger")
+        assert note.kind is NoteKind.FAILED
+        assert note.reason == "git refused the worktree"
+        assert note.headline == "Add the logger"
+        assert len(note.stage_bars) == 4
+
+    def test_a_failed_note_with_no_stage_reads_a_plain_reason(self) -> None:
+        note = failed_note(a_cycle("cy-0002", status=CycleStatus.FAILED, stages=False))
+        assert note.reason == "the cycle failed"
+        assert note.stage_bars == []
+
+    def test_an_ask_note_rounds_its_minutes(self) -> None:
+        note = ask_note(
+            "cy-1",
+            kind="turn",
+            by="a@b.c",
+            started=MONDAY,
+            finished=MONDAY + dt.timedelta(seconds=100),
+            headline="fix it",
+        )
+        assert note.stage_bars[0].minutes == 2
+        assert note.stage_bars[0].stage == "ask-turn"
+        assert note.ask_kind == "turn"
+
+    def test_rebase_notes_put_the_rebase_first(self) -> None:
+        notes = rebase_notes(
+            "cy-1",
+            at=MONDAY,
+            headline="rebased",
+            foreign=[("a" * 40, "A Person", "fix: one"), ("b" * 40, "B Person", "fix: two")],
+        )
+        assert [note.kind for note in notes] == [
+            NoteKind.REBASE,
+            NoteKind.FOREIGN_COMMIT,
+            NoteKind.FOREIGN_COMMIT,
+        ]
+        assert [note.sha[:1] for note in notes[1:]] == ["a", "b"]
+        assert notes[1].author == "A Person"
+
+    def test_every_row_has_a_distinct_key(self) -> None:
+        keys = [note.key() for note in every_kind()]
+        assert len(set(keys)) == len(keys)
+
+
+class TestNotingARow:
+    """The channel stores a row the way it stores a cycle, with no model call."""
+
+    def test_a_row_lands_in_the_week_of_its_moment(self, channel: SummaryChannel) -> None:
+        note = rejected_note("cy-0001", by="a@b.c", at=MONDAY, note="wrong")
+        stored = channel.note("SOD-412", note)
+        assert stored is not None
+        assert stored.week == WEEK
+        assert [one.kind for one in stored.notes] == [NoteKind.REJECTED]
+        assert channel.get("SOD-412", WEEK) == stored
+
+    def test_the_same_row_twice_lands_once(self, channel: SummaryChannel) -> None:
+        note = rejected_note("cy-0001", by="a@b.c", at=MONDAY, note="wrong")
+        channel.note("SOD-412", note)
+        stored = channel.note("SOD-412", note)
+        assert stored is not None
+        assert len(stored.notes) == 1
+
+    def test_a_cycle_and_its_rejection_are_two_rows(
+        self, channel: SummaryChannel, api: FakeApi
+    ) -> None:
+        asyncio.run(channel.record(a_cycle(), an_item("cy-0001"), a_plan(), headline="done"))
+        stored = channel.note(
+            "SOD-412", rejected_note("cy-0001", by="a@b.c", at=MONDAY, note="wrong")
+        )
+        assert stored is not None
+        assert [one.kind for one in stored.notes] == [NoteKind.CYCLE, NoteKind.REJECTED]
+        assert stored.issue_cycles == 1
+        assert "(rejected by a@b.c)" in _body(api)
+
+    def test_two_foreign_commits_are_two_rows(self, channel: SummaryChannel) -> None:
+        notes = rebase_notes(
+            "cy-1",
+            at=MONDAY,
+            headline="rebased",
+            foreign=[("a" * 40, "A", "one"), ("b" * 40, "B", "two")],
+        )
+        stored = None
+        for note in notes:
+            stored = channel.note("SOD-412", note)
+        assert stored is not None
+        assert len(stored.notes) == 3
+
+    def test_a_disabled_channel_writes_nothing(self, records: MemoryRecordStore) -> None:
+        channel = SummaryChannel(records=records, enabled=False)
+        assert channel.note("SOD-412", rejected_note("cy-1", by="a", at=MONDAY, note="x")) is None
+        assert channel.weeks("SOD-412") == []

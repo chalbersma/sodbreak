@@ -142,25 +142,27 @@ class TestTheCheckFlag:
     ) -> None:
         """Those are the decisions a person makes, and each one arrives as a form."""
         posts = {route["rule"] for route in check(capsys) if "POST" in route["methods"]}
-        assert "/project/proposal" in posts
-        assert "/work/<issue_key>/requeue" in posts
-        assert "/work/<issue_key>/start" in posts
-        assert "/targets/<target_id>/ticket" in posts
+        assert "/p/<project_id>/project/proposal" in posts
+        assert "/p/<project_id>/work/<issue_key>/requeue" in posts
+        assert "/p/<project_id>/work/<issue_key>/start" in posts
+        assert "/p/<project_id>/targets/<target_id>/ticket" in posts
 
-    def test_the_api_accepts_three_writes(
+    def test_the_api_accepts_five_writes(
         self,
         capsys: pytest.CaptureFixture[str],
         no_config_file: Any,
     ) -> None:
-        """The API reads, with three exceptions, and this check names them.
+        """The API reads, with five exceptions, and this check names them.
 
-        ``POST /api/v1/work/<issue_key>/requeue`` returns a failed issue to the queue.
-        ``POST /api/v1/work/<issue_key>/start`` drops the start delay on a held issue.
-        ``POST /api/v1/targets/<target_id>/ticket`` makes the worker file a Jira issue.
-        None of the three carries authentication, so a person reading
-        ``sodbreak serve --check`` before a deployment should see all three listed here
-        rather than find them later. The ticket route is the one that reaches a system other
-        people read.
+        ``POST /work/<issue_key>/requeue`` returns a failed issue to the queue.
+        ``POST /work/<issue_key>/start`` drops the start delay on a held issue.
+        ``POST /work/<issue_key>/rejections`` sends a delivered issue back with a note.
+        ``POST /targets/<target_id>/ticket`` makes the worker file a Jira issue.
+        ``POST /cycles/<cycle_id>/asks`` queues an ask for the worker.
+        Every one of them needs a bearer token and the actor role, and a person reading
+        ``sodbreak serve --check`` before a deployment should see all five listed here rather
+        than find them later. The ticket route is the one that reaches a system other people
+        read.
         """
         wrote = {
             route["rule"]
@@ -168,9 +170,11 @@ class TestTheCheckFlag:
             if route["rule"].startswith("/api/") and route["methods"] != ["GET"]
         }
         assert wrote == {
-            "/api/v1/targets/<target_id>/ticket",
-            "/api/v1/work/<issue_key>/requeue",
-            "/api/v1/work/<issue_key>/start",
+            "/api/v1/projects/<project_id>/cycles/<cycle_id>/asks",
+            "/api/v1/projects/<project_id>/targets/<target_id>/ticket",
+            "/api/v1/projects/<project_id>/work/<issue_key>/rejections",
+            "/api/v1/projects/<project_id>/work/<issue_key>/requeue",
+            "/api/v1/projects/<project_id>/work/<issue_key>/start",
         }
 
     def test_it_serves_nothing(

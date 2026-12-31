@@ -493,6 +493,30 @@ class CycleEngine:
             Record(pk=pk, sk=sk, kind=RecordKind.STAGE, data=record.model_dump(mode="json"))
         )
 
+    def record_stage(
+        self,
+        cycle: Cycle,
+        stage: Stage,
+        outcome: StageOutcome,
+        started: dt.datetime,
+    ) -> StageRecord:
+        """Append one stage record a run outside the four stages produced, and store it.
+
+        The rebase ask writes through here. It runs no stage of the cycle, so nothing else
+        appends for it, and the cycle page still has to show what happened. The cycle's
+        status and finish time stay as they are, for the reason :meth:`_finish_turn` gives:
+        a step a person asked for afterwards must not rewrite the account of the cycle.
+
+        :param cycle: The cycle to add to.
+        :param stage: The stage the record names.
+        :param outcome: What the run reported.
+        :param started: When it started.
+        :returns: The record that was added.
+        """
+        record = self._append(cycle, stage, outcome, started)
+        self._save_stage(record)
+        return record
+
     # --- the run -----------------------------------------------------------------------
 
     def context(

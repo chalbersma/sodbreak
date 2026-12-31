@@ -74,6 +74,11 @@ config:
   # Text logs, because a person reads `make k8s-logs` rather than a log sink.
   SODBREAK_LOGS_JSON_OUTPUT: "false"
   SODBREAK_ACT_SANDBOX: docker
+  # The local stack has no identity provider, so every page request signs in as this address,
+  # as a platform admin. `make port-forward` is the only way in, which is what makes that
+  # safe. It refuses to coexist with SODBREAK_AUTH_ISSUER, so a shell that exports a real
+  # issuer has to unset it before `make deploy-local`.
+  SODBREAK_AUTH_DEV_USER: dev@example.invalid
   # ## These two AWS keys are not secrets
   #
   # DynamoDB Local and SeaweedFS accept any key. The values are literal and deliberate. boto3

@@ -29,14 +29,18 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sodbreak.config import (
     DEFAULT_CONFIG_PATHS,
     DEFAULT_TIMEZONE,
+    PROJECT_SECRET_FIELDS,
     SECRET_FIELD_NAMES,
     ActSettings,
     Aggregator,
+    AuthSettings,
     BudgetSettings,
     CouncilShape,
     ElectionStrategy,
     ForgeSettings,
     JiraSettings,
+    ProjectRules,
+    ProjectSettings,
     ProviderKind,
     ProviderSettings,
     Sandbox,
@@ -47,6 +51,7 @@ from sodbreak.config import (
     load_settings,
     single_underscore_aliases,
 )
+from sodbreak.models.project import ProjectConfig
 
 #: The checkout this test file sits in. Three tests read a tracked file and ask git about an
 #: ignore rule, so they need the real repository rather than a temporary directory.
@@ -62,6 +67,8 @@ PRIVATE_KEYS: tuple[tuple[str, str], ...] = (
     ("forge", "org"),
     ("forge", "repo"),
     ("forge", "repo_url"),
+    ("auth", "issuer"),
+    ("auth", "client_id"),
 )
 
 requires_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
@@ -990,3 +997,300 @@ class TestSingleUnderscoreEnvironment:
         """The other half of the precedence check, through the new name."""
         monkeypatch.setenv("SODBREAK_PROJECT_MATURITY", "7")
         assert load_settings(config_file).project.maturity == 7
+
+
+class TestAuthSettings:
+    """The login table. An issuer is HTTPS or nothing, and the dev user never meets one."""
+
+    def test_login_is_off_by_default(self, no_config_file: Path) -> None:
+        auth = load_settings().auth
+        assert auth.issuer == ""
+        assert not auth.enabled
+        assert auth.dev_user == ""
+        assert auth.admins == []
+        assert auth.session_hours == 12
+
+    def test_an_issuer_and_a_client_id_turn_login_on(self) -> None:
+        auth = AuthSettings(issuer="https://login.example.com/", client_id="sodbreak")
+        assert auth.enabled
+        assert auth.issuer == "https://login.example.com"
+
+    def test_an_issuer_alone_is_not_enough(self) -> None:
+        assert not AuthSettings(issuer="https://login.example.com").enabled
+
+    def test_a_plain_http_issuer_is_refused(self) -> None:
+        with pytest.raises(ValidationError, match="https"):
+            AuthSettings(issuer="http://login.example.com")
+
+    def test_the_dev_user_refuses_to_meet_an_issuer(self) -> None:
+        """The dev user is a door with no key, so it stays out of any real deployment."""
+        with pytest.raises(ValidationError, match="cannot both be set"):
+            AuthSettings(issuer="https://login.example.com", dev_user="dev@example.invalid")
+
+    def test_the_dev_user_is_normalized(self) -> None:
+        assert AuthSettings(dev_user=" Dev@Example.invalid ").dev_user == "dev@example.invalid"
+
+    def test_a_dev_user_that_is_not_an_id_is_refused(self) -> None:
+        with pytest.raises(ValidationError, match="user id"):
+            AuthSettings(dev_user="developer")
+
+    def test_the_admins_are_normalized_and_unique(self) -> None:
+        auth = AuthSettings(admins=["You@Example.com", "you@example.com", "a@b.co"])
+        assert auth.admins == ["a@b.co", "you@example.com"]
+
+    def test_an_external_issuer_needs_the_double_underscore(
+        self, monkeypatch: pytest.MonkeyPatch, no_config_file: Path
+    ) -> None:
+        """``issuers`` is keyed by a name the operator chose, exactly like ``providers``."""
+        prefix = "SODBREAK_AUTH__ISSUERS__GITHUB__"
+        monkeypatch.setenv(f"{prefix}ISSUER", "https://token.actions.githubusercontent.com")
+        monkeypatch.setenv(f"{prefix}AUDIENCE", "sodbreak")
+        monkeypatch.setenv(f"{prefix}USER_ID", "svc:github-ci")
+        settings = load_settings()
+        assert settings.auth.issuers["github"].audience == "sodbreak"
+        assert settings.auth.issuers["github"].user_id == "svc:github-ci"
+
+    def test_the_file_supplies_an_external_issuer(self, tmp_path: Path) -> None:
+        path = tmp_path / "sodbreak.toml"
+        path.write_text(
+            "[auth.issuers.github]\n"
+            'issuer = "https://token.actions.githubusercontent.com"\n'
+            'audience = "sodbreak"\n'
+            'required_claims = { repository = "acme/widgets" }\n'
+            'user_id = "svc:github-ci"\n',
+            encoding="utf-8",
+        )
+        entry = load_settings(path).auth.issuers["github"]
+        assert entry.required_claims == {"repository": "acme/widgets"}
+
+    def test_the_single_underscore_reaches_the_plain_fields(
+        self, monkeypatch: pytest.MonkeyPatch, no_config_file: Path
+    ) -> None:
+        monkeypatch.setenv("SODBREAK_AUTH_ISSUER", "https://login.example.com")
+        monkeypatch.setenv("SODBREAK_AUTH_CLIENT_ID", "sodbreak")
+        monkeypatch.setenv("SODBREAK_AUTH_ADMINS", '["you@example.com"]')
+        auth = load_settings().auth
+        assert auth.issuer == "https://login.example.com"
+        assert auth.client_id == "sodbreak"
+        assert auth.admins == ["you@example.com"]
+
+    def test_the_three_new_secrets_read_from_the_environment_alone(
+        self, no_config_file: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        for name in ("OIDC_CLIENT_SECRET", "API_TOKEN_KEY", "SECRETS_KEY"):
+            monkeypatch.setenv(f"SODBREAK_{name}", f"not-a-real-{name.lower()}")
+        settings = load_settings()
+        assert settings.oidc_client_secret is not None
+        assert settings.api_token_key is not None
+        assert settings.secrets_key is not None
+        path = tmp_path / "sodbreak.toml"
+        path.write_text('secrets_key = "not-a-real-key"\n', encoding="utf-8")
+        for name in ("OIDC_CLIENT_SECRET", "API_TOKEN_KEY", "SECRETS_KEY"):
+            monkeypatch.delenv(f"SODBREAK_{name}")
+        assert load_settings(path).secrets_key is None
+
+    def test_the_token_key_falls_back_to_the_web_key(self) -> None:
+        assert Settings().token_signing_key() is None
+        assert Settings(web_secret_key="web").token_signing_key() == "web"
+        assert Settings(web_secret_key="web", api_token_key="api").token_signing_key() == "api"
+        assert Settings(web_secret_key="", api_token_key="").token_signing_key() is None
+
+
+class TestProjectRules:
+    """The TOML project table is the rules plus an id, and a record holds the rules alone."""
+
+    def test_the_settings_table_extends_the_rules(self) -> None:
+        assert issubclass(ProjectSettings, ProjectRules)
+        assert set(ProjectSettings.model_fields) == set(ProjectRules.model_fields) | {"id"}
+
+    def test_the_rules_carry_the_same_defaults(self) -> None:
+        rules = ProjectRules()
+        settings = ProjectSettings()
+        assert rules.model_dump() == settings.model_dump(exclude={"id"})
+
+
+class TestForProject:
+    """A project record becomes the settings object every other layer already takes."""
+
+    def base(self, **overrides: object) -> Settings:
+        values: dict[str, object] = {
+            "project": {"id": "global", "maturity": 1},
+            "jira": {"url": "https://g.atlassian.net", "project_key": "G", "epic": "G-1"},
+            "forge": {"org": "global-org", "repo": "global-repo"},
+            "models": {"actor": "global-actor", "evidence": "global-evidence"},
+            "budget": {"max_cycle_usd": 25.0, "max_act_runs": 3},
+            "storage": {"backend": "memory"},
+            "jira_token": "not-a-real-global-jira-token",
+            "github_token": "not-a-real-global-github-token",
+        }
+        values.update(overrides)
+        return Settings(**values)
+
+    def config(self, **overrides: object) -> ProjectConfig:
+        values: dict[str, object] = {
+            "id": "alpha",
+            "jira": {"url": "https://a.atlassian.net", "project_key": "A", "epic": "A-7"},
+            "forge": {"org": "alpha-org", "repo": "alpha-repo", "kind": "bitbucket"},
+            "rules": {"maturity": 4, "pass_level": 3},
+        }
+        values.update(overrides)
+        return ProjectConfig(**values)
+
+    def test_the_three_project_tables_come_from_the_record(self, no_config_file: Path) -> None:
+        resolved = self.base().for_project(self.config())
+        assert resolved.project.id == "alpha"
+        assert resolved.project.maturity == 4
+        assert resolved.project.pass_level == 3
+        assert resolved.jira.url == "https://a.atlassian.net"
+        assert resolved.jira.epic == "A-7"
+        assert resolved.forge.kind == "bitbucket"
+        assert resolved.forge.repo == "alpha-repo"
+
+    def test_the_process_wide_tables_stay(self, no_config_file: Path) -> None:
+        resolved = self.base().for_project(self.config())
+        assert resolved.storage.backend == "memory"
+        assert resolved.models["evidence"] == "global-evidence"
+        assert resolved.budget.max_act_runs == 3
+
+    def test_the_overlays_lay_over_the_global_tables_key_by_key(self, no_config_file: Path) -> None:
+        config = self.config(models={"actor": "alpha-actor"}, budget={"max_cycle_usd": 2.0})
+        resolved = self.base().for_project(config)
+        assert resolved.models["actor"] == "alpha-actor"
+        assert resolved.models["evidence"] == "global-evidence"
+        assert resolved.budget.max_cycle_usd == pytest.approx(2.0)
+        assert resolved.budget.max_act_runs == 3
+
+    def test_a_project_secret_replaces_one_credential_and_leaves_the_rest(
+        self, no_config_file: Path
+    ) -> None:
+        resolved = self.base().for_project(
+            self.config(), {"JIRA_TOKEN": "not-a-real-alpha-jira-token"}
+        )
+        assert resolved.jira_token is not None
+        assert resolved.jira_token.get_secret_value() == "not-a-real-alpha-jira-token"
+        assert resolved.github_token is not None
+        assert resolved.github_token.get_secret_value() == "not-a-real-global-github-token"
+
+    def test_an_empty_project_secret_changes_nothing(self, no_config_file: Path) -> None:
+        resolved = self.base().for_project(self.config(), {"JIRA_TOKEN": ""})
+        assert resolved.jira_token is not None
+        assert resolved.jira_token.get_secret_value() == "not-a-real-global-jira-token"
+
+    def test_a_secret_under_another_name_reaches_no_field(self, no_config_file: Path) -> None:
+        resolved = self.base().for_project(self.config(), {"VLLM_API_KEY": "not-a-real-key"})
+        assert "not-a-real-key" not in resolved.model_dump_json()
+
+    def test_every_mapped_secret_names_a_real_field(self) -> None:
+        assert set(PROJECT_SECRET_FIELDS.values()) <= SECRET_FIELD_NAMES
+
+    def test_the_original_settings_do_not_change(self, no_config_file: Path) -> None:
+        base = self.base()
+        base.for_project(self.config())
+        assert base.project.id == "global"
+        assert base.jira.epic == "G-1"
+
+    def test_the_result_is_a_settings_object_with_the_same_helpers(
+        self, no_config_file: Path
+    ) -> None:
+        resolved = self.base().for_project(self.config(models={"actor": "alpha"}))
+        assert resolved.model_for_role("actor") == "alpha"
+        assert resolved.council_shape("default").members == 5
+
+
+class TestTheCatalogRefresh:
+    """One worker serves every project, and it learns about a new one on a schedule."""
+
+    def test_the_default_waits_ten_polls(self) -> None:
+        assert WorkerSettings().catalog_refresh_polls == 10
+
+    def test_every_poll_is_the_floor(self) -> None:
+        assert WorkerSettings(catalog_refresh_polls=1).catalog_refresh_polls == 1
+        with pytest.raises(ValidationError):
+            WorkerSettings(catalog_refresh_polls=0)
+
+    def test_the_file_can_set_it(self, no_config_file: Path) -> None:
+        settings = load_settings(None, worker={"catalog_refresh_polls": 3})
+        assert settings.worker.catalog_refresh_polls == 3
+
+
+class TestTheSandboxSecrets:
+    """The secrets an owner marked for the sandbox travel on the settings, and only that way."""
+
+    def test_no_file_and_no_variable_can_set_them(self) -> None:
+        """A private attribute has no source, so a committed file cannot carry one."""
+        assert "sandbox_env" not in Settings.model_fields
+        assert "_sandbox_env" not in Settings.model_fields
+
+    def test_with_sandbox_leaves_the_original_alone(self) -> None:
+        base = Settings()
+        widened = base.with_sandbox({"OPENAI_API_KEY": "not-a-real-key-1"})
+        assert base.sandbox_values() == {}
+        assert widened.sandbox_values() == {"OPENAI_API_KEY": "not-a-real-key-1"}
+
+    def test_a_copy_keeps_the_values(self) -> None:
+        widened = Settings().with_sandbox({"OPENAI_API_KEY": "not-a-real-key-1"})
+        assert widened.model_copy().sandbox_values() == widened.sandbox_values()
+
+    def test_for_project_fills_them_from_the_sandbox_mapping(self) -> None:
+        from sodbreak.models.project import ProjectConfig
+
+        base = Settings()
+        resolved = base.for_project(
+            ProjectConfig(id="beta"),
+            {"JIRA_TOKEN": "not-a-real-jira-token", "OPENAI_API_KEY": "not-a-real-key-1"},
+            sandbox={"OPENAI_API_KEY": "not-a-real-key-1"},
+        )
+        assert resolved.sandbox_values() == {"OPENAI_API_KEY": "not-a-real-key-1"}
+        assert resolved.jira_token is not None
+        assert resolved.jira_token.get_secret_value() == "not-a-real-jira-token"
+        assert base.sandbox_values() == {}
+
+    def test_an_empty_value_is_dropped(self) -> None:
+        from sodbreak.models.project import ProjectConfig
+
+        resolved = Settings().for_project(ProjectConfig(id="beta"), sandbox={"EMPTY": ""})
+        assert resolved.sandbox_values() == {}
+
+    def test_the_values_never_print(self) -> None:
+        from sodbreak.models.project import ProjectConfig
+
+        resolved = Settings().for_project(
+            ProjectConfig(id="beta"), sandbox={"OPENAI_API_KEY": "not-a-real-key-1"}
+        )
+        assert "not-a-real-key-1" not in repr(resolved)
+        assert "not-a-real-key-1" not in resolved.model_dump_json()
+
+
+class TestTheBedrockOptIn:
+    def test_the_default_is_off(self) -> None:
+        assert ProviderSettings().credentials == ""
+
+    def test_chain_is_the_one_word(self) -> None:
+        assert ProviderSettings(credentials="chain").credentials == "chain"
+
+    def test_any_other_word_is_refused(self) -> None:
+        with pytest.raises(ValidationError, match="takes chain or nothing"):
+            ProviderSettings(credentials="profile")
+
+    def test_the_file_can_set_it(self, no_config_file: Path) -> None:
+        settings = load_settings(None, providers={"bedrock": {"credentials": "chain"}})
+        assert settings.providers["bedrock"].credentials == "chain"
+
+
+class TestTheRebaseBudget:
+    def test_the_defaults_allow_a_bounded_round(self) -> None:
+        budget = BudgetSettings()
+        assert budget.rebase_run_usd == 2.0
+        assert budget.rebase_request_limit > 0
+        assert budget.rebase_tool_calls_limit > 0
+
+    def test_zero_is_the_off_switch_and_a_negative_is_refused(self) -> None:
+        assert BudgetSettings(rebase_run_usd=0.0).rebase_run_usd == 0.0
+        with pytest.raises(ValidationError):
+            BudgetSettings(rebase_run_usd=-1.0)
+
+    def test_a_project_can_overlay_it(self) -> None:
+        from sodbreak.models.project import ProjectConfig
+
+        config = ProjectConfig(id="beta", budget={"rebase_run_usd": 0.5})
+        assert Settings().for_project(config).budget.rebase_run_usd == 0.5

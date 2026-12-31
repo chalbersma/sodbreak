@@ -468,3 +468,56 @@ class TestGroom:
         code, _, err = run(capsys, "groom", "--library", str(tmp_path / "absent"))
         assert code == EXIT_USAGE
         assert "target library error" in err
+
+
+class TestReject:
+    """``reject`` sends a delivered issue back with a note the next cycle reads."""
+
+    @staticmethod
+    def deliver(records: MemoryRecordStore) -> None:
+        from test_web_reader import make_cycle, put_cycle
+
+        put_work(records, make_work_item(status=WorkItemStatus.DONE, leased=False))
+        put_cycle(records, make_cycle())
+
+    def test_a_delivered_issue_returns_to_the_queue(
+        self, capsys: pytest.CaptureFixture[str], records: MemoryRecordStore
+    ) -> None:
+        from test_web_reader import CYCLE_ID
+
+        self.deliver(records)
+        code, out, _ = run(capsys, "reject", ISSUE_KEY, "--cycle", CYCLE_ID, "--note", "wrong")
+        assert code == EXIT_OK
+        assert "back in the queue" in out
+        _, document = run_json(capsys, "show", ISSUE_KEY)
+        assert document["status"] == "queued"
+        assert document["discard_commits"] is True
+        assert document["requeued_by"].startswith("cli:")
+
+    def test_the_writer_refusal_is_one_line(
+        self, capsys: pytest.CaptureFixture[str], records: MemoryRecordStore
+    ) -> None:
+        from test_web_reader import CYCLE_ID
+
+        put_work(records, make_work_item(status=WorkItemStatus.RUNNING))
+        code, _, err = run(capsys, "reject", ISSUE_KEY, "--cycle", CYCLE_ID, "--note", "no")
+        assert code == EXIT_USAGE
+        assert "cannot reject" in err
+        assert "needs done" in err
+
+    def test_reject_needs_a_cycle_and_a_note(
+        self, capsys: pytest.CaptureFixture[str], records: MemoryRecordStore
+    ) -> None:
+        code, _, err = run(capsys, "reject", ISSUE_KEY, "--note", "no")
+        assert code == EXIT_USAGE
+        assert "needs --cycle" in err
+        code, _, err = run(capsys, "reject", ISSUE_KEY, "--cycle", "cy-1")
+        assert code == EXIT_USAGE
+        assert "--note" in err
+
+    def test_reject_needs_an_issue_key(
+        self, capsys: pytest.CaptureFixture[str], records: MemoryRecordStore
+    ) -> None:
+        code, _, err = run(capsys, "reject", "--cycle", "cy-1", "--note", "no")
+        assert code == EXIT_USAGE
+        assert "needs an issue key" in err

@@ -37,6 +37,7 @@ from sodbreak.models.council import (
 )
 from sodbreak.models.cycle import ActUnverified, Cycle, StageRecord
 from sodbreak.models.plan import Plan, PlanStep
+from sodbreak.models.project import Rejection
 from sodbreak.models.score import (
     ComplianceStatus,
     Direction,
@@ -162,7 +163,16 @@ INSTANCES: dict[type[BaseModel], BaseModel] = {
             "conversation_id": "conv-1",
         },
     ),
-    Cycle: make_cycle(stages=make_stages()),
+    Cycle: make_cycle(stages=make_stages()).model_copy(
+        update={"rejected_at": _NOW, "rejected_by": "you@example.com"}
+    ),
+    Rejection: Rejection(
+        issue_key="SOD-412",
+        cycle_id="cy-1",
+        note="the parser was rewritten for nothing",
+        by="you@example.com",
+        at=_NOW,
+    ),
     Lease: Lease(owner="worker-1", acquired_at=_NOW, expires_at=_NOW + dt.timedelta(hours=1)),
     # A running item carries no resolution, so the fixture sets one here rather than in the
     # shared builder. This class asks whether every field round trips, not whether the

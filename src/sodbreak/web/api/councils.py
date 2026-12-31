@@ -15,8 +15,10 @@ from typing import TYPE_CHECKING, Any
 from flask.views import MethodView
 from flask_smorest import Blueprint, abort
 
+from sodbreak.models.auth import Role
 from sodbreak.web.api.schemas import BallotSchema, CouncilRunSchema, TranscriptEventSchema
-from sodbreak.web.context import context
+from sodbreak.web.scope import scope
+from sodbreak.web.security import requires
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.models.council import Ballot, CouncilRun, TranscriptEvent
@@ -36,7 +38,7 @@ def _run(council_id: str) -> CouncilRun:
     :param council_id: The council id.
     :returns: The run.
     """
-    found = context().reader.council(council_id)
+    found = scope().reader.council(council_id)
     if found is None:
         abort(404, message=f"no council {council_id!r} is recorded")
     return found
@@ -45,6 +47,8 @@ def _run(council_id: str) -> CouncilRun:
 @blp.route("/councils/<council_id>")
 class CouncilDetail(MethodView):
     """What shape one council ran with, and what it cost."""
+
+    decorators = (requires(Role.WATCHER),)
 
     @blp.response(200, CouncilRunSchema)
     def get(self, council_id: str) -> CouncilRun:
@@ -60,6 +64,8 @@ class CouncilDetail(MethodView):
 class CouncilBallots(MethodView):
     """Every ballot one council collected."""
 
+    decorators = (requires(Role.WATCHER),)
+
     @blp.response(200, BallotSchema(many=True))
     def get(self, council_id: str) -> list[Ballot]:
         """Read the ballots of one council.
@@ -70,12 +76,14 @@ class CouncilBallots(MethodView):
         :param council_id: The council id.
         :returns: The ballots, in round then member order.
         """
-        return context().reader.ballots(council_id)
+        return scope().reader.ballots(council_id)
 
 
 @blp.route("/councils/<council_id>/transcript")
 class CouncilTranscript(MethodView):
     """The JSON Lines transcript of one council."""
+
+    decorators = (requires(Role.WATCHER),)
 
     @blp.response(200, TranscriptEventSchema(many=True))
     def get(self, council_id: str) -> list[TranscriptEvent]:
@@ -87,12 +95,14 @@ class CouncilTranscript(MethodView):
         :param council_id: The council id.
         :returns: The events, in the order the council wrote them.
         """
-        return context().reader.council_transcript(_run(council_id))
+        return scope().reader.council_transcript(_run(council_id))
 
 
 @blp.route("/councils/<council_id>/ballots/<int:round_number>")
 class CouncilRoundBallots(MethodView):
     """The ballots of one round."""
+
+    decorators = (requires(Role.WATCHER),)
 
     @blp.response(200, BallotSchema(many=True))
     def get(self, council_id: str, round_number: int) -> Any:
@@ -104,4 +114,4 @@ class CouncilRoundBallots(MethodView):
         """
         if round_number < 1:
             abort(422, message="a round number starts at 1")
-        return context().reader.ballots(council_id, round_number=round_number)
+        return scope().reader.ballots(council_id, round_number=round_number)

@@ -1,0 +1,126 @@
+{#
+  The profile page. A minted token renders once, on the response to the mint, and never
+  again. The store holds its id and nothing else.
+#}
+{% extends "base.html" %}
+{% block title %}Your profile{% endblock %}
+{% block heading %}{{ principal.user.label() }}{% endblock %}
+
+{% block content %}
+  <section class="card">
+    <h2>Who you are</h2>
+    <dl class="pairs">
+      <dt>id</dt><dd>{{ principal.id }}</dd>
+      <dt>signed in through</dt><dd>{{ principal.via }}</dd>
+      <dt>platform admin</dt><dd>{{ 'yes' if principal.is_admin else 'no' }}</dd>
+    </dl>
+    <h3>Your projects</h3>
+    {% if principal.is_admin %}
+      <p class="note">A platform admin reads and configures every project.</p>
+    {% endif %}
+    <table>
+      <thead><tr><th>Project</th><th>Role</th></tr></thead>
+      <tbody>
+        {% for project_id, role in roles %}
+          <tr><td>{{ project_id }}</td><td>{{ role }}</td></tr>
+        {% else %}
+          <tr><td colspan="2">No project names you in its members.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  {% if minted %}
+    <section class="card proposal">
+      <h2>Your new token</h2>
+      <p class="warn">
+        Copy it now. It is shown this once, and sodbreak stores only its id.
+      </p>
+      <pre>{{ minted }}</pre>
+      <p class="note">
+        Send it as <code>Authorization: Bearer &lt;token&gt;</code> on every API request.
+      </p>
+    </section>
+  {% endif %}
+
+  <section class="card">
+    <h2>API tokens</h2>
+    {% if tokens_enabled %}
+      <form method="post" action="{{ url_for('me.mint') }}">
+        {{ token_form.hidden_tag() }}
+        <p class="field">
+          {{ token_form.name.label }} {{ token_form.name(size=24) }}
+          <span class="meta">{{ token_form.name.description }}</span>
+        </p>
+        <p class="field">
+          {{ token_form.days.label }} {{ token_form.days(min=1, max=max_days) }}
+          <span class="meta">At most {{ max_days }} days.</span>
+        </p>
+        {{ token_form.mint(class="button primary") }}
+      </form>
+    {% else %}
+      <p class="warn">
+        This deployment set no signing key, so it mints no API token. Set
+        <code>SODBREAK_API_TOKEN_KEY</code> or <code>SODBREAK_WEB_SECRET_KEY</code>.
+      </p>
+    {% endif %}
+    <table>
+      <thead>
+        <tr><th>Name</th><th>Created</th><th>Expires</th><th>Last used</th><th>State</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for token in tokens %}
+          <tr>
+            <td>{{ token.name }}</td>
+            <td>{{ token.created_at.strftime('%Y-%m-%d') }}</td>
+            <td>{{ token.expires_at.strftime('%Y-%m-%d') }}</td>
+            <td>{{ token.last_used_at.strftime('%Y-%m-%d %H:%M') if token.last_used_at else 'never' }}</td>
+            <td>
+              {% if token.revoked_at %}
+                <span class="tag warn">revoked</span>
+              {% elif not token.is_live(now) %}
+                <span class="tag warn">expired</span>
+              {% else %}
+                <span class="tag ok">live</span>
+              {% endif %}
+            </td>
+            <td>
+              {% if token.is_live(now) %}
+                <form method="post" action="{{ url_for('me.revoke', jti=token.jti) }}">
+                  {{ revoke_form.hidden_tag() }}
+                  {{ revoke_form.revoke(class="button") }}
+                </form>
+              {% endif %}
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="6">You hold no API token.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Sessions</h2>
+    <table>
+      <thead><tr><th>Opened</th><th>Expires</th><th>Browser</th></tr></thead>
+      <tbody>
+        {% for session in sessions %}
+          <tr>
+            <td>{{ session.created_at.strftime('%Y-%m-%d %H:%M') }}</td>
+            <td>{{ session.expires_at.strftime('%Y-%m-%d %H:%M') }}</td>
+            <td>{{ session.user_agent or 'unknown' }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="3">No browser session is open. You are signed in another way.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% if sessions %}
+      <form method="post" action="{{ url_for('me.close_all') }}">
+        {{ close_form.hidden_tag() }}
+        {{ close_form.close(class="button") }}
+      </form>
+    {% endif %}
+  </section>
+{% endblock %}

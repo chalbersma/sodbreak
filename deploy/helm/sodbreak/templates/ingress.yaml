@@ -1,7 +1,10 @@
 {{/*
-The dashboard has no authentication. An Ingress publishes it, so whoever reaches the host
-reaches every page, including the buttons that write a record a worker then acts on. Put an
-authenticating proxy in front of it, or keep this off and use `make port-forward`.
+The dashboard authenticates every request. A page needs a session an OIDC login opened, and
+an API call needs a bearer token, so publishing the host grants nothing on its own. What the
+Ingress needs is the issuer and the client id in the ConfigMap and the client secret in the
+Secret, or every page answers with a login redirect nobody can follow. A release that sets
+SODBREAK_AUTH_DEV_USER must keep this off, because that value signs every request in as an
+admin and `make port-forward` is the only safe way to reach it.
 */}}
 {{- if .Values.ingress.enabled }}
 apiVersion: networking.k8s.io/v1

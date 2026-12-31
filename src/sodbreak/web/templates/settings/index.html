@@ -1,93 +1,122 @@
 {#
-  The settings page. It edits no configuration, and it carries one control.
-
-  The queue switch is the one write here. It is not a configuration write. The switch lives
-  on the project record, a worker reads it from there, and the dashboard carries the same
-  control.
+  The platform settings page, for an admin. It edits no configuration file. The users
+  section is the one place it writes, and every write there is a form post to the admin
+  blueprint.
 
   No value of a secret renders here. A credential shows as a variable name and a set or
   unset state. The configuration block comes from Settings.redacted, so a set secret renders
   as a mask and an unset one renders as null.
 #}
 {% extends "base.html" %}
-{% block title %}Settings{% endblock %}
-{% block heading %}Settings{% endblock %}
+{% block title %}Platform settings{% endblock %}
+{% block heading %}Platform settings{% endblock %}
 
 {% block content %}
   <p class="lead">
-    What this process resolved. The page edits no configuration, so a change goes in
-    <code>config/sodbreak.toml</code> or in the environment, and the process restarts. The
-    worker queue below is the one thing here a person can change without a restart.
+    What this process resolved, and who the platform knows. The page edits no configuration
+    file, so a change to a process-wide table goes in <code>config/sodbreak.toml</code> or in
+    the environment, and the process restarts. A change to one project goes on that project's
+    own settings page.
   </p>
   <p class="warn">
     No credential value renders on this page. A secret shows as a variable name and a set or
     unset state.
   </p>
 
-  {#
-    The worker section. The dashboard carries the same switch, because a pause is what a
-    person reaches for when something is going wrong and it should not take three clicks.
-    It is here as well because this is the page a person opens to ask what the worker is
-    doing, and holding it is the next thing they want.
-
-    `queue` is None when the record store did not answer. The section then says so and
-    offers no button, rather than rendering a control that cannot write.
-  #}
-  <h2>The worker queue</h2>
+  <h2>Login and secrets</h2>
   <div class="card">
     <dl class="pairs">
-      <dt>worker</dt>
+      <dt>login</dt><dd>{{ login }}</dd>
+      <dt>project secrets</dt>
       <dd>
-        <span class="tag {{ worker_fleet.tone }}">{{ worker_fleet.label }}</span>
-        {{ worker_fleet.detail }}
-      </dd>
-      {% if queue is not none %}
-        <dt>queue</dt>
-        <dd>
-          {% if queue.queue_paused %}
-            <span class="tag warn">paused</span> No worker claims anything new.
-          {% else %}
-            <span class="tag ok">running</span> A worker claims the next issue on its next
-            poll.
-          {% endif %}
-        </dd>
-        {% if queue.paused_by %}
-          <dt>last set by</dt>
-          <dd>
-            {{ queue.paused_by }}
-            {%- if queue.paused_at %} at {{ queue.paused_at.strftime('%Y-%m-%d %H:%M UTC') }}
-            {%- endif -%}
-            .
-          </dd>
+        {% if secrets_key_set %}
+          <span class="tag ok">key set</span> Owners may set secrets on their projects.
+        {% else %}
+          <span class="tag warn">no key</span> Set <code>SODBREAK_SECRETS_KEY</code> to let an owner set a secret.
         {% endif %}
-      {% endif %}
+      </dd>
     </dl>
+  </div>
 
-    {% if queue is none %}
-      <p class="warn">
-        The record store did not answer, so this page cannot read the queue switch or change
-        it. The backends below still report what this process resolved.
-      </p>
-    {% elif queue.queue_paused %}
-      <p>
-        The queue is paused. No worker claims a new issue, a requested Act turn, a requested
-        score, or a framework groom. A cycle that was already running when the pause arrived
-        finishes.
-      </p>
-      <form method="post" action="{{ url_for('dashboard.pause') }}">
-        {{ pause_form.hidden_tag() }}
-        {{ pause_form.resume(class="button primary") }}
-      </form>
+  <h2>Projects</h2>
+  <div class="card">
+    {% if projects is none %}
+      <p class="warn">The record store did not answer, so this page cannot list the projects.</p>
     {% else %}
-      <p class="note">
-        Pausing holds every new pickup. It does not stop a cycle that is already running, and
-        it takes up to one poll interval to take effect.
-      </p>
-      <form method="post" action="{{ url_for('dashboard.pause') }}">
-        {{ pause_form.hidden_tag() }}
-        {{ pause_form.pause(class="button") }}
-      </form>
+      <table>
+        <thead><tr><th>Project</th><th>Enabled</th><th>Jira</th><th>Repository</th><th>Owners</th></tr></thead>
+        <tbody>
+          {% for project in projects %}
+            <tr class="{{ 'inactive' if not project.enabled }}">
+              <td><a href="{{ url_for('project_settings.index', project_id=project.id) }}">{{ project.title() }}</a></td>
+              <td>{{ 'yes' if project.enabled else 'no' }}</td>
+              <td>{{ project.jira.epic or 'no epic' }}</td>
+              <td>{{ project.forge.org }}/{{ project.forge.repo }}</td>
+              <td>{% for user_id, role in project.acl.items() if role == 'owner' %}{{ user_id }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
+            </tr>
+          {% else %}
+            <tr><td colspan="5">No project exists yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
     {% endif %}
+    <p><a class="button" href="{{ url_for('admin.new_project') }}">Create a project</a></p>
+  </div>
+
+  <h2>Users</h2>
+  <div class="card">
+    <p class="note">
+      A person exists here after their first login, or once an admin or an owner names them.
+      A role belongs to a project and sits on that project's settings page. The admin flag
+      belongs to the platform and sits here.
+    </p>
+    {% if users is none %}
+      <p class="warn">The record store did not answer, so this page cannot list the users.</p>
+    {% else %}
+      <table>
+        <thead><tr><th>User</th><th>Kind</th><th>Admin</th><th>State</th><th>Last login</th><th></th></tr></thead>
+        <tbody>
+          {% for user in users %}
+            <tr class="{{ 'inactive' if user.disabled }}">
+              <td title="{{ user.subject or 'no pinned identity' }}">{{ user.label() }}{% if user.display_name %} <span class="meta">{{ user.id }}</span>{% endif %}</td>
+              <td>{{ user.kind }}</td>
+              <td>{{ 'yes' if user.is_admin else 'no' }}</td>
+              <td>{{ 'disabled' if user.disabled else 'active' }}</td>
+              <td>{{ user.last_login_at.strftime('%Y-%m-%d %H:%M') if user.last_login_at else 'never' }}</td>
+              <td>
+                <form class="inline" method="post" action="{{ url_for('admin.toggle_admin') }}">
+                  {{ user_form.hidden_tag() }}
+                  <input type="hidden" name="user_id" value="{{ user.id }}">
+                  <button class="button" type="submit" name="apply" value="1">{{ 'Revoke admin' if user.is_admin else 'Make admin' }}</button>
+                </form>
+                <form class="inline" method="post" action="{{ url_for('admin.toggle_disabled') }}">
+                  {{ user_form.hidden_tag() }}
+                  <input type="hidden" name="user_id" value="{{ user.id }}">
+                  <button class="button" type="submit" name="apply" value="1">{{ 'Enable' if user.disabled else 'Disable' }}</button>
+                </form>
+                {% if user.subject %}
+                  <form class="inline" method="post" action="{{ url_for('admin.reset_subject') }}">
+                    {{ user_form.hidden_tag() }}
+                    <input type="hidden" name="user_id" value="{{ user.id }}">
+                    <button class="button" type="submit" name="apply" value="1">Reset identity</button>
+                  </form>
+                {% endif %}
+              </td>
+            </tr>
+          {% else %}
+            <tr><td colspan="6">Nobody has logged in yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
+    <form method="post" action="{{ url_for('admin.ensure_user') }}">
+      {{ ensure_form.hidden_tag() }}
+      <p class="field">
+        {{ ensure_form.user_id.label }} {{ ensure_form.user_id(size=40) }}
+        <span class="meta">{{ ensure_form.user_id.description }}</span>
+      </p>
+      {{ ensure_form.create(class="button") }}
+    </form>
   </div>
 
   <h2>Model backends</h2>
@@ -143,7 +172,8 @@
   <h2>Council seats</h2>
   <p class="note">
     Council code names a role and never a model, so the <code>[models]</code> table swaps the
-    whole mix from one place. A seat that cannot start names the value that would fix it.
+    whole mix from one place. A seat that cannot start names the value that would fix it. A
+    project may point a role elsewhere on its own settings page.
   </p>
   <table>
     <thead>
@@ -175,7 +205,9 @@
     The loader reads these in increasing order of precedence.
     <code>SODBREAK_CONFIG_FILE</code> replaces the whole list. A path given as
     <code>sodbreak serve --config</code> does not appear, because the settings resolve before
-    the application is built and nothing records it.
+    the application is built and nothing records it. The <code>[project]</code>,
+    <code>[jira]</code>, and <code>[forge]</code> tables seed the first project on a fresh
+    store and change nothing afterwards.
   </p>
   <table>
     <thead>

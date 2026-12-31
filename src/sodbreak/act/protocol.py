@@ -30,6 +30,7 @@ An approval request is data, not a prompt
 :var REPAIRER_ROLE: The ``[models]`` key the repair pass reads. It sits beside
     :data:`ACTOR_ROLE` for the same reason, and it falls back to it when the table holds no
     such key.
+:var REBASER_ROLE: The ``[models]`` key a conflicting rebase reads, with the same fallback.
 :var ALL_STEPS: What an empty :attr:`ActRequest.step_ids` means, for a reader of a log line.
 
 :class:`~sodbreak.models.cycle.ActUnverified` is re-exported here, because an executor
@@ -60,6 +61,7 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
 __all__ = [
     "ACTOR_ROLE",
     "ALL_STEPS",
+    "REBASER_ROLE",
     "REPAIRER_ROLE",
     "ActError",
     "ActEvent",
@@ -81,6 +83,10 @@ ACTOR_ROLE = "actor"
 #: The ``[models]`` key the repair pass reads. A table with no such key falls back to
 #: :data:`ACTOR_ROLE`, so the pass runs for a deployment that never configured it.
 REPAIRER_ROLE = "repairer"
+
+#: The ``[models]`` key the rebase ask reads when a rebase conflicts. It falls back to
+#: :data:`ACTOR_ROLE` the same way, and for the same reason.
+REBASER_ROLE = "rebaser"
 
 #: A request with no step ids runs the whole plan. The constant names that for a reader.
 ALL_STEPS = "all"
@@ -220,6 +226,9 @@ class ActRequest:
         :meth:`run_id`. See :class:`~sodbreak.act.conversations.BlobConversationStore`.
     :ivar instruction: What a person told the run to do. A value here replaces the built
         prompt, because the history already carries the task.
+    :ivar history: What a person rejected on earlier cycles of this issue, rendered as one
+        line per rejection. :func:`~sodbreak.act.harness.act_prompt` carries it between the
+        issue and the plan, so the agent reads the notes the plan was written against.
     :ivar deferred_tool_results: The approvals a person answered. The executor passes them
         to ``agent.run``, so the run goes on from the tool call rather than from zero.
     :ivar turn: Which conversational turn this is, counting from zero. A turn above zero
@@ -238,6 +247,7 @@ class ActRequest:
     attempt: int = 0
     conversation_id: str | None = None
     instruction: str = ""
+    history: str = ""
     deferred_tool_results: DeferredToolResults | None = None
     turn: int = 0
 

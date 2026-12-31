@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title %}Queue{% endblock %}
+{% block heading %}Queue{% endblock %}
+
+{% block content %}
+  <p class="lead">
+    What runs or waits across every project you may read. Each row names its project, and
+    each link steps into it.
+  </p>
+
+  {% for project_id, reason in queue.errors.items() %}
+    <p class="warn">{{ queue.titles[project_id] }}: the record store did not answer. {{ reason }}</p>
+  {% endfor %}
+
+  <section>
+    <h2>Cycles running or waiting</h2>
+    <table>
+      <thead><tr><th>Project</th><th>Cycle</th><th>Status</th><th>Issue</th><th>Started</th></tr></thead>
+      <tbody>
+        {% for cycle in queue.cycles %}
+          <tr>
+            <td><a href="{{ url_for('dashboard.index', project_id=cycle.project_id) }}">{{ queue.titles.get(cycle.project_id, cycle.project_id) }}</a></td>
+            <td><a href="{{ url_for('cycles.detail', project_id=cycle.project_id, cycle_id=cycle.id) }}">{{ cycle.id }}</a></td>
+            <td class="status-{{ cycle.status }}">{{ cycle.status }}</td>
+            <td>
+              {% if cycle.work_item_key %}
+                <a href="{{ url_for('work.detail', project_id=cycle.project_id, issue_key=cycle.work_item_key) }}">{{ cycle.work_item_key }}</a>
+              {% endif %}
+            </td>
+            <td>{{ cycle.created_at.strftime('%Y-%m-%d %H:%M') if cycle.created_at else '' }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="5">No cycle runs or waits.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Work a worker may still touch</h2>
+    <table>
+      <thead><tr><th>Project</th><th>Issue</th><th>Status</th><th>Lease</th><th>Summary</th></tr></thead>
+      <tbody>
+        {% for item in queue.work %}
+          <tr>
+            <td><a href="{{ url_for('dashboard.index', project_id=item.project_id) }}">{{ queue.titles.get(item.project_id, item.project_id) }}</a></td>
+            <td><a href="{{ url_for('work.detail', project_id=item.project_id, issue_key=item.key) }}">{{ item.key }}</a></td>
+            <td class="status-{{ item.status }}">{{ item.status }}</td>
+            <td>{{ item.lease.owner if item.lease else '' }}</td>
+            <td>{{ item.summary }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="5">No work is queued, leased, or running.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Questions waiting on a person</h2>
+    <table>
+      <thead><tr><th>Project</th><th>Issue</th><th>Question</th><th>Asked</th></tr></thead>
+      <tbody>
+        {% for question in queue.questions %}
+          <tr>
+            <td><a href="{{ url_for('dashboard.index', project_id=question.project_id) }}">{{ queue.titles.get(question.project_id, question.project_id) }}</a></td>
+            <td><a href="{{ url_for('work.detail', project_id=question.project_id, issue_key=question.issue_key) }}">{{ question.issue_key }}</a></td>
+            <td><a href="{{ url_for('questions.detail', project_id=question.project_id, issue_key=question.issue_key, question_id=question.id) }}">{{ question.text }}</a></td>
+            <td>{{ question.created_at.strftime('%Y-%m-%d %H:%M') if question.created_at else '' }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="4">No question waits.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Turns a worker has not finished</h2>
+    <table>
+      <thead><tr><th>Project</th><th>Cycle</th><th>Status</th><th>Asked by</th><th>Message</th></tr></thead>
+      <tbody>
+        {% for ask in queue.asks %}
+          <tr>
+            <td><a href="{{ url_for('dashboard.index', project_id=ask.project_id) }}">{{ queue.titles.get(ask.project_id, ask.project_id) }}</a></td>
+            <td><a href="{{ url_for('cycles.detail', project_id=ask.project_id, cycle_id=ask.cycle_id) }}">{{ ask.cycle_id }}</a></td>
+            <td>{{ ask.status }}</td>
+            <td>{{ ask.asked_by }}</td>
+            <td>{{ ask.message }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="5">No turn waits on a worker.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+{% endblock %}
