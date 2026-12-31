@@ -25,6 +25,7 @@ from pydantic import ValidationError
 from werkzeug.wrappers import Response
 
 from sodbreak.config import BudgetSettings
+from sodbreak.llm.providers import resolve_providers
 from sodbreak.logging import get_logger
 from sodbreak.models.auth import Role
 from sodbreak.models.project import ProjectConfig, SecretKind
@@ -45,6 +46,7 @@ from sodbreak.web.forms import (
     TargetOverrideForm,
 )
 from sodbreak.web.scope import scope
+from sodbreak.web.seats import seat_rows
 from sodbreak.web.security import actor, requires
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
@@ -195,8 +197,11 @@ def index() -> str:
         disabled_targets=set(config.disabled_targets),
         target_form=TargetOverrideForm(),
         target_id_form=TargetIdForm(),
-        models=sorted(config.models.items()),
-        global_models=sorted(ctx.settings.models.items()),
+        model_rows=seat_rows(
+            ctx.settings.models,
+            resolve_providers(ctx.settings.providers),
+            overrides=config.models,
+        ),
         model_form=ModelOverrideForm(),
         remove_form=RemoveKeyForm(),
         budget=sorted(config.budget.items()),

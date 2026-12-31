@@ -253,6 +253,7 @@ legacy-stack-config: ## Resolve compose.yaml and print it. It prints your real t
 
 CHART        := deploy/helm/sodbreak
 RELEASE      ?= sodbreak
+FORWARD_PORT ?= 8000
 NAMESPACE    ?= sodbreak
 CLUSTER      ?= sodbreak
 KUBE_CONTEXT ?= k3d-$(CLUSTER)
@@ -422,8 +423,41 @@ undeploy-local: ## Remove the release and keep the stored records
 	$(HELM) uninstall $(RELEASE) --kube-context $(KUBE_CONTEXT) --namespace $(NAMESPACE)
 
 .PHONY: port-forward
-port-forward: ## Serve the dashboard on http://127.0.0.1:8000
-	$(KUBECTL) port-forward svc/$(RELEASE) 8000:80
+port-forward: ## Serve the dashboard on http://127.0.0.1:8000, and reconnect when the pod rolls
+	# kubectl pins a forward to one pod even when given a Service, so every `make
+	# deploy-local` kills it with "lost connection to pod". The loop starts a new forward
+	# when that happens, so a forward left running in another terminal follows the
+	# release. A bind failure is not retried: another forward already holds the port, and
+	# `make port-forward-restart` is the way to replace it.
+	# `|| true` because .SHELLFLAGS carries -e, and kubectl exits 1 on the lost connection
+	# this loop exists to survive.
+	@while :; do \
+		$(KUBECTL) port-forward svc/$(RELEASE) $(FORWARD_PORT):80 || true; \
+		if lsof -nP -iTCP:$(FORWARD_PORT) -sTCP:LISTEN >/dev/null 2>&1; then \
+			echo "port-forward: something else holds port $(FORWARD_PORT). A stale forward? Run: make port-forward-restart"; \
+			exit 1; \
+		fi; \
+		if ! $(KUBECTL) get svc/$(RELEASE) >/dev/null 2>&1; then \
+			echo "port-forward: the release is not installed, so there is nothing to forward to"; \
+			exit 1; \
+		fi; \
+		echo "port-forward: the pod went away, reconnecting in 2s"; \
+		sleep 2; \
+	done
+
+.PHONY: port-forward-stop
+port-forward-stop: ## Stop every kubectl forward of this release, wherever it was started
+	# Scoped to kubectl forwards of this release rather than to whatever listens on the
+	# port, so `make dev` on the same port is left alone. The bracket in `[k]ubectl` keeps
+	# the pattern from matching the shell that runs this very line, which carries the
+	# pattern in its own command line. It also takes the `make port-forward` loop that
+	# started the forward, so the old loop cannot reconnect and fight the new one.
+	-@pkill -f "[k]ubectl.*port-forward svc/$(RELEASE) $(FORWARD_PORT):80" && echo "stopped the old forward" || echo "no forward was running"
+
+.PHONY: port-forward-restart
+port-forward-restart: port-forward-stop ## Replace a stale forward with a fresh one
+	@sleep 1
+	@$(MAKE) --no-print-directory port-forward
 
 .PHONY: k8s-logs
 k8s-logs: ## Follow the logs from every pod in the release

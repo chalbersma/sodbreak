@@ -26,6 +26,7 @@ Submodules
    sodbreak.web.forms
    sodbreak.web.reader
    sodbreak.web.scope
+   sodbreak.web.seats
    sodbreak.web.security
    sodbreak.web.writer
    sodbreak.web.wsgi

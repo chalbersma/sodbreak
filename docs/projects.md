@@ -69,9 +69,14 @@ targets
   the overlaid registry for every cycle and every requested score.
 
 models
-: One row per council role, mapping it to a model string for this project alone. The settings
-  the worker derives lay these over the global `[models]` table, so a project can run a
-  cheaper actor without touching the file.
+: The council seats table the platform settings page shows, for this project, with one
+  column added. Every role the project runs lists with the model it reaches, the backend it
+  lands on, whether this process can start it, and the unset value that would fix a seat
+  that cannot. The added column says where the model came from. `platform default` means
+  the role reads the global `[models]` table. `this project` means an owner named a model
+  for this project alone, and the row shows the platform default it replaced beside it. The
+  settings the worker derives lay the overrides over the global table, so a project can run
+  a cheaper actor without touching the file.
 
 budget
 : Any field of `[budget]`, overlaid the same way. An unknown field is refused, and the merged

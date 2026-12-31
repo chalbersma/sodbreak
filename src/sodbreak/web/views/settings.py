@@ -38,6 +38,7 @@ from flask import Blueprint, render_template
 from sodbreak.storage.base import StorageError
 from sodbreak.web.context import context
 from sodbreak.web.forms import EnsureUserForm, UserIdForm
+from sodbreak.web.seats import seat_rows
 from sodbreak.web.security import requires_admin
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
@@ -73,7 +74,7 @@ def index() -> str:
         ensure_form=EnsureUserForm(),
         user_form=UserIdForm(),
         backends=_backends(providers),
-        roles=_roles(settings.models, providers),
+        roles=seat_rows(settings.models, providers),
         config=json.dumps(settings.redacted(), indent=2, sort_keys=True, default=str),
         config_paths=_config_paths(),
         secrets_key_set=settings.secrets_key is not None
@@ -180,45 +181,6 @@ def _argument(arg: Any, present: tuple[str, ...]) -> dict[str, Any]:
         "state": state,
         "default": "" if arg.secret else (arg.default or ""),
     }
-
-
-def _roles(
-    models: Mapping[str, str],
-    providers: Mapping[str, ProviderSpec],
-) -> list[dict[str, Any]]:
-    """Map every council seat to the backend it lands on.
-
-    A role whose prefix the registry does not carry reports that rather than failing.
-    pydantic-ai reads more prefixes than sodbreak declares, so the registry makes no claim
-    about one it does not hold.
-
-    :param models: The ``[models]`` table.
-    :param providers: The effective backend table.
-    :returns: One row per role, in role order.
-    """
-    from sodbreak.llm.providers import missing_for_model, options_for, provider_for_model
-
-    resolved: dict[str, dict[str, Any]] = {}
-    for model in models.values():
-        spec = provider_for_model(model, providers=providers)
-        if spec is not None and spec.name not in resolved:
-            resolved[spec.name] = options_for(spec.name, providers=providers)
-
-    rows: list[dict[str, Any]] = []
-    for role, model in sorted(models.items()):
-        spec = provider_for_model(model, providers=providers)
-        options = resolved.get(spec.name, {}) if spec is not None else {}
-        missing = missing_for_model(model, options=options, providers=providers)
-        rows.append(
-            {
-                "role": role,
-                "model": model,
-                "backend": spec.name if spec is not None else "not in the registry",
-                "state": "fail" if missing else "pass",
-                "missing": ", ".join(missing),
-            }
-        )
-    return rows
 
 
 def _config_paths() -> list[dict[str, Any]]:

@@ -189,31 +189,58 @@
   <h2>Models</h2>
   <div class="card">
     <p class="note">
-      The global <code>[models]</code> table applies unless a row below names the role. A
-      model key the provider needs can come from this project's secrets.
+      Every council seat this project runs, the model it reaches, and whether this process
+      can start it. Council code names a role and never a model, so a seat reads the platform
+      <code>[models]</code> table until a row here names it for this project alone. A seat
+      that cannot start names the value that would fix it.
     </p>
     <table>
-      <thead><tr><th>Role</th><th>Model here</th><th>Global model</th><th></th></tr></thead>
+      <thead>
+        <tr>
+          <th>Role</th>
+          <th>Model</th>
+          <th>Source</th>
+          <th>Backend</th>
+          <th>State</th>
+          <th>Unset and required</th>
+          <th></th>
+        </tr>
+      </thead>
       <tbody>
-        {% for role, model in models %}
-          <tr>
-            <td>{{ role }}</td>
-            <td><code>{{ model }}</code></td>
-            <td><code>{{ dict(global_models).get(role, '') }}</code></td>
+        {% for row in model_rows %}
+          <tr class="status-{{ row.state }}">
+            <td>{{ row.role }}</td>
             <td>
-              <form method="post" action="{{ url_for('project_settings.remove_model') }}">
-                {{ remove_form.hidden_tag() }}
-                <input type="hidden" name="key" value="{{ role }}">
-                {{ remove_form.remove(class="button") }}
-              </form>
+              <code>{{ row.model }}</code>
+              {% if row.default %}
+                <span class="meta">platform default: <code>{{ row.default }}</code></span>
+              {% endif %}
+            </td>
+            <td>
+              {% if row.source == 'platform' %}
+                <span class="tag" title="This project sets no model for this role, so it reads the platform [models] table.">platform default</span>
+              {% else %}
+                <span class="tag ok" title="This project names its own model for this role.">this project</span>
+              {% endif %}
+            </td>
+            <td>{{ row.backend }}</td>
+            <td>{{ 'ready' if row.state == 'pass' else 'cannot start' }}</td>
+            <td>{{ row.missing }}</td>
+            <td>
+              {% if row.source == 'project' %}
+                <form method="post" action="{{ url_for('project_settings.remove_model') }}">
+                  {{ remove_form.hidden_tag() }}
+                  <input type="hidden" name="key" value="{{ row.role }}">
+                  {{ remove_form.remove(class="button") }}
+                </form>
+              {% endif %}
             </td>
           </tr>
         {% else %}
-          <tr><td colspan="4">Every role reads the global table.</td></tr>
+          <tr><td colspan="7">The platform names no model role, so nothing can run.</td></tr>
         {% endfor %}
       </tbody>
     </table>
-    <p class="note">Global roles: {% for role, model in global_models %}<code>{{ role }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</p>
     <form method="post" action="{{ url_for('project_settings.save_model') }}">
       {{ model_form.hidden_tag() }}
       {{ field(model_form.role, 24) }}

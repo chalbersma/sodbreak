@@ -206,6 +206,56 @@ class TestTargets:
 
 
 class TestModelsAndBudget:
+    def test_every_platform_role_lists_as_a_platform_default(
+        self, app: Flask, client: FlaskClient
+    ) -> None:
+        """An owner reads what the project will run without opening the platform page."""
+        body = client.get(SETTINGS).text
+        platform = catalog_of(app).settings_for(PROJECT_ID).models
+        assert platform
+        for role, model in platform.items():
+            assert f"<td>{role}</td>" in body
+            assert f"<code>{model}</code>" in body
+        assert body.count("platform default</span>") == len(platform)
+        assert "this project</span>" not in body
+
+    def test_the_table_says_whether_each_seat_can_start(
+        self, app: Flask, client: FlaskClient
+    ) -> None:
+        """The same columns the platform page shows, so an owner reads one shape."""
+        body = client.get(SETTINGS).text
+        for heading in ("<th>Backend</th>", "<th>State</th>", "<th>Unset and required</th>"):
+            assert heading in body
+        platform = catalog_of(app).settings_for(PROJECT_ID).models
+        assert body.count('<tr class="status-') == len(platform)
+        assert "<td>ready</td>" in body or "<td>cannot start</td>" in body
+
+    def test_an_override_the_registry_cannot_read_says_so(self, client: FlaskClient) -> None:
+        post(client, "models", role="actor", model="nowhere:model")
+        body = client.get(SETTINGS).text
+        assert "not in the registry" in body
+
+    def test_an_override_reads_as_this_project_beside_the_default(
+        self, app: Flask, client: FlaskClient
+    ) -> None:
+        platform = catalog_of(app).settings_for(PROJECT_ID).models
+        role, default = next(iter(sorted(platform.items())))
+        post(client, "models", role=role, model="test:override")
+        body = client.get(SETTINGS).text
+        assert "this project</span>" in body
+        assert "<code>test:override</code>" in body
+        assert f"platform default: <code>{default}</code>" in body
+        assert body.count("platform default</span>") == len(platform) - 1
+
+    def test_an_override_for_a_role_the_platform_lacks_still_lists(
+        self, client: FlaskClient
+    ) -> None:
+        post(client, "models", role="house.role", model="test:house")
+        body = client.get(SETTINGS).text
+        assert "<td>house.role</td>" in body
+        assert "<code>test:house</code>" in body
+        assert "platform default: <code></code>" not in body
+
     def test_a_model_override_sets_and_removes(self, app: Flask, client: FlaskClient) -> None:
         post(client, "models", role="actor", model="test")
         assert catalog_of(app).require(PROJECT_ID).models == {"actor": "test"}

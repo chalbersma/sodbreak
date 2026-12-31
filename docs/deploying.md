@@ -64,6 +64,7 @@ $ make cluster-up      # create the k3d cluster
 $ make image-load      # build the images and import them
 $ make deploy-local    # install or upgrade the release
 $ make port-forward    # dashboard on http://127.0.0.1:8000
+$ make port-forward-restart  # replace a forward another terminal left behind
 $ make k8s-ps          # pods, services, claims
 $ make k8s-logs        # follow every container
 $ make undeploy-local  # remove the release, keep the records
