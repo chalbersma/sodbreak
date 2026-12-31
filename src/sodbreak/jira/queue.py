@@ -44,7 +44,15 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.jira.client import JiraClient
     from sodbreak.storage.base import RecordStore
 
-__all__ = ["RESET_FLAGS", "WorkQueue", "clear_reset_flags", "work_record", "worker_id"]
+__all__ = [
+    "RESET_FLAGS",
+    "WorkQueue",
+    "clear_reset_flags",
+    "record_branch",
+    "record_branch_tips",
+    "work_record",
+    "worker_id",
+]
 
 #: The fields that ask one cycle to move the work branch before it starts. Each one applies
 #: to one cycle, so each one clears as soon as the move runs.
@@ -112,6 +120,60 @@ def clear_reset_flags(records: RecordStore, issue_key: str) -> WorkItem | None:
     ):
         return None
     return cleared
+
+
+def _update_item(records: RecordStore, issue_key: str, **changes: object) -> WorkItem | None:
+    """Rewrite a few fields of one stored work item, under a conditional write.
+
+    The engine and the summary channel hold a record store and no queue, and each has one
+    small fact to put on the item. A read, a copy, and a conditional write keep a lost race
+    from clobbering a lease somebody else just took.
+
+    :param records: The record store.
+    :param issue_key: The Jira issue key.
+    :param changes: The fields to replace.
+    :returns: The updated item, or ``None`` when the store holds no such item or another
+        writer got there first.
+    """
+    pk, sk = work_key(issue_key)
+    record = records.get(pk, sk)
+    if record is None:
+        return None
+    item = WorkItem.model_validate(record.data)
+    updated = item.model_copy(update={**changes, "updated_at": _now()})
+    if not records.put_if_unchanged(
+        work_record(updated, version=record.version + 1), record.version
+    ):
+        return None
+    return updated
+
+
+def record_branch(records: RecordStore, issue_key: str, branch: str) -> WorkItem | None:
+    """Write the branch a cycle actually worked on back onto the item.
+
+    The claim names ``{prefix}{key}/default``, and the workspace may answer with the bare
+    legacy branch instead, because git cannot hold both. The item has to say which one the
+    pull request and the next cycle use, so the engine records the answer here.
+
+    :param records: The record store.
+    :param issue_key: The Jira issue key.
+    :param branch: The branch the workspace is on.
+    :returns: The updated item, or ``None`` when nothing changed or the write lost.
+    """
+    return _update_item(records, issue_key, branch=branch)
+
+
+def record_branch_tips(
+    records: RecordStore, issue_key: str, tips: dict[str, str]
+) -> WorkItem | None:
+    """Write the commit each branch of the issue points at, as the last gather saw them.
+
+    :param records: The record store.
+    :param issue_key: The Jira issue key.
+    :param tips: Branch name to tip sha.
+    :returns: The updated item, or ``None`` when the store holds no item or the write lost.
+    """
+    return _update_item(records, issue_key, branch_tips=dict(tips))
 
 
 def worker_id() -> str:

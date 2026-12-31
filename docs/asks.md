@@ -90,6 +90,8 @@ the git commands on purpose.
 
 The run writes a `rebase` stage record on the cycle, with the transcript as a blob, so the
 cycle page shows it beside the four stages. The weekly summary draws the rebase as a
-milestone and every commit a person pushed as a milestone of its own, by its seven character
-sha and its author. `budget.rebase_run_usd = 0.0` lets a clean rebase through and abandons
-one that conflicts rather than asking a model.
+milestone. The commits a person pushed that the rebase carried along are not rows of the
+rebase: the summary gathers every commit on every branch of the issue off origin on each
+publish, and draws each one as a milestone at the moment its author made it. See
+[the weekly summary](jira.md#branches-a-person-can-push). `budget.rebase_run_usd = 0.0` lets
+a clean rebase through and abandons one that conflicts rather than asking a model.

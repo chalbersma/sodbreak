@@ -445,6 +445,14 @@ class JiraSettings(BaseModel):
         default=DEFAULT_TIMEZONE,
         description="The IANA zone that names the day in a summary comment. Stored times stay UTC.",
     )
+    summary_sweep_seconds: int = Field(
+        default=900,
+        ge=0,
+        description=(
+            "How often the groom looks at origin for commits people pushed to an issue's "
+            "branches and closes yesterday's paragraph. 0 sweeps on every groom."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -742,9 +750,12 @@ class BudgetSettings(BaseModel):
     rebase_request_limit: int = Field(default=40, gt=0)
     rebase_tool_calls_limit: int = Field(default=80, gt=0)
     summary_run_usd: float = Field(
-        default=0.10,
+        default=0.25,
         ge=0.0,
-        description="Dollars one summary paragraph may spend. 0.0 turns the model call off.",
+        description=(
+            "Dollars one day's summary paragraph may spend. 0.0 turns the model call off and "
+            "the comment carries the rows alone."
+        ),
     )
     summary_request_limit: int = Field(default=4, gt=0)
     council_run_usd: float = Field(default=2.0, gt=0.0)

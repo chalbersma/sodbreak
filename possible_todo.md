@@ -487,6 +487,15 @@ Work worth doing, then notes from the phase 6 build.
   diagram to a target repository could render one and check that it parses. That is a separate
   feature from the summary chart, which the worker renders outside the sandbox.
 
+### The planner could read a person's sibling branches
+
+The weekly summary reads every `{prefix}{key}/*` and `{prefix}{key}-*` branch, so a person's
+hand work reaches the Jira comment. The planner brief (`loop/briefing.py`) still reads the
+work branch alone. A cycle that starts while a person has a fix on `sodbreak/sod-412/jane`
+plans without seeing it. The brief could list the sibling branches and their commit subjects
+under `## What the branch already holds`, through `WorkspaceManager.issue_commits`, and the
+Act agent could be told the branch exists. Merging it is a person's call and stays out.
+
 ## Platform
 
 - Replace the Jira lease with a DynamoDB conditional write on a version attribute. The current

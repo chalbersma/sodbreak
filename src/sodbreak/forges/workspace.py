@@ -62,6 +62,7 @@ import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -208,10 +209,12 @@ def credential_helper(username: str) -> str:
 _FIELD_SEPARATOR = "\x1f"
 _RECORD_SEPARATOR = "\x1e"
 
-#: The ``git log`` format every commit read shares: sha, author name, subject, body, each
-#: behind a separator no message holds, and one record separator at the end.
+#: The ``git log`` format every commit read shares: sha, author name, author email, author
+#: date in strict ISO 8601, subject, body, each behind a separator no message holds, and one
+#: record separator at the end. The author date rather than the committer date, because a
+#: rebase rewrites the latter and the weekly summary wants the moment the work was done.
 _COMMIT_TEMPLATE = (
-    f"%H{_FIELD_SEPARATOR}%an{_FIELD_SEPARATOR}%s{_FIELD_SEPARATOR}%b{_RECORD_SEPARATOR}"
+    _FIELD_SEPARATOR.join(("%H", "%an", "%ae", "%aI", "%s", "%b")) + _RECORD_SEPARATOR
 )
 
 
@@ -252,9 +255,32 @@ def _parse_commits(output: str) -> list[Commit]:
             continue
         sha, _, rest = cleaned.partition(_FIELD_SEPARATOR)
         author, _, rest = rest.partition(_FIELD_SEPARATOR)
+        email, _, rest = rest.partition(_FIELD_SEPARATOR)
+        when, _, rest = rest.partition(_FIELD_SEPARATOR)
         subject, _, body = rest.partition(_FIELD_SEPARATOR)
-        found.append(Commit(sha=sha, author=author, subject=subject, body=body.strip("\n")))
+        found.append(
+            Commit(
+                sha=sha,
+                author=author,
+                email=email,
+                authored_at=_parse_when(when),
+                subject=subject,
+                body=body.strip("\n"),
+            )
+        )
     return found
+
+
+def _parse_when(text: str) -> datetime | None:
+    """Read the author date ``%aI`` printed.
+
+    :param text: The ISO 8601 text, such as ``2026-12-31T09:15:00-08:00``.
+    :returns: The moment with its zone, or ``None`` for anything unreadable.
+    """
+    try:
+        return datetime.fromisoformat(text.strip())
+    except ValueError:
+        return None
 
 
 class GitError(ForgeError):
@@ -278,9 +304,24 @@ class Commit(BaseModel):
     author: str = Field(
         default="",
         description=(
-            "Who wrote it, as git records the author name. A foreign commit a person "
-            "pushed by hand names that person, and the weekly summary says so."
+            "Who wrote it, as git records the author name. A commit a person pushed by "
+            "hand names that person, and the weekly summary says so."
         ),
+    )
+    email: str = Field(
+        default="",
+        description=(
+            "The author email. The weekly summary tells sodbreak's own commits from a "
+            "person's by comparing it with the configured committer email."
+        ),
+    )
+    authored_at: datetime | None = Field(
+        default=None,
+        description="When the author made the commit. A rebase keeps this and moves the rest.",
+    )
+    branch: str = Field(
+        default="",
+        description="The branch the commit was read from, when a branch wide read set it.",
     )
 
     def short_sha(self) -> str:
@@ -850,16 +891,44 @@ class WorkspaceManager:
         """
         guard_branch(branch, self.ref)
         self.ensure_mirror()
+        branch = self._existing_stem(branch)
         path = self.worktree_path(name)
         if path.exists():
             return self._adopt(path, branch, name)
         path.parent.mkdir(parents=True, exist_ok=True)
         if self._branch_exists(branch):
             self._git("worktree", "add", str(path), branch)
+        elif self._ref_exists(f"refs/remotes/origin/{branch}"):
+            # Origin already holds the branch and the mirror has no local copy, which is
+            # what an ephemeral worker on a fresh mirror sees. Start from origin's tip rather
+            # than from the default branch, or the first push would be refused.
+            self._git("worktree", "add", "-b", branch, str(path), f"refs/remotes/origin/{branch}")
         else:
             self._git("worktree", "add", "-b", branch, str(path), self.base_ref())
         self.exclude_scratch(path)
         return Workspace(path=path, branch=branch, name=name)
+
+    def _existing_stem(self, branch: str) -> str:
+        """Pick the bare legacy branch over ``.../default`` when the legacy one exists.
+
+        Git cannot hold ``refs/heads/x`` and ``refs/heads/x/default`` at the same time, one
+        being a file and the other a directory of the same name. An issue that an older
+        build already worked on under the bare name keeps it; a fresh issue gets the new
+        shape. The engine writes the answer back onto the item.
+
+        :param branch: The branch the caller asked for.
+        :returns: The stem when the mirror or origin holds it, else the branch unchanged.
+        """
+        from sodbreak.models.work import DEFAULT_BRANCH_LEAF
+
+        suffix = f"/{DEFAULT_BRANCH_LEAF}"
+        if not branch.endswith(suffix):
+            return branch
+        stem = branch.removesuffix(suffix)
+        if self._branch_exists(stem) or self._ref_exists(f"refs/remotes/origin/{stem}"):
+            LOGGER.info("origin already holds %s, so the cycle works there", stem)
+            return stem
+        return branch
 
     def _adopt(self, path: Path, branch: str, name: str) -> Workspace:
         """Reuse a working tree that is already on disk.
@@ -1150,6 +1219,102 @@ class WorkspaceManager:
             cwd=workspace.path,
         )
         return _parse_commits(output)
+
+    # --- every branch of an issue -----------------------------------------------------
+
+    def branch_tips(self, prefix: str | None = None) -> dict[str, str]:
+        """Ask origin which work branches exist and what each points at.
+
+        This touches no mirror and no worktree, the way :meth:`probe` does, so a periodic
+        sweep over a project that nobody pushed to costs one network round trip and no
+        clone. The caller compares the answer with what it stored last time and reads the
+        log only for an issue whose tips moved.
+
+        :param prefix: The branch prefix to list under. ``None`` uses the repository's.
+        :returns: Branch name to the sha it points at, for every branch under the prefix.
+        """
+        prefix = self.ref.branch_prefix if prefix is None else prefix
+        output = run_git(
+            [
+                *self._auth_arguments(),
+                "ls-remote",
+                "--heads",
+                self.repo_url,
+                f"refs/heads/{prefix}*",
+            ],
+            env=self._git_env(),
+        )
+        tips: dict[str, str] = {}
+        for line in output.splitlines():
+            sha, _, ref = line.partition("\t")
+            name = ref.strip().removeprefix("refs/heads/")
+            if sha and name:
+                tips[name] = sha.strip()
+        return tips
+
+    def branch_commits(self, branch: str) -> list[Commit]:
+        """List the commits one origin branch holds beyond the default branch.
+
+        Call :meth:`ensure_mirror` or :meth:`refresh` first, so the mirror holds what origin
+        holds. Each commit carries the branch it was read from.
+
+        :param branch: The branch name, as origin spells it.
+        :returns: The commits, oldest first. Empty when the mirror holds no such branch.
+        """
+        ref = f"refs/remotes/origin/{branch}"
+        if not self._ref_exists(ref):
+            return []
+        output = self._git(
+            "log", "--reverse", f"--format={_COMMIT_TEMPLATE}", f"{self.base_ref()}..{ref}"
+        )
+        return [commit.model_copy(update={"branch": branch}) for commit in _parse_commits(output)]
+
+    def issue_commits(self, issue_key: str) -> list[Commit]:
+        """List every commit on every branch of one issue, whoever made it.
+
+        The branches are the ones :func:`~sodbreak.models.work.is_issue_branch` accepts
+        under the repository's prefix: the one sodbreak works on, the bare legacy one, and
+        any a person pushed beside them. A commit that sits on two branches is listed once,
+        on the first branch in this order: ``/default``, the bare stem, then the rest by
+        name. The weekly summary reads this before it writes the comment.
+
+        This refreshes the mirror, so the answer is what origin holds now.
+
+        :param issue_key: The Jira issue key.
+        :returns: The commits, oldest first by author date.
+        """
+        from sodbreak.models.work import DEFAULT_BRANCH_LEAF, is_issue_branch
+
+        self.ensure_mirror()
+        prefix = self.ref.branch_prefix
+        stem = f"{prefix}{issue_key.lower()}"
+        listed = self._git(
+            "for-each-ref", "--format=%(refname:strip=3)", f"refs/remotes/origin/{prefix}"
+        )
+        branches = [
+            name
+            for name in listed.splitlines()
+            if name and is_issue_branch(name, issue_key, prefix)
+        ]
+
+        def rank(name: str) -> tuple[int, str]:
+            if name == f"{stem}/{DEFAULT_BRANCH_LEAF}":
+                return (0, name)
+            if name == stem:
+                return (1, name)
+            return (2, name)
+
+        seen: set[str] = set()
+        found: list[Commit] = []
+        for name in sorted(branches, key=rank):
+            for commit in self.branch_commits(name):
+                if commit.sha in seen:
+                    continue
+                seen.add(commit.sha)
+                found.append(commit)
+        floor = datetime.min.replace(tzinfo=UTC)
+        found.sort(key=lambda commit: commit.authored_at or floor)
+        return found
 
     # --- the rebase --------------------------------------------------------------------
 

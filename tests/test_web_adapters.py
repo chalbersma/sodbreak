@@ -197,6 +197,7 @@ INSTANCES: dict[type[BaseModel], BaseModel] = {
             "status_category": "indeterminate",
             "report_key": "reports/ABC-401/errand-20261208T120000-abc123.md",
             "filed_keys": ["ABC-402"],
+            "branch_tips": {"sodbreak/abc-401/default": "0" * 40},
         },
     ),
     TicketDraft: TicketDraft(

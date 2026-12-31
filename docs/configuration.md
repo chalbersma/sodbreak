@@ -752,8 +752,8 @@ repair_tool_calls_limit = 60 # one repair pass, tool calls
 rebase_run_usd = 2.0         # one conflict round of a rebase, dollars. 0.0 abandons a conflict
 rebase_request_limit = 40    # one conflict round, model requests
 rebase_tool_calls_limit = 80 # one conflict round, tool calls
-summary_run_usd = 0.10       # one summary paragraph, dollars. 0.0 turns the call off
-summary_request_limit = 4    # one summary paragraph, model requests
+summary_run_usd = 0.25       # one day's summary paragraph, dollars. 0.0 turns the call off
+summary_request_limit = 4    # one day's summary paragraph, model requests
 ```
 
 `max_cycle_tokens` is the value to watch. Act reads files and runs commands, and every
@@ -805,16 +805,18 @@ cheaper than the rest.
 
 ## The weekly summary
 
-A delivered cycle adds itself to one comment per ISO week on its Jira issue. Four settings
-bound it, and [the Jira page](jira.md#the-weekly-executive-summary) says what it writes.
+A delivered cycle adds itself to one comment per ISO week on its Jira issue, and so does
+every commit on every branch of the issue. Five settings bound it, and
+[the Jira page](jira.md#the-weekly-executive-summary) says what it writes.
 
 ```toml
 [jira]
 comment_summary = true
 summary_timezone = "America/Los_Angeles"
+summary_sweep_seconds = 900
 
 [budget]
-summary_run_usd = 0.10
+summary_run_usd = 0.25
 summary_request_limit = 4
 ```
 
@@ -828,13 +830,21 @@ UTC, so a UTC heading would file half a week's work under the wrong date. Any IA
 works, such as `UTC`, `Europe/Berlin`, or `Asia/Kolkata`. A name this system cannot resolve
 fails at startup rather than on the first finished cycle.
 
-The two `[budget]` values bound one paragraph. They are the smallest ceilings in the project,
-because the summarizer reads a short prompt, runs no tool, and answers with under 80 words.
-No tool call limit appears here, because a model with no tools cannot run away through one.
+`summary_sweep_seconds` is how often the groom asks origin whether anyone pushed to an
+issue's branches and closes yesterday's paragraphs. One sweep is one `ls-remote` for the whole
+repository and a log for each issue whose branches moved, so the default of fifteen minutes
+costs little. `0` sweeps on every groom, which in deployment mode is every idle poll. In
+cronjob mode the groom Job runs the sweep once, so the CronJob schedule bounds it as well.
 
-`summary_run_usd = 0.0` turns the model call off. The comment still goes out, with the commit
-subject in place of the paragraph. That matches `repair_run_usd`, and for the same reason.
-The feature degrades rather than stopping.
+The two `[budget]` values bound one day's paragraph. They are the smallest ceilings in the
+project, because the summarizer reads a short prompt, runs no tool, and answers with under 80
+words. A paragraph is written when the day's rows change and once more when the day closes,
+so a working day costs a handful of calls. No tool call limit appears here, because a model
+with no tools cannot run away through one.
+
+`summary_run_usd = 0.0` turns the model call off. The comment still goes out, with the rows and
+no paragraph. That matches `repair_run_usd`, and for the same reason. The feature degrades
+rather than stopping.
 
 ## The dispatcher
 

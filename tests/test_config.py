@@ -551,7 +551,7 @@ class TestTheSummarySettings:
 
     def test_the_paragraph_has_a_cheap_default(self) -> None:
         budget = BudgetSettings()
-        assert budget.summary_run_usd == pytest.approx(0.10)
+        assert budget.summary_run_usd == pytest.approx(0.25)
         assert budget.summary_request_limit == 4
 
     def test_zero_dollars_is_accepted(self) -> None:

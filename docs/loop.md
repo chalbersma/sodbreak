@@ -394,6 +394,13 @@ Four details carry that design.
    in `ps` output.
 4. **The agent never pushes.** `WorkspaceManager.push` is platform code, and it calls
    `guard_branch` first. The default branch is refused by name.
+5. **The work branch is `{prefix}{key}/default`.** The `/default` leaf leaves room for a
+   person to push `{prefix}{key}/<anything>` or `{prefix}{key}-<anything>` beside it, and the
+   weekly Jira summary reads every such branch as work on the issue. An issue an older build
+   worked on holds the bare `{prefix}{key}`, and keeps it: git cannot hold `x` and `x/default`
+   together, so `WorkspaceManager.add` takes the bare name when origin holds it and the engine
+   writes that answer back onto the work item. See
+   [branches a person can push](jira.md#branches-a-person-can-push).
 
 Nothing here merges a work branch or pulls one. `refresh_branch` is the one method that
 moves a work branch, and only a retry that asks for it calls that method.

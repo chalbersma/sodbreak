@@ -274,7 +274,9 @@ So a delivered cycle writes that answer onto the issue, in prose, grouped by day
 ### Every row the week holds
 
 A delivered cycle is one kind of row. Five more exist, so the week reads as a timeline of the
-issue rather than of the agent alone.
+issue rather than of the agent alone. The `commit` row is the one nobody writes: before every
+publish the channel reads origin and adds a row for each commit on each branch of the issue,
+whoever made it. See [branches a person can push](#branches-a-person-can-push).
 
 | Row | Written when | Reads as | On the chart |
 | --- | --- | --- | --- |
@@ -282,7 +284,7 @@ issue rather than of the agent alone.
 | `failed` | a cycle failed | `(failed)` and the error of the stage that failed | the same bars, tagged critical |
 | `rejected` | the rerun of a rejected issue starts | `(rejected by ...)` and the first line of the note | one critical bar at its moment |
 | `ask` | an ask finished | `(<kind> ask by ...)` and what it concluded | one bar from its start to its end |
-| `foreign_commit` | a rebase carried a commit a person pushed | `(commit <sha7> by ...)` and the subject | a milestone |
+| `commit` | the gather read a commit off origin, on any branch of the issue | `(commit <sha7> by ... on <branch>)` and the subject | a milestone at the author time |
 | `rebase` | a rebase finished or was abandoned | `(rebased)` and the summary | a milestone |
 
 The rows sort by moment, then by kind, then by cycle id and sha, and every minute is a whole
@@ -307,9 +309,10 @@ Two cycles that straddle Sunday midnight land in two weeks and get two comments.
 
 A person can post a week again. The work page lists every stored week with its row count
 and whether a comment holds it, and a button queues a `summary` ask for one week. The worker
-rebuilds the comment from the stored rows and posts or edits it, adding nothing. That
-repairs a comment a Jira outage lost, and it answers somebody who wants this week's comment
-before the week ends. See [asks](asks.md).
+gathers the commits, brings today's paragraph up to date, rebuilds the comment from the
+stored rows, and posts or edits it. A closed day keeps its paragraph. That repairs a comment
+a Jira outage lost, picks up a push nobody told sodbreak about, and answers somebody who wants
+this week's comment before the week ends. See [asks](asks.md).
 
 ### What one comment holds
 
@@ -318,49 +321,103 @@ before the week ends. See [asks](asks.md).
 
 h3. sodbreak worked on SOD-412 this week
 
-Week 2026-W52. 2 cycles this week, 11 on this issue to date.
+Week 2026-W52. 2 cycles and 3 commits this week, 11 cycles on this issue to date.
 
 !sodbreak-SOD-412-2026-W52-3.png|thumbnail!
 
+*Branches:*
+* [sodbreak/sod-412/default|https://github.com/chalbersma/sodbreak/tree/sodbreak/sod-412/default]: 2 commits, [Pull request|https://github.com/chalbersma/sodbreak/pull/1]
+* [sodbreak/sod-412/jane|https://github.com/chalbersma/sodbreak/tree/sodbreak/sod-412/jane]: 1 commit
+
 h4. Monday 21 December
 
+sodbreak added a repair pass that runs after the repository checks fail, so a failed lint run
+gets one focused fix instead of ending the cycle, and opened the pull request. Jane fixed the
+flaky test on her own branch in the afternoon.
+
 * feat(loop): give a failed check its own repair pass
-** The agent added a repair pass that runs after the repository checks fail. A failed
-   lint run now gets one focused fix instead of ending the cycle.
 ** [Pull request|https://github.com/chalbersma/sodbreak/pull/1]
+* (commit 3f2a9c1 by sodbreak on sodbreak/sod-412/default) feat(loop): give a failed check its own repair pass
+* (commit 9b0e7d4 by Jane Doe on sodbreak/sod-412/jane) test: pin the clock in the repair test
 
 h4. Tuesday 22 December
 
+sodbreak documented the four settings the weekly comment reads.
+
 * docs(configuration): document the summary settings
-** The configuration page now lists the four settings the weekly comment reads.
+* (commit c71d0aa by sodbreak on sodbreak/sod-412/default) docs(configuration): document the summary settings
 
 ----
-Written by sodbreak. It edits this comment on each cycle in week 2026-W52.
+Written by sodbreak. It edits this comment through week 2026-W52, and a day's paragraph is
+rewritten until the day closes.
 Days read in America/Los_Angeles.
 ```
 
 The first line is the marker, and it follows the same convention a question comment uses. It
 is how a reader, and a later recovery path, recognise a sodbreak comment.
 
-The header states two counts. The first covers this week. The second covers the whole issue,
-across every week, so a reader of one comment still learns the total.
+The header states three counts. The first two cover this week: delivered cycles and commits
+on any branch of the issue. The third covers the whole issue, across every week, so a reader
+of one comment still learns the total.
 
-Each bullet is one cycle. The headline is the commit subject the cycle already wrote. The
-paragraph under it is what a model wrote. A pull request gets its own line.
+The Branches block lists every branch of the issue origin holds, how many commits each one
+added beyond the default branch, a link to the branch on the forge, and the pull request a
+cycle opened from it when one exists. A commit shared by two branches counts on the first in
+this order: `/default`, the bare legacy name, then the rest by name.
+
+Under each day heading comes the day's paragraph, then its rows. A cycle row is the commit
+subject the cycle already wrote and a pull request line when it opened one. A commit row
+names the seven character sha, the author, and the branch.
 
 ### Who writes which part
 
-A model writes one paragraph per cycle, once. sodbreak stores it and never rewrites it. So a
-cycle on Friday does not pay a model to restate Monday's work.
+A model writes one paragraph per day, from the rows of that day alone. While the day runs the
+paragraph is rewritten whenever the day's rows change, so the comment keeps up with the
+afternoon. On the first publish after the day ends it is written once more, from the whole
+day, and then it is final: nothing rewrites a closed day, and a republish keeps its words. A
+week therefore carries up to seven paragraphs, and a cycle on Friday never pays a model to
+restate Monday's work.
 
-sodbreak then assembles the whole comment from the stored paragraphs. That makes
-{func}`~sodbreak.jira.summary.comment_body` a pure function of the stored record, so a test
-reads it with no Jira and no model.
+sodbreak stores every paragraph on the week record and assembles the comment from the record.
+That makes {func}`~sodbreak.jira.summary.comment_body` a pure function of the stored record,
+so a test reads it with no Jira and no model, and a republish renders the same bytes.
 
-The paragraph runs on the `summarizer` role. The model reads what the cycle already wrote and
-nothing else. It reaches no repository and it runs no tool, so the prompt is its whole world.
-The persona bans invention, because this text goes to the person who filed the ticket and
-nothing checks it before it does.
+The paragraph runs on the `summarizer` role through the `summary.day` prompt. The model reads
+the issue title and the day's rows, each as one line naming who did the thing, and nothing
+else. It reaches no repository and it runs no tool, so the prompt is its whole world. The
+persona bans invention, because this text goes to the person who filed the ticket and nothing
+checks it before it does.
+
+### Branches a person can push
+
+sodbreak works on `{prefix}{key}/default`, such as `sodbreak/sod-412/default`. The `/default`
+leaf leaves room beside it. A person who clones the repository and wants their work in the
+week pushes to `{prefix}{key}/<anything>` or `{prefix}{key}-<anything>`, such as
+`sodbreak/sod-412/jane` or `sodbreak/sod-412-jane-tests`, and every commit they make there
+becomes a row and a milestone at the moment they made it. The branch itself appears in the
+Branches block. sodbreak never commits to, pushes to, or rebases a branch it did not create.
+
+Whose commit it is comes from the author email. A commit whose author email is
+`forge.committer_email` is sodbreak's, and the comment says `by sodbreak`. Any other email is a
+person's, and the comment names them as git recorded them. A person who commits with
+sodbreak's identity reads as sodbreak; that is their choice.
+
+A rebase rewrites every sha. The week keeps one row per commit anyway, because a commit row is
+matched by its author time, author email, and subject as well as by its sha, and a match
+under a new sha replaces the stored sha in place.
+
+An issue an older build worked on holds the bare `{prefix}{key}`, with no leaf. Git cannot
+hold `x` and `x/default` at the same time, one being a file and the other a directory under
+`refs/heads`, so the two are never siblings. Such an issue keeps the bare branch for as long
+as origin holds it, and the gather reads it as one more branch of the issue. A fresh issue
+gets `/default`. Nothing renames a branch on origin.
+
+How the commits get read is cheap by design. Every publish of a week gathers the issue's
+branches through the mirror the worker already holds. Between publishes the groom runs a
+sweep, at most once per `jira.summary_sweep_seconds`, which asks origin for the tip of every
+work branch in one `ls-remote` and reads the log only for an issue whose tips moved since the
+last sweep. The same sweep closes yesterday's paragraphs, so a day ends even when nothing else
+happened to the issue. In cronjob mode the groom Job runs the sweep.
 
 ### The chart
 
