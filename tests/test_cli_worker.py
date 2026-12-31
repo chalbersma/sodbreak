@@ -865,3 +865,49 @@ class TestBuildingTheWorker:
         )
         assert fleet.project_ids == ["other"]
         assert fleet.members["other"].engine.settings.jira.project_key == "OTH"
+
+
+class TestTheUnitFlags:
+    """One unit flag pins the worker to one named piece of work."""
+
+    def test_an_issue_flag_names_an_issue_unit(self) -> None:
+        from sodbreak.worker import UnitKind
+
+        unit = worker_cmd._unit(namespace("--project", "alpha", "--issue", "SOD-412"))
+        assert unit is not None
+        assert unit.kind is UnitKind.ISSUE
+        assert unit.id == "SOD-412"
+        assert unit.label() == "issue:SOD-412"
+
+    def test_each_kind_has_a_flag(self) -> None:
+        from sodbreak.worker import UnitKind
+
+        for flags, kind, value in (
+            (("--ask", "c-1"), UnitKind.ASK, "c-1"),
+            (("--score", "ALL"), UnitKind.SCORE, "ALL"),
+            (("--groom",), UnitKind.GROOM, "groom"),
+        ):
+            unit = worker_cmd._unit(namespace("--project", "alpha", *flags))
+            assert unit is not None
+            assert (unit.kind, unit.id) == (kind, value)
+
+    def test_no_flag_means_the_polling_loop(self) -> None:
+        assert worker_cmd._unit(namespace()) is None
+
+    def test_a_unit_needs_a_project(self) -> None:
+        from sodbreak.projects.catalog import ProjectError
+
+        with pytest.raises(ProjectError, match="--project"):
+            worker_cmd._unit(namespace("--issue", "SOD-412"))
+
+    def test_two_units_are_refused(self) -> None:
+        from sodbreak.projects.catalog import ProjectError
+
+        with pytest.raises(ProjectError, match="one unit"):
+            worker_cmd._unit(namespace("--project", "alpha", "--issue", "SOD-1", "--groom"))
+
+    def test_ephemeral_alone_is_refused(self) -> None:
+        from sodbreak.projects.catalog import ProjectError
+
+        with pytest.raises(ProjectError, match="--ephemeral"):
+            worker_cmd._unit(namespace("--ephemeral"))

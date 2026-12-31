@@ -1338,3 +1338,41 @@ class TestAsks:
         paths = get(client, "/openapi.json")["paths"]
         assert "post" in paths[f"{DOC_PP}/cycles/{{cycle_id}}/asks"]
         assert "post" in paths[f"{DOC_PP}/work/{{issue_key}}/rejections"]
+
+
+class TestProjectSpend:
+    """A platform admin reads what one project spent, one row per UTC day."""
+
+    def test_the_days_come_back_oldest_first(
+        self, client: FlaskClient, records: MemoryRecordStore
+    ) -> None:
+        import datetime as dt
+
+        from sodbreak.loop.spend import SpendLedger
+        from sodbreak.models.usage import Usage
+
+        ledger = SpendLedger(records, PROJECT_ID)
+        now = dt.datetime.now(tz=dt.UTC)
+        ledger.add(Usage(usd=1.0, requests=1), kind="cycle", at=now - dt.timedelta(days=1))
+        ledger.add(Usage(usd=2.0, requests=2), kind="turn", at=now)
+        body = get(client, f"/projects/{PROJECT_ID}/spend", days=7)
+        assert [row["usd"] for row in body] == [1.0, 2.0]
+        assert body[1]["runs"] == {"turn": 1}
+        assert body[0]["project_id"] == PROJECT_ID
+
+    def test_the_window_is_honoured(self, client: FlaskClient, records: MemoryRecordStore) -> None:
+        import datetime as dt
+
+        from sodbreak.loop.spend import SpendLedger
+        from sodbreak.models.usage import Usage
+
+        ledger = SpendLedger(records, PROJECT_ID)
+        ledger.add(
+            Usage(usd=1.0), kind="cycle", at=dt.datetime.now(tz=dt.UTC) - dt.timedelta(days=40)
+        )
+        assert get(client, f"/projects/{PROJECT_ID}/spend", days=30) == []
+        assert len(get(client, f"/projects/{PROJECT_ID}/spend", days=60)) == 1
+
+    def test_the_endpoint_is_in_the_document(self, client: FlaskClient) -> None:
+        paths = get(client, "/openapi.json")["paths"]
+        assert f"{DOC_PP}/spend" in paths

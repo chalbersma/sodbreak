@@ -46,6 +46,12 @@
               none yet
             {% endif %}
           </dd>
+          {% if is_admin %}
+            <dt>spend, 30 days</dt>
+            <dd>
+              <a href="{{ url_for('admin.project_spend', project_id=card.project.id) }}">${{ '%.2f' | format(card.spend_30d) }}</a>
+            </dd>
+          {% endif %}
           <dt>Jira</dt>
           <dd>{{ card.project.jira.epic or 'no epic' }}{% if card.project.jira.url %} on {{ card.project.jira.url }}{% endif %}</dd>
           <dt>repository</dt>

@@ -103,7 +103,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         nargs="?",
         default=None,
         metavar="NAME",
-        help="The secret name, in environment variable shape such as JIRA_TOKEN.",
+        help=(
+            "The secret name, in environment variable shape. Six names replace a platform "
+            "credential for this project: JIRA_USER, JIRA_TOKEN, GITHUB_TOKEN, "
+            "BITBUCKET_TOKEN, FORGE_DEPLOY_KEY for git over SSH, and FORGE_KNOWN_HOSTS for a "
+            "self hosted forge's SSH host keys."
+        ),
     )
     parser.add_argument(
         "--from-env",
@@ -123,6 +128,20 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help=(
             "set only. Hand the value to the Act container as an environment variable of the "
             "same name. Leave this off for a Jira or forge token, which runs on the host."
+        ),
+    )
+    parser.add_argument(
+        "--use",
+        dest="uses",
+        action="append",
+        default=None,
+        choices=["cycle", "ops", "planning"],
+        help=(
+            "set only, with --expose-to-sandbox. Which kinds of run may read the value in "
+            "their sandbox. Repeat the flag for several. cycle is the Act stage, its repair "
+            "pass, a turn, and a rebase. ops is an ops errand. planning is a report or "
+            "tickets errand. No flag means every kind. An ops tool's key given --use ops "
+            "alone never enters an Act cycle's container, so a pull request cannot carry it."
         ),
     )
     parser.add_argument(
@@ -230,8 +249,13 @@ def _dispatch(args: argparse.Namespace, catalog: ProjectCatalog, project_id: str
         kind=SecretKind(args.kind),
         expose_to_sandbox=args.expose_to_sandbox,
         note=args.note,
+        uses=args.uses,
     )
-    where = "and reaches the Act sandbox" if secret.expose_to_sandbox else "on the host alone"
+    if secret.expose_to_sandbox:
+        runs = ", ".join(use.value for use in secret.uses) or "every run"
+        where = f"and reaches the sandbox of {runs}"
+    else:
+        where = "on the host alone"
     print(f"project {project_id} holds {secret.name} ({secret.kind.value}, {where}).")
     return EXIT_OK
 
@@ -304,12 +328,16 @@ def _print_secrets(
         print(f"project {project_id} holds no secret.")
     else:
         width = max(len("NAME"), *(len(secret.name) for secret in secrets))
-        print(f"{'NAME':<{width}}  KIND        SANDBOX  UPDATED           BY")
+        print(f"{'NAME':<{width}}  KIND        SANDBOX                 UPDATED           BY")
         for secret in secrets:
             when = secret.updated_at.strftime("%Y-%m-%d %H:%M") if secret.updated_at else "-"
+            if secret.expose_to_sandbox:
+                reach = ",".join(use.value for use in secret.uses) or "every run"
+            else:
+                reach = "no"
             print(
                 f"{secret.name:<{width}}  {secret.kind.value:<10}  "
-                f"{'yes' if secret.expose_to_sandbox else 'no':<7}  {when:<16}  {secret.set_by}"
+                f"{reach:<22}  {when:<16}  {secret.set_by}"
             )
         print()
         print(f"{len(secrets)} secrets. Values never print.")

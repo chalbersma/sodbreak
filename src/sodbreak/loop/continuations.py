@@ -255,6 +255,39 @@ class ContinuationQueue:
                 return claimed
         return None
 
+    def claim_one(
+        self,
+        ask_id: str,
+        *,
+        by: str = "",
+        accept: Callable[[Continuation], bool] | None = None,
+    ) -> Continuation | None:
+        """Take one named waiting ask, so no second worker runs it.
+
+        An ephemeral worker is started for one ask and must take that one rather than the
+        oldest. The write is the same conditional move :meth:`claim` makes, so two Jobs
+        started for one ask leave one of them with ``None``.
+
+        :param ask_id: The ask to take.
+        :param by: The worker taking it.
+        :param accept: Return False to leave it queued, for the worktree rule.
+        :returns: The claimed ask, or None when it is not waiting, is refused, or another
+            worker won.
+        """
+        for ask in self.waiting():
+            if ask.id != ask_id:
+                continue
+            if accept is not None and not accept(ask):
+                return None
+            claimed = self._move(ask, ContinuationStatus.RUNNING, waiting=False, claimed_by=by)
+            if claimed is not None:
+                LOGGER.info(
+                    "a worker claimed the ask it was started for",
+                    extra={"cycle": ask.cycle_id, "continuation": ask.id, "worker": by},
+                )
+            return claimed
+        return None
+
     def finish(
         self,
         ask: Continuation,

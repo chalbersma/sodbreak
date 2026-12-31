@@ -567,6 +567,8 @@ class TestADeferredApproval:
             root: Path,
             instructions: str,
             output_type: type[BaseModel],
+            *,
+            use: str = "ops",
         ) -> Agent[None, Any]:
             """Add one approval gated tool to the ordinary agent.
 

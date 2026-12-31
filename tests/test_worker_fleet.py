@@ -660,3 +660,49 @@ def fleet_report(_fleet: Any) -> Any:
     from sodbreak.worker import WorkerReport
 
     return WorkerReport()
+
+
+class SpyGit:
+    """Stand in for a workspace manager, and record whether it was closed."""
+
+    def __init__(self) -> None:
+        """Start unclosed."""
+        self.closed = 0
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+class TestTheKeyOnDiskIsReleased:
+    """A dropped or rebuilt project gives back the deploy key it wrote."""
+
+    def test_a_drop_closes_the_workspace_manager(
+        self, catalog: ProjectCatalog, builder: Builder, two: list[ProjectConfig]
+    ) -> None:
+        fleet = make_fleet(catalog, builder)
+        fleet.refresh()
+        spy = SpyGit()
+        fleet.members["alpha"].engine.git = spy  # type: ignore[attr-defined]
+        catalog.set_enabled("alpha", False, by="test")
+        fleet.refresh()
+        assert spy.closed == 1
+
+    def test_a_rebuild_closes_the_old_one(
+        self, catalog: ProjectCatalog, builder: Builder, two: list[ProjectConfig]
+    ) -> None:
+        fleet = make_fleet(catalog, builder)
+        fleet.refresh()
+        spy = SpyGit()
+        fleet.members["alpha"].engine.git = spy  # type: ignore[attr-defined]
+        catalog.update(two[0].model_copy(update={"name": "Alpha renamed"}), by="test")
+        fleet.refresh()
+        assert spy.closed == 1
+
+    def test_a_member_with_no_git_is_fine(
+        self, catalog: ProjectCatalog, builder: Builder, two: list[ProjectConfig]
+    ) -> None:
+        fleet = make_fleet(catalog, builder)
+        fleet.refresh()
+        catalog.set_enabled("alpha", False, by="test")
+        fleet.refresh()
+        assert fleet.project_ids == ["beta"]

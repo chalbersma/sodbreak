@@ -212,6 +212,7 @@ class Worker:
         """
         self.fingerprints[config.id] = fingerprint
         self.holds.pop(config.id, None)
+        self._release(config.id)
         try:
             member = self.build(config, self.catalog.settings_for(config))
         except Exception as exc:
@@ -239,11 +240,26 @@ class Worker:
         :param project_id: The project.
         :param reason: Why, for the log line.
         """
+        self._release(project_id)
         self.members.pop(project_id, None)
         self.fingerprints.pop(project_id, None)
         self.failures.pop(project_id, None)
         self.holds.pop(project_id, None)
         LOGGER.info("the fleet dropped project %s because %s", project_id, reason)
+
+    def _release(self, project_id: str) -> None:
+        """Let the member a project had give back what it holds on disk.
+
+        A deploy key is written for ssh to read, and a project that is rebuilt or dropped
+        must not leave the old one behind. The workspace manager owns that file, so the
+        fleet asks it rather than knowing the path.
+
+        :param project_id: The project.
+        """
+        member = self.members.get(project_id)
+        git = getattr(getattr(member, "engine", None), "git", None)
+        if git is not None:
+            git.close()
 
     @property
     def project_ids(self) -> list[str]:

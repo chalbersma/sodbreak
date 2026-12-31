@@ -45,6 +45,7 @@ from sodbreak.models.score import (
     Scorecard,
     TargetScore,
 )
+from sodbreak.models.spend import DailySpend
 from sodbreak.models.target import EvidenceSpec, Target
 from sodbreak.models.usage import Usage
 from sodbreak.models.work import FrameworkTicket, Lease, Question, WorkItem
@@ -53,6 +54,7 @@ from sodbreak.web.api.schemas import (
     CitationSchema,
     CouncilRunSchema,
     CycleSchema,
+    DailySpendSchema,
     DissentSchema,
     EvidenceSpecSchema,
     ExemptionSchema,
@@ -89,6 +91,7 @@ SCHEMA_MODELS: dict[type[ma.Schema], type[BaseModel]] = {
     CitationSchema: Citation,
     CouncilRunSchema: CouncilRun,
     CycleSchema: Cycle,
+    DailySpendSchema: DailySpend,
     DissentSchema: Dissent,
     EvidenceSpecSchema: EvidenceSpec,
     ExemptionSchema: Exemption,

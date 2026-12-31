@@ -787,6 +787,35 @@ class ProjectSchema(_Base):
     updated_at = ma.fields.AwareDateTime(dump_only=True, allow_none=True)
 
 
+class SpendArgs(_Base):
+    """How far back a spend read goes."""
+
+    days = ma.fields.Integer(
+        load_default=90,
+        validate=ma.validate.Range(min=1, max=3660),
+        metadata={"description": "How many calendar days back from today, today included."},
+    )
+
+
+class DailySpendSchema(_Base):
+    """What one project spent on one UTC day, across every kind of run.
+
+    A platform admin reads these for billing, so every counter the ledger keeps is here and
+    nothing is rounded.
+    """
+
+    project_id = ma.fields.String(required=True)
+    day = ma.fields.String(required=True)
+    usd = ma.fields.Float(load_default=0.0)
+    input_tokens = ma.fields.Integer(load_default=0)
+    output_tokens = ma.fields.Integer(load_default=0)
+    cached_tokens = ma.fields.Integer(load_default=0)
+    requests = ma.fields.Integer(load_default=0)
+    seconds = ma.fields.Float(load_default=0.0)
+    runs = ma.fields.Dict(keys=ma.fields.String(), values=ma.fields.Integer(), load_default=dict)
+    updated_at = ma.fields.AwareDateTime(load_default=None, allow_none=True)
+
+
 class MemberSchema(_Base):
     """One entry of a project's ACL."""
 

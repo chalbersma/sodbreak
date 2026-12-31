@@ -117,7 +117,10 @@ class AskKind(enum.StrEnum):
     it is what the ask meant before kinds existed. ``PR`` runs a turn framed to finish the
     work and deliver a pull request. ``REPORT``, ``TICKETS``, and ``OPS`` run the three
     errands over the cycle's issue, narrowed to what the person asked. ``REBASE`` rebases the
-    work branch onto the default branch and resolves what conflicts.
+    work branch onto the default branch and resolves what conflicts. ``SUMMARY`` posts the
+    weekly Jira comment for the cycle's issue again, from the stored week the message names,
+    which is how a person repairs a comment a Jira outage lost or reads one before the week
+    ends.
     """
 
     TURN = "turn"
@@ -126,6 +129,7 @@ class AskKind(enum.StrEnum):
     TICKETS = "tickets"
     OPS = "ops"
     REBASE = "rebase"
+    SUMMARY = "summary"
 
     @property
     def runs_an_errand(self) -> bool:

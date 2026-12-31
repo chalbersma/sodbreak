@@ -45,6 +45,8 @@ class ProjectCard:
     :ivar last_cycle: The newest cycle, or ``None``.
     :ivar role: The role the person holds there, as a word, or ``admin``.
     :ivar error: Why the numbers are blank, when they are.
+    :ivar spend_30d: Dollars spent over the last thirty days. The template shows it to a
+        platform admin alone, because spend is the platform's business.
     """
 
     project: ProjectConfig
@@ -53,6 +55,7 @@ class ProjectCard:
     last_cycle: Cycle | None = None
     role: str = ""
     error: str = ""
+    spend_30d: float = 0.0
 
 
 @bp.route("/")
@@ -82,6 +85,7 @@ def _card(project: ProjectConfig, role: object) -> ProjectCard:
         card.open_questions = len(held.reader.open_questions())
         cycles = held.reader.cycles(limit=1)
         card.last_cycle = cycles[0] if cycles else None
+        card.spend_30d = sum(day.usd for day in held.reader.spend(30))
     except StorageError as exc:
         LOGGER.warning("a project card could not be read", extra={"project": project.id})
         card.error = str(exc)

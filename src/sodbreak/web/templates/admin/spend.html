@@ -1,0 +1,79 @@
+{#
+  What one project spent, one row per UTC day. A platform admin reads it for billing.
+
+  The chart is inline SVG drawn from the rows, one bar per day, so the page needs no script
+  and no library. The widths and heights are plain arithmetic on the row values.
+#}
+{% extends "base.html" %}
+{% block title %}Spend{% endblock %}
+{% block heading %}{{ project.title() }}: spend{% endblock %}
+
+{% block content %}
+  <p class="lead">
+    What this project spent on model calls, by UTC day, over the last {{ days }} days. Every
+    finished run lands here: a cycle, a requested turn, an errand, a requested score, a
+    rebase. The dollars are what the providers priced.
+  </p>
+
+  <dl class="pairs">
+    <dt>total</dt><dd>${{ '%.2f' | format(total_usd) }}</dd>
+    <dt>tokens</dt><dd>{{ '{:,}'.format(total_tokens) }}</dd>
+    <dt>runs</dt><dd>{{ total_runs }}</dd>
+    <dt>window</dt>
+    <dd>
+      {% for choice in (30, 90, 365) %}
+        {% if choice == days %}<strong>{{ choice }} days</strong>{% else %}<a href="{{ url_for('admin.project_spend', project_id=project.id, days=choice) }}">{{ choice }} days</a>{% endif %}{% if not loop.last %} · {% endif %}
+      {% endfor %}
+    </dd>
+    <dt>export</dt>
+    <dd><a href="{{ url_for('admin.project_spend', project_id=project.id, days=days, format='csv') }}">CSV for billing</a></dd>
+  </dl>
+
+  {% if chart %}
+    {% set width = 720 %}
+    {% set height = 160 %}
+    {% set gap = 2 %}
+    {% set bar = (width / chart | length) %}
+    <svg class="spend-chart" viewBox="0 0 {{ width }} {{ height + 24 }}" width="100%" role="img" aria-label="Dollars per day">
+      <line x1="0" y1="{{ height }}" x2="{{ width }}" y2="{{ height }}" stroke="currentColor" stroke-opacity="0.3"/>
+      {% for row in chart %}
+        {% set h = (row.usd / peak * (height - 8)) if peak > 0 else 0 %}
+        <rect x="{{ loop.index0 * bar + gap / 2 }}" y="{{ height - h }}" width="{{ bar - gap }}" height="{{ h }}" fill="var(--link)">
+          <title>{{ row.day }}: ${{ '%.4f' | format(row.usd) }}, {{ row.total_runs() }} runs</title>
+        </rect>
+      {% endfor %}
+      <text x="0" y="{{ height + 18 }}" font-size="12" fill="currentColor">{{ chart[0].day }}</text>
+      <text x="{{ width }}" y="{{ height + 18 }}" font-size="12" fill="currentColor" text-anchor="end">{{ chart[-1].day }}</text>
+    </svg>
+    <p class="meta">Bars are dollars per day. The tallest bar is ${{ '%.4f' | format(peak) }}.</p>
+  {% endif %}
+
+  <table>
+    <thead>
+      <tr>
+        <th>Day</th>
+        <th>USD</th>
+        <th>Input tokens</th>
+        <th>Output tokens</th>
+        <th>Cached</th>
+        <th>Requests</th>
+        {% for kind in kinds %}<th>{{ kind }}s</th>{% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+        <tr>
+          <td>{{ row.day }}</td>
+          <td>${{ '%.4f' | format(row.usd) }}</td>
+          <td>{{ '{:,}'.format(row.input_tokens) }}</td>
+          <td>{{ '{:,}'.format(row.output_tokens) }}</td>
+          <td>{{ '{:,}'.format(row.cached_tokens) }}</td>
+          <td>{{ row.requests }}</td>
+          {% for kind in kinds %}<td>{{ row.runs.get(kind, 0) }}</td>{% endfor %}
+        </tr>
+      {% else %}
+        <tr><td colspan="{{ 6 + kinds | length }}">No run has landed in this window.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+{% endblock %}

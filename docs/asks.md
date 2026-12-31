@@ -18,6 +18,14 @@ ask now carries a kind, and the worker dispatches on it.
 | `tickets` | runs the planning errand that files Jira issues, narrowed to the message | the filed issue keys on the ask |
 | `ops` | runs the ops errand, narrowed to the message | the one sentence it concluded with, and a Jira comment |
 | `rebase` | rebases the work branch onto the default branch | a `rebase` stage record and a transcript |
+| `summary` | posts the weekly Jira comment for the week the message names again, rebuilt from the stored rows | the comment id on the ask, and the comment itself |
+
+A `summary` ask runs no model and adds no row. The work page offers it as a button with a
+week selector, because the week is the issue's rather than one cycle's, and it queues the
+ask on the issue's latest cycle. The message is the ISO week, such as `2026-W52`, and an
+unshaped message means the current week. Two reasons to press it: Jira was down when a row
+landed, so the record holds rows the comment does not show, or the week is still running
+and somebody wants the comment now rather than at the next cycle.
 
 An errand ask mounts the repository read only, as a labelled errand does, and its prompt
 carries the issue text as data and the person's message as the instruction. The three errand

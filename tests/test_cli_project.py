@@ -382,3 +382,55 @@ class TestModels:
         code, _, err = run(capsys, "model-unset", "payments", "actor")
         assert code == EXIT_USAGE
         assert "overrides no model" in err
+
+
+class TestForgeAccess:
+    def test_forge_access_prints_the_picture(
+        self, payments: ProjectConfig, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, out, _ = run(capsys, "forge-access", "payments")
+        assert code == EXIT_OK
+        assert "over https to https://github.com/acme/payments.git" in out
+        assert "pull requests  through the github API" in out
+        assert "cannot start" in out
+
+    def test_forge_access_prints_json(
+        self, payments: ProjectConfig, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, out, _ = run(capsys, "forge-access", "payments", "--format", "json")
+        assert code == EXIT_OK
+        body = json.loads(out)
+        assert body["transport"] == "https"
+        assert body["git"]["credential"] == "none"
+        assert body["warnings"]
+
+    def test_forge_check_exits_three_on_a_broken_pairing(
+        self, payments: ProjectConfig, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from sodbreak.cli.common import EXIT_POLICY
+
+        code, out, _ = run(capsys, "forge-check", "payments")
+        assert code == EXIT_POLICY
+        assert "git            FAILED" not in out
+
+    def test_forge_check_reaches_a_local_repository(
+        self, payments: ProjectConfig, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        import subprocess
+
+        repo = tmp_path / "upstream"
+        repo.mkdir()
+        for arguments in (
+            ["init", "--quiet", "--initial-branch=main", "."],
+            ["config", "user.email", "test@example.invalid"],
+            ["config", "user.name", "sodbreak test"],
+            ["config", "commit.gpgsign", "false"],
+            ["commit", "--quiet", "--allow-empty", "-m", "chore: first"],
+        ):
+            subprocess.run(["git", *arguments], cwd=repo, check=True, capture_output=True)
+        code, _, _ = run(capsys, "update", "payments", "--set", f"forge.repo_url={repo}")
+        assert code == EXIT_OK
+        code, out, _ = run(capsys, "forge-check", "payments")
+        assert code == EXIT_OK
+        assert "git            ok, main is at" in out
+        assert "api" not in out.splitlines()[-1]

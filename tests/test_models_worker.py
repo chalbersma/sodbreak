@@ -320,3 +320,66 @@ class TestTheProjectOnTheHeartbeat:
         del data["project_id"]
         del data["projects"]
         assert WorkerHeartbeat.model_validate(data).projects == []
+
+
+class TestTheDispatcherHeartbeat:
+    """In cronjob mode the dispatcher's record is the one that says whether the fleet lives."""
+
+    def test_a_fresh_dispatcher_alone_reads_as_idle_and_says_so(self) -> None:
+        from sodbreak.models.worker import DISPATCHER_WORKER_ID
+
+        fleet = WorkerFleet.of(
+            [
+                make_beat(
+                    worker_id=DISPATCHER_WORKER_ID,
+                    interval=300.0,
+                    age=120.0,
+                    note="launched 2, 1 in flight",
+                )
+            ],
+            NOW,
+        )
+        assert (fleet.label, fleet.tone) == ("idle", "ok")
+        assert "dispatcher ran 2 minutes ago" in fleet.detail
+        assert "launched 2" in fleet.detail
+
+    def test_a_finished_job_that_stopped_does_not_hide_the_dispatcher(self) -> None:
+        """An ephemeral worker that died leaves a stopped record. The fleet is not down."""
+        from sodbreak.models.worker import DISPATCHER_WORKER_ID
+
+        fleet = WorkerFleet.of(
+            [
+                make_beat(worker_id="sodbreak-alpha-issue-x", state=WorkerState.STOPPED, age=600.0),
+                make_beat(worker_id=DISPATCHER_WORKER_ID, interval=300.0, age=60.0),
+            ],
+            NOW,
+        )
+        assert fleet.label == "idle"
+
+    def test_a_running_job_outvotes_the_dispatcher(self) -> None:
+        from sodbreak.models.worker import DISPATCHER_WORKER_ID
+
+        fleet = WorkerFleet.of(
+            [
+                make_beat(worker_id=DISPATCHER_WORKER_ID, interval=300.0, age=60.0),
+                make_beat(
+                    worker_id="sodbreak-alpha-issue-x", state=WorkerState.RUNNING, issue_key="ALP-1"
+                ),
+            ],
+            NOW,
+        )
+        assert fleet.label == "running"
+        assert "ALP-1" in fleet.detail
+
+    def test_a_stale_dispatcher_reads_as_down_and_is_named(self) -> None:
+        from sodbreak.models.worker import DISPATCHER_WORKER_ID
+
+        fleet = WorkerFleet.of(
+            [
+                make_beat(worker_id="sodbreak-alpha-issue-x", state=WorkerState.STOPPED, age=100.0),
+                make_beat(worker_id=DISPATCHER_WORKER_ID, interval=300.0, age=5000.0),
+            ],
+            NOW,
+        )
+        assert (fleet.label, fleet.tone) == ("down", "bad")
+        assert fleet.detail.startswith("the dispatcher last wrote")

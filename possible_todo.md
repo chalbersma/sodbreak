@@ -641,3 +641,14 @@ Work worth doing, then notes from the phase 6 build.
   The POC does not need it. Nothing here lets a secret reach a commit either way, because the
   pre-commit hook and the history pass both read `.gitleaks.toml`, which carries no `.envrc`
   exemption.
+- Give the Act agent its own pod in cronjob mode. The dispatcher runs every unit of work in
+  an ephemeral Job, and the Job pod is the Act sandbox boundary: `act.sandbox = local`, no
+  socket, no service account token, the credentials scrubbed from the environment. That is a
+  real boundary and not the strongest one, because the agent's shell still shares the pod
+  with the worker process and sees the model provider keys. `act.sandbox = "kubernetes"`
+  would claim a pod from a `kubernetes-sigs/agent-sandbox` warm pool through
+  `pydantic-ai-harness`'s `KubernetesSandbox` and keep the credentials in the Job container.
+  It needs the agent-sandbox controller and a `SandboxWarmPool` in the chart, the `cluster`
+  extra in the image, and a way to get the worktree into the sandbox pod, because the harness
+  accepts no volume mount: clone inside it, diff back. That is its own plan. See
+  `docs/dispatch.md`.

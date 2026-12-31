@@ -747,6 +747,13 @@ first empty poll. `--max-cycles` and `--max-polls` bound a
 first run. The worker refuses an approval request rather than deferring it, because nobody
 watches an unattended run.
 
+Four more flags pin the worker to one named unit and exit: `--issue KEY`, `--ask ID`,
+`--score TARGET`, and `--groom`. Each needs `--project`, claims its unit through the ordinary
+lease, and reports `unit`, `nothing_to_do`, or `paused`. `--ephemeral` beside one of them
+removes the worker's heartbeat on a clean exit. That is the shape the dispatcher's Kubernetes
+Jobs run, and it is also how a person reruns one issue by hand. See
+[the dispatcher](dispatch.md).
+
 ## Where the records land
 
 | PK | SK | Written by |

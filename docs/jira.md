@@ -305,6 +305,12 @@ A reader then scrolls one comment per week of work. Each one reads as a timeline
 The week comes from the ISO calendar, so it runs Monday to Sunday and reads as `2026-W52`.
 Two cycles that straddle Sunday midnight land in two weeks and get two comments.
 
+A person can post a week again. The work page lists every stored week with its row count
+and whether a comment holds it, and a button queues a `summary` ask for one week. The worker
+rebuilds the comment from the stored rows and posts or edits it, adding nothing. That
+repairs a comment a Jira outage lost, and it answers somebody who wants this week's comment
+before the week ends. See [asks](asks.md).
+
 ### What one comment holds
 
 ```text

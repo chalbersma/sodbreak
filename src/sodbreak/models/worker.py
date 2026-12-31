@@ -26,11 +26,21 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
-__all__ = ["STALE_INTERVALS", "WorkerFleet", "WorkerHeartbeat", "WorkerState"]
+__all__ = [
+    "DISPATCHER_WORKER_ID",
+    "STALE_INTERVALS",
+    "WorkerFleet",
+    "WorkerHeartbeat",
+    "WorkerState",
+]
 
 #: How many missed writes make a heartbeat stale. One missed write may be a slow store, so
 #: the test allows two and refuses the third.
 STALE_INTERVALS = 3
+
+#: The worker id the dispatcher writes its heartbeat under. In cronjob mode the ephemeral
+#: workers come and go, and this record is the one that says whether the fleet is alive.
+DISPATCHER_WORKER_ID = "dispatcher"
 
 
 class WorkerState(enum.StrEnum):
@@ -175,14 +185,19 @@ class WorkerFleet(BaseModel):
             return cls()
         fresh = [beat for beat in ordered if not beat.is_stale(now)]
         if not fresh:
-            newest = ordered[0]
+            # An ephemeral worker that died leaves a stopped record, and a finished one
+            # leaves none. So when nothing is fresh, the dispatcher's own record is the one
+            # that says whether the fleet is dead, and it is named first when it exists.
+            dispatcher = [beat for beat in ordered if beat.worker_id == DISPATCHER_WORKER_ID]
+            newest = dispatcher[0] if dispatcher else ordered[0]
             age = _plain_age(newest.age_seconds(now))
             said = f" It said {newest.note!r}." if newest.note else ""
+            who = "the dispatcher" if dispatcher else newest.worker_id
             return cls(
                 beats=ordered,
                 label="down",
                 tone="bad",
-                detail=f"{newest.worker_id} last wrote {age} ago.{said}",
+                detail=f"{who} last wrote {age} ago.{said}",
             )
         busy = [beat for beat in fresh if beat.state is WorkerState.RUNNING]
         if busy:
@@ -208,6 +223,14 @@ class WorkerFleet(BaseModel):
                 label="waiting",
                 tone="warn",
                 detail=f"{stalled[0].worker_id} cannot reach Jira.{said}",
+            )
+        if fresh[0].worker_id == DISPATCHER_WORKER_ID:
+            said = f" {fresh[0].note}." if fresh[0].note else ""
+            return cls(
+                beats=ordered,
+                label="idle",
+                tone="ok",
+                detail=f"The dispatcher ran {_plain_age(fresh[0].age_seconds(now))} ago.{said}",
             )
         return cls(
             beats=ordered,

@@ -101,6 +101,7 @@ import asyncio
 import datetime as dt
 import enum
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -114,6 +115,7 @@ from sodbreak.jira.summary import (
     failed_note,
     rebase_notes,
     rejected_note,
+    week_of,
 )
 from sodbreak.loop.budget import council_limits
 from sodbreak.loop.continuations import ContinuationError, ContinuationQueue
@@ -122,6 +124,7 @@ from sodbreak.loop.errands import ErrandContext, ErrandResult, OpsRun, PlanningR
 from sodbreak.loop.rebase import RebaseRun
 from sodbreak.loop.rejections import rejections_for
 from sodbreak.loop.scoring_requests import ScoreRequestError, ScoreRequestQueue
+from sodbreak.loop.spend import SpendLedger
 from sodbreak.loop.stages import ScoringStage, commit_subject, next_turn
 from sodbreak.models.cycle import AskKind, CycleStatus, StageStatus
 from sodbreak.models.work import WorkItemStatus, WorkKind
@@ -153,6 +156,8 @@ __all__ = [
     "PollKind",
     "PollOutcome",
     "ProjectWorker",
+    "UnitKind",
+    "WorkUnit",
     "WorkerReport",
     "WorkerStop",
     "heartbeat_interval",
@@ -182,6 +187,8 @@ class WorkerStop(enum.StrEnum):
     IDLE = "idle"
     PAUSED = "paused"
     INTERRUPT = "interrupt"
+    UNIT = "unit"
+    NOTHING_TO_DO = "nothing_to_do"
 
 
 class PollKind(enum.StrEnum):
@@ -201,6 +208,46 @@ class PollKind(enum.StrEnum):
     ITEM = "item"
     IDLE = "idle"
     WAITING = "waiting"
+    SCORE = "score"
+    GROOM = "groom"
+
+
+class UnitKind(enum.StrEnum):
+    """One named unit of work an ephemeral worker is started for.
+
+    The dispatcher starts one Kubernetes Job per unit, and the Job runs
+    :meth:`ProjectWorker.run_unit` for exactly that unit. ``ISSUE`` is a Jira issue by key,
+    ``ASK`` an ask by id, ``SCORE`` a requested score by target id, and ``GROOM`` the
+    framework groom, which has no id of its own.
+    """
+
+    ISSUE = "issue"
+    ASK = "ask"
+    SCORE = "score"
+    GROOM = "groom"
+
+
+@dataclass(slots=True, frozen=True)
+class WorkUnit:
+    """One named unit of work.
+
+    :ivar kind: What kind of unit.
+    :ivar id: The issue key, the ask id, the target id, or ``groom``.
+    :ivar issue: The issue whose branch the unit works in, when it works in one. An issue
+        unit names itself and an ask names the issue of its cycle. The dispatcher reads it,
+        so one issue gets one Job at a time whatever the Job runs. Nothing else does.
+    """
+
+    kind: UnitKind
+    id: str
+    issue: str | None = None
+
+    def label(self) -> str:
+        """Render the unit for a log line or a Job name.
+
+        :returns: ``kind:id``.
+        """
+        return f"{self.kind.value}:{self.id}"
 
 
 @dataclass(slots=True, frozen=True)
@@ -362,6 +409,7 @@ class ProjectWorker:
     summary: SummaryChannel | None = None
     groom: GroomChannel | None = None
     errands: ErrandContext | None = None
+    spend: SpendLedger | None = None
 
     # The loop writes these four, and :meth:`_pulse` reads them. Keeping them here puts
     # every heartbeat write on one timer rather than scattering writes through the loop.
@@ -451,6 +499,7 @@ class ProjectWorker:
             pulse_seconds=pulse_interval(settings),
             dry_run=dry_run,
             summary=summary,
+            spend=SpendLedger(queue.records, settings.project.id),
             groom=GroomChannel.from_settings(
                 settings, records=queue.records, queue=queue, targets=targets
             ),
@@ -519,14 +568,51 @@ class ProjectWorker:
             self._state_is(WorkerState.IDLE)
         if runner is not None:
             self._report_errand(item, errand)
+            self._spend(errand.usage, kind="errand")
             return errand
         self._report(item, result)
+        self._spend(result.cycle.usage(), kind="cycle")
         if result.failed:
             self._note(item.key, failed_note(result.cycle, headline=item.summary))
         await self._summarize(item, result)
         return result
 
     # --- the weekly summary rows -----------------------------------------------------------
+
+    def _spend(self, usage: object, *, kind: str) -> None:
+        """Add one finished run to the project's day, and never raise doing it.
+
+        A dry run spends nothing real, so it records nothing. A ledger that cannot write
+        logs and moves on, because a bill a few cents short is a smaller fault than a run
+        that fails after it delivered.
+
+        :param usage: What the run spent, a :class:`~sodbreak.models.usage.Usage`.
+        :param kind: The run kind, one of :data:`~sodbreak.models.spend.SPEND_KINDS`.
+        """
+        if self.spend is None or self.dry_run:
+            return
+        try:
+            self.spend.add(usage, kind=kind)
+        except Exception:
+            LOGGER.exception("the spend ledger raised for a %s run", kind)
+
+    def _spend_all(self, usages: list[object], *, kind: str) -> None:
+        """Add several usages as one run of one kind.
+
+        A requested score runs one council per target, and the ledger counts the request as
+        one score rather than one per target, so the day's run count reads as what a person
+        asked for.
+
+        :param usages: What each part spent.
+        :param kind: The run kind.
+        """
+        from sodbreak.models.usage import Usage
+
+        total = Usage()
+        for one in usages:
+            if isinstance(one, Usage):
+                total = total + one
+        self._spend(total, kind=kind)
 
     def _note(self, issue_key: str | None, note: CycleNote) -> None:
         """Add one row to the issue's weekly Jira comment, and never raise doing it.
@@ -724,6 +810,9 @@ class ProjectWorker:
         if ask.kind is AskKind.REBASE:
             await self._run_rebase_ask(queue, ask, cycle)
             return None
+        if ask.kind is AskKind.SUMMARY:
+            self._run_summary_ask(queue, ask, cycle)
+            return None
         # Read the turn number before the run. The engine numbers the turn the same way, and
         # a run that fails before it writes a transcript records no label to count.
         number = next_turn(cycle)
@@ -753,6 +842,7 @@ class ProjectWorker:
             # stopped delivered nothing a reviewer can merge, so it reads as failed.
             error = "the turn ended with no pull request, so nothing was delivered"
         self._finish_turn(queue, ask, turn=number, error=error)
+        self._spend(outcome.usage, kind="turn")
         self._note(
             cycle.work_item_key,
             ask_note(
@@ -817,6 +907,7 @@ class ProjectWorker:
         finally:
             self._state_is(WorkerState.IDLE)
         self._finish_turn(queue, ask, error=result.error, result_text=result.summarize())
+        self._spend(result.usage, kind="rebase")
         for note in rebase_notes(
             cycle.id,
             at=dt.datetime.now(tz=dt.UTC),
@@ -829,6 +920,47 @@ class ProjectWorker:
         LOGGER.info(
             "cycle %s ran a rebase ask for %s: %s", ask.cycle_id, ask.asked_by, result.summarize()
         )
+
+    def _run_summary_ask(self, queue: ContinuationQueue, ask: Continuation, cycle: Cycle) -> None:
+        """Post the weekly comment for the cycle's issue again, from the stored week.
+
+        The message names the ISO week, such as ``2026-W52``. An empty or unshaped message
+        means the current week in the summary's zone. No model runs and no row is added, so
+        this writes no ask row of its own into the week it is reposting.
+
+        :param queue: The ask queue.
+        :param ask: The claimed ask.
+        :param cycle: The cycle it was asked of.
+        """
+        issue_key = cycle.work_item_key
+        if not issue_key:
+            self._finish_turn(queue, ask, error="the cycle has no issue, so there is no week")
+            return
+        if self.summary is None or self.dry_run:
+            self._finish_turn(queue, ask, error="this worker writes no weekly summary")
+            return
+        week = ask.message.strip()
+        if not WEEK_SHAPE.match(week):
+            week = week_of(dt.datetime.now(tz=dt.UTC), self.summary.timezone)
+        try:
+            posted = self.summary.republish(issue_key, week)
+        except Exception as exc:
+            LOGGER.exception("the summary ask on cycle %s raised", ask.cycle_id)
+            self._finish_turn(queue, ask, error=f"{type(exc).__name__}: {exc}")
+            return
+        if posted is None:
+            self._finish_turn(
+                queue, ask, error=f"the store holds no rows for {issue_key} in {week}"
+            )
+            return
+        rows = len(posted.notes)
+        where = f"comment {posted.comment_id}" if posted.comment_id else "no comment, no Jira"
+        self._finish_turn(
+            queue,
+            ask,
+            result_text=f"posted week {week} with {rows} row{'s' if rows != 1 else ''} as {where}",
+        )
+        LOGGER.info("cycle %s reposted the %s summary for %s", ask.cycle_id, week, issue_key)
 
     async def _run_errand_ask(
         self, queue: ContinuationQueue, ask: Continuation, cycle: Cycle
@@ -879,6 +1011,7 @@ class ProjectWorker:
             filed=list(result.filed),
             result_text=result.summary,
         )
+        self._spend(result.usage, kind="errand")
         self._note(
             item.key,
             ask_note(
@@ -1034,6 +1167,7 @@ class ProjectWorker:
         finally:
             self._state_is(WorkerState.IDLE)
         self._finish_score(queue, ask, scored=len(results))
+        self._spend_all([one.usage for one in results], kind="score")
         levels = ", ".join(f"{one.verdict.target_id}={one.verdict.level}" for one in results)
         LOGGER.info(
             "the score %s asked for ran %d councils: %s",
@@ -1398,6 +1532,65 @@ class ProjectWorker:
             report.cycles.append(result)
         return PollOutcome(PollKind.ITEM)
 
+    async def run_unit(
+        self, report: WorkerReport, unit: WorkUnit, *, jql: str | None = None
+    ) -> PollOutcome:
+        """Claim and run exactly one named unit, and say what happened.
+
+        This is what an ephemeral worker does: the dispatcher started it for one unit, and
+        it takes that unit through the same lease a polling worker would, so two Jobs
+        started for one unit leave one of them with nothing to do. The pause switch applies
+        here as it does to a poll. An issue the store has not seen yet is fetched first, so
+        a Job started for a fresh issue does not fail on a record the dispatcher wrote a
+        second too late.
+
+        :param report: The running report. A cycle, a turn, or an errand lands on it.
+        :param unit: The unit to run.
+        :param jql: The query the refresh uses when the issue is not stored yet.
+        :returns: ``PAUSED`` or ``IDLE`` when nothing ran, the matching kind otherwise.
+        """
+        if self._queue_is_paused():
+            self._state_is(WorkerState.PAUSED)
+            return PollOutcome(PollKind.PAUSED)
+        owner = self.queue.owner
+        if unit.kind is UnitKind.ISSUE:
+            if self.queue.stored(unit.id) is None:
+                self.queue.refresh(jql)
+            item = self.queue.claim(unit.id)
+            if item is None:
+                self._state_is(WorkerState.IDLE, note=f"{unit.id} was not claimable")
+                return PollOutcome(PollKind.IDLE)
+            result = await self.run_item(item)
+            if isinstance(result, ErrandResult):
+                report.errands.append(result)
+            elif result is not None:
+                report.cycles.append(result)
+            return PollOutcome(PollKind.ITEM)
+        if unit.kind is UnitKind.ASK:
+            turns = self.turns
+            ask = (
+                turns.claim_one(unit.id, by=owner, accept=self._cycle_is_free)
+                if turns is not None
+                else None
+            )
+            if ask is None:
+                self._state_is(WorkerState.IDLE, note=f"ask {unit.id} was not claimable")
+                return PollOutcome(PollKind.IDLE)
+            turn = await self.run_turn(ask)
+            if turn is not None:
+                report.turns.append(turn)
+            return PollOutcome(PollKind.TURN)
+        if unit.kind is UnitKind.SCORE:
+            scores = self.scores
+            score = scores.claim_one(unit.id, by=owner) if scores is not None else None
+            if score is None:
+                self._state_is(WorkerState.IDLE, note=f"score {unit.id} was not claimable")
+                return PollOutcome(PollKind.IDLE)
+            await self.run_score(score)
+            return PollOutcome(PollKind.SCORE)
+        self._groom()
+        return PollOutcome(PollKind.GROOM)
+
     async def run(
         self,
         *,
@@ -1405,8 +1598,18 @@ class ProjectWorker:
         max_polls: int = 0,
         stop_when_idle: bool = False,
         jql: str | None = None,
+        unit: WorkUnit | None = None,
+        ephemeral: bool = False,
     ) -> WorkerReport:
-        """Poll this one project until a stop condition holds.
+        """Poll this one project until a stop condition holds, or run one unit and stop.
+
+        With ``unit`` the loop does not run. The worker claims and runs that one unit
+        through :meth:`run_unit`, reports ``WorkerStop.UNIT`` when it ran and
+        ``WorkerStop.NOTHING_TO_DO`` when the claim found nothing, and exits. With
+        ``ephemeral`` a clean exit removes this worker's heartbeat rather than leaving a
+        ``STOPPED`` record, so a finished Job leaves the dashboard reading the dispatcher
+        rather than a dead worker. A death still writes the record, because the note it
+        carries is the only account a page gets of it.
 
         Each poll is one :meth:`poll_once`. Neither a turn nor a score counts toward
         ``max_cycles``, because neither is a cycle. Both count one poll, so ``max_polls``
@@ -1424,6 +1627,8 @@ class ProjectWorker:
         :param stop_when_idle: Stop on the first poll that claims nothing, rather than
             waiting. An operator that wants to drain the queue once sets this.
         :param jql: The query to poll. ``None`` composes one from ``jira.epic``.
+        :param unit: One named unit to run instead of polling. See :meth:`run_unit`.
+        :param ephemeral: Remove the heartbeat on a clean exit.
         :raises JiraUnavailableError: Jira did not answer the queue poll once more than
             :attr:`backoff_seconds` allows for.
         :returns: What the run produced. A keyboard interrupt returns the partial report
@@ -1436,35 +1641,24 @@ class ProjectWorker:
         self._write_pulse(report)
         pulse = self._start_pulse(report)
         try:
-            while True:
+            if unit is not None:
                 report.polls += 1
-                outcome = await self.poll_once(report, jql=jql)
-                if outcome.kind is PollKind.WAITING:
-                    # Write now rather than wait for the pulse timer. The whole point of the
-                    # note is that a person reading the page during the outage sees it.
-                    self._write_pulse(report)
-                    if 0 < max_polls <= report.polls:
-                        report.stop = WorkerStop.MAX_POLLS
-                        break
-                    await asyncio.sleep(outcome.delay)
-                    continue
-                if outcome.idle:
-                    report.idle_polls += 1
-                    if stop_when_idle:
-                        report.stop = (
-                            WorkerStop.PAUSED
-                            if outcome.kind is PollKind.PAUSED
-                            else WorkerStop.IDLE
-                        )
-                        break
-                elif outcome.kind is PollKind.ITEM and 0 < max_cycles <= report.claims:
-                    report.stop = WorkerStop.MAX_CYCLES
-                    break
-                if 0 < max_polls <= report.polls:
-                    report.stop = WorkerStop.MAX_POLLS
-                    break
-                if outcome.idle:
-                    await asyncio.sleep(self.poll_seconds)
+                outcome = await self.run_unit(report, unit, jql=jql)
+                report.stop = (
+                    WorkerStop.PAUSED
+                    if outcome.kind is PollKind.PAUSED
+                    else WorkerStop.NOTHING_TO_DO
+                    if outcome.kind is PollKind.IDLE
+                    else WorkerStop.UNIT
+                )
+            else:
+                await self._poll_until(
+                    report,
+                    max_cycles=max_cycles,
+                    max_polls=max_polls,
+                    stop_when_idle=stop_when_idle,
+                    jql=jql,
+                )
         except KeyboardInterrupt:
             report.stop = WorkerStop.INTERRUPT
         except Exception as exc:
@@ -1476,13 +1670,76 @@ class ProjectWorker:
         finally:
             await stop_task(pulse)
             self._state_is(WorkerState.STOPPED)
-            self._write_pulse(report, note=note or str(report.stop))
+            if ephemeral and note is None:
+                self._delete_pulse()
+            else:
+                self._write_pulse(report, note=note or str(report.stop))
         LOGGER.info("worker finished: %s", report.summary())
         return report
+
+    async def _poll_until(
+        self,
+        report: WorkerReport,
+        *,
+        max_cycles: int,
+        max_polls: int,
+        stop_when_idle: bool,
+        jql: str | None,
+    ) -> None:
+        """Run the polling loop until a stop condition holds.
+
+        :param report: The running report.
+        :param max_cycles: Stop after this many cycles. ``0`` means no limit.
+        :param max_polls: Stop after this many polls. ``0`` means no limit.
+        :param stop_when_idle: Stop on the first poll that claims nothing.
+        :param jql: The query to poll.
+        """
+        while True:
+            report.polls += 1
+            outcome = await self.poll_once(report, jql=jql)
+            if outcome.kind is PollKind.WAITING:
+                # Write now rather than wait for the pulse timer. The whole point of the
+                # note is that a person reading the page during the outage sees it.
+                self._write_pulse(report)
+                if 0 < max_polls <= report.polls:
+                    report.stop = WorkerStop.MAX_POLLS
+                    break
+                await asyncio.sleep(outcome.delay)
+                continue
+            if outcome.idle:
+                report.idle_polls += 1
+                if stop_when_idle:
+                    report.stop = (
+                        WorkerStop.PAUSED if outcome.kind is PollKind.PAUSED else WorkerStop.IDLE
+                    )
+                    break
+            elif outcome.kind is PollKind.ITEM and 0 < max_cycles <= report.claims:
+                report.stop = WorkerStop.MAX_CYCLES
+                break
+            if 0 < max_polls <= report.polls:
+                report.stop = WorkerStop.MAX_POLLS
+                break
+            if outcome.idle:
+                await asyncio.sleep(self.poll_seconds)
+
+    def _delete_pulse(self) -> None:
+        """Remove this worker's heartbeat, because an ephemeral worker is leaving cleanly.
+
+        A store that refuses logs a warning and nothing else, for the same reason a failed
+        write does.
+        """
+        pk, sk = worker_key(self.queue.owner)
+        try:
+            self.queue.records.delete(pk, sk)
+        except StorageError as exc:
+            LOGGER.warning("this worker could not remove its heartbeat: %s", exc)
 
 
 #: How many characters of an ask's message the weekly summary row carries as its headline.
 HEADLINE_CHARS = 80
+
+#: What a summary ask's message has to look like to name a week. Anything else means now.
+WEEK_SHAPE = re.compile(r"^\d{4}-W\d{2}$")
 
 
 def _headline(message: str) -> str:

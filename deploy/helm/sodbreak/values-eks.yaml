@@ -13,17 +13,17 @@
 # when an emulator is on. So this file sets no endpoint at all, and the application code needs
 # no change.
 #
-# ## The worker is off, and that is the open item
+# ## The worker runs as Jobs, not as a Deployment
 #
-# The Act stage starts a sandbox container per run through a docker daemon. The only way to
-# reach one from a pod is to mount the node's socket, which grants control of that node. That
-# is an acceptable trade on a laptop and not on a cluster.
+# The Act stage used to start a sandbox container per run through a docker daemon, and the
+# only way to reach one from a pod is to mount the node's socket, which grants control of that
+# node. So this file ran no worker at all.
 #
-# `act.sandbox = "kubernetes"` is the answer. `KubernetesSandbox` claims a pod from an
-# agent-sandbox warm pool and needs no socket. It also accepts no volume parameter, so the per
-# run worktree mount has no equivalent yet, and that branch of `sandbox_capability()` in
-# src/sodbreak/act/harness.py has never run. Until it does, this file installs the dashboard
-# and the read only API alone.
+# `worker.mode: cronjob` is the answer this file uses. A CronJob runs `sodbreak dispatch`
+# every few minutes, and each unit of outstanding work runs in its own ephemeral Job pod with
+# no socket, no service account token, and the Act sandbox set to local, because the pod is
+# the boundary. See docs/dispatch.md. `act.sandbox = "kubernetes"`, the agent-sandbox warm
+# pool, remains the stronger boundary for the agent itself and is recorded in possible_todo.md.
 
 image:
   repository: ""          # the ECR repository, such as 123456789012.dkr.ecr.us-east-1.amazonaws.com/sodbreak
@@ -31,9 +31,13 @@ image:
   digest: ""              # pin the exact build here rather than moving a tag
   pullPolicy: IfNotPresent
 
-# See the note above.
 worker:
-  enabled: false
+  # cronjob mode is the one that needs no docker socket, which is why this file ran no
+  # worker before it existed. Each unit of work runs in its own Job pod, and the pod is the
+  # Act sandbox boundary. The CronJob needs the RBAC the chart ships and a cluster that lets
+  # the release's ServiceAccount create Jobs in its namespace.
+  enabled: true
+  mode: cronjob
 
 # A CloudFormation stack or a Terraform module owns the table, the index, and the bucket. A
 # pod that creates them needs write access to the control plane, which is a larger grant than

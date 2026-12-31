@@ -29,15 +29,20 @@ deployment topology. That is why it belongs to a platform admin and to no projec
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 from typing import TYPE_CHECKING, Any
 
 from flask import Blueprint, render_template
+from pydantic import ValidationError
 
+from sodbreak.models.worker import WorkerHeartbeat
 from sodbreak.storage.base import StorageError
+from sodbreak.storage.keys import WORKER_PARTITION, worker_prefix
 from sodbreak.web.context import context
 from sodbreak.web.forms import EnsureUserForm, UserIdForm
+from sodbreak.web.seats import seat_rows
 from sodbreak.web.security import requires_admin
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
@@ -66,14 +71,18 @@ def index() -> str:
     ctx = context()
     settings = ctx.settings
     providers = resolve_providers(settings.providers)
+    projects = _projects()
     return render_template(
         "settings/index.html",
         users=_users(),
-        projects=_projects(),
+        projects=projects,
+        spend=_spend(projects or []),
+        workers=_workers(),
+        now=dt.datetime.now(tz=dt.UTC),
         ensure_form=EnsureUserForm(),
         user_form=UserIdForm(),
         backends=_backends(providers),
-        roles=_roles(settings.models, providers),
+        roles=seat_rows(settings.models, providers),
         config=json.dumps(settings.redacted(), indent=2, sort_keys=True, default=str),
         config_paths=_config_paths(),
         secrets_key_set=settings.secrets_key is not None
@@ -94,6 +103,47 @@ def _users() -> list[User] | None:
     except StorageError:
         LOGGER.warning("the settings page could not read the users", exc_info=True)
         return None
+
+
+def _workers() -> list[WorkerHeartbeat] | None:
+    """Read every heartbeat, freshest first.
+
+    In cronjob mode these are the dispatcher and the ephemeral Jobs still running, which is
+    the list an admin wants when asking what the cluster is doing right now.
+
+    :returns: The heartbeats, or ``None`` when the record store did not answer.
+    """
+    try:
+        records = context().records.query(WORKER_PARTITION, sk_prefix=worker_prefix())
+    except StorageError:
+        LOGGER.warning("the settings page could not read the workers", exc_info=True)
+        return None
+    beats: list[WorkerHeartbeat] = []
+    for record in records:
+        try:
+            beats.append(WorkerHeartbeat.model_validate(record.data))
+        except ValidationError:
+            continue
+    return sorted(beats, key=lambda beat: beat.updated_at, reverse=True)
+
+
+def _spend(projects: list[ProjectConfig]) -> dict[str, float]:
+    """Read what every project spent over the last thirty days.
+
+    :param projects: The projects.
+    :returns: Dollars by project id. A project whose store did not answer is absent.
+    """
+    from sodbreak.web.scope import scope_for
+
+    found: dict[str, float] = {}
+    for project in projects:
+        try:
+            found[project.id] = sum(day.usd for day in scope_for(project).reader.spend(30))
+        except StorageError:
+            LOGGER.warning(
+                "the settings page could not read the spend", extra={"project": project.id}
+            )
+    return found
 
 
 def _projects() -> list[ProjectConfig] | None:
@@ -180,45 +230,6 @@ def _argument(arg: Any, present: tuple[str, ...]) -> dict[str, Any]:
         "state": state,
         "default": "" if arg.secret else (arg.default or ""),
     }
-
-
-def _roles(
-    models: Mapping[str, str],
-    providers: Mapping[str, ProviderSpec],
-) -> list[dict[str, Any]]:
-    """Map every council seat to the backend it lands on.
-
-    A role whose prefix the registry does not carry reports that rather than failing.
-    pydantic-ai reads more prefixes than sodbreak declares, so the registry makes no claim
-    about one it does not hold.
-
-    :param models: The ``[models]`` table.
-    :param providers: The effective backend table.
-    :returns: One row per role, in role order.
-    """
-    from sodbreak.llm.providers import missing_for_model, options_for, provider_for_model
-
-    resolved: dict[str, dict[str, Any]] = {}
-    for model in models.values():
-        spec = provider_for_model(model, providers=providers)
-        if spec is not None and spec.name not in resolved:
-            resolved[spec.name] = options_for(spec.name, providers=providers)
-
-    rows: list[dict[str, Any]] = []
-    for role, model in sorted(models.items()):
-        spec = provider_for_model(model, providers=providers)
-        options = resolved.get(spec.name, {}) if spec is not None else {}
-        missing = missing_for_model(model, options=options, providers=providers)
-        rows.append(
-            {
-                "role": role,
-                "model": model,
-                "backend": spec.name if spec is not None else "not in the registry",
-                "state": "fail" if missing else "pass",
-                "missing": ", ".join(missing),
-            }
-        )
-    return rows
 
 
 def _config_paths() -> list[dict[str, Any]]:

@@ -12,6 +12,7 @@ Submodules
 .. toctree::
    :maxdepth: 4
 
+   sodbreak.forges.access
    sodbreak.forges.base
    sodbreak.forges.bitbucket
    sodbreak.forges.github

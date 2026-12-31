@@ -414,3 +414,20 @@ class TestTheSandboxSecrets:
         catalog.create(ProjectConfig(id="beta"), by="a@b.c")
         catalog.secrets("beta").set("JIRA_TOKEN", "not-a-real-jira-token", by="a@b.c")
         assert catalog.settings_for("beta").sandbox_values() == {}
+
+
+class TestTheSandboxUsesReachTheSettings:
+    def test_an_ops_only_key_stays_out_of_a_cycle(self, catalog: ProjectCatalog) -> None:
+        catalog.create(ProjectConfig(id="beta"), by="a@b.c")
+        store = catalog.secrets("beta")
+        store.set(
+            "DASH_KEY", "not-a-real-dash-key", by="a@b.c", expose_to_sandbox=True, uses=["ops"]
+        )
+        store.set("SHARED_KEY", "not-a-real-shared-key", by="a@b.c", expose_to_sandbox=True)
+        resolved = catalog.settings_for("beta")
+        assert resolved.sandbox_values("ops") == {
+            "DASH_KEY": "not-a-real-dash-key",
+            "SHARED_KEY": "not-a-real-shared-key",
+        }
+        assert resolved.sandbox_values("cycle") == {"SHARED_KEY": "not-a-real-shared-key"}
+        assert set(resolved.sandbox_values()) == {"DASH_KEY", "SHARED_KEY"}

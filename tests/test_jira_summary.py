@@ -1261,3 +1261,59 @@ class TestNotingARow:
         channel = SummaryChannel(records=records, enabled=False)
         assert channel.note("SOD-412", rejected_note("cy-1", by="a", at=MONDAY, note="x")) is None
         assert channel.weeks("SOD-412") == []
+
+
+class TestRepublish:
+    """A person asks for one stored week to be posted again, and nothing is added to it."""
+
+    def test_a_stored_week_is_posted_from_its_rows(
+        self, channel: SummaryChannel, records: MemoryRecordStore, api: FakeApi
+    ) -> None:
+        stored = a_summary(
+            a_note("cy-0001"), a_note("cy-0002", finished_at=MONDAY + dt.timedelta(days=1))
+        )
+        records.put(channel._record(stored))
+        posted = channel.republish("SOD-412", WEEK)
+        assert posted is not None
+        assert posted.comment_id
+        assert posted.revision == 1
+        assert len(posted.notes) == 2
+        body = _body(api)
+        assert summary_marker("SOD-412", WEEK) in body
+        assert "2 cycles this week" in body
+        again = channel.get("SOD-412", WEEK)
+        assert again is not None
+        assert again.comment_id == posted.comment_id
+
+    def test_a_second_post_edits_the_same_comment(
+        self, channel: SummaryChannel, records: MemoryRecordStore, api: FakeApi
+    ) -> None:
+        records.put(channel._record(a_summary()))
+        first = channel.republish("SOD-412", WEEK)
+        second = channel.republish("SOD-412", WEEK)
+        assert first is not None and second is not None
+        assert second.comment_id == first.comment_id
+        assert second.revision == 2
+        assert len(api.comments["SOD-412"]) == 1
+
+    def test_an_unknown_week_is_nothing(self, channel: SummaryChannel, api: FakeApi) -> None:
+        assert channel.republish("SOD-412", "2031-W01") is None
+        assert "SOD-412" not in api.comments
+
+    def test_a_disabled_channel_still_posts_when_asked(
+        self, channel: SummaryChannel, records: MemoryRecordStore, api: FakeApi
+    ) -> None:
+        """A person asked, so ``enabled`` does not apply."""
+        channel.enabled = False
+        records.put(channel._record(a_summary()))
+        assert channel.republish("SOD-412", WEEK) is not None
+        assert len(api.comments["SOD-412"]) == 1
+
+    def test_no_client_steps_the_revision_and_posts_nothing(
+        self, records: MemoryRecordStore
+    ) -> None:
+        channel = SummaryChannel(records=records, timezone=PACIFIC)
+        records.put(channel._record(a_summary()))
+        posted = channel.republish("SOD-412", WEEK)
+        assert posted is not None
+        assert posted.comment_id == ""

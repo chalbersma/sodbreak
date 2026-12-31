@@ -464,6 +464,22 @@ class WorkQueue:
             return None
         return updated
 
+    def claimable(self, *, limit: int | None = None) -> list[WorkItem]:
+        """Read every queued item a worker may claim now, oldest first.
+
+        The dispatcher reads this to start one Job per item. It claims nothing, because the
+        Job claims through :meth:`claim` when it starts, and the conditional write there is
+        what keeps two Jobs off one issue. The start delay, the ``sb:wait`` label, and the
+        lease are the same three questions :meth:`claim` asks.
+
+        :param limit: Stop after this many queued items, before the gate applies.
+        :returns: The items, oldest first, so the longest waiting issue starts first.
+        """
+        now = _now()
+        items = list(self.by_status(WorkItemStatus.QUEUED, limit=limit))
+        items.sort(key=lambda item: item.jira_created_at or now)
+        return [item for item in items if self._may_run(item, now)]
+
     def release(self, issue_key: str) -> WorkItem | None:
         """Give one issue back to the queue.
 
@@ -498,16 +514,20 @@ class WorkQueue:
         return [item for item in items if item.project_id in ("", self.project_id)]
 
     def expired(self, *, limit: int | None = None) -> list[WorkItem]:
-        """Read every leased item whose lease has lapsed.
+        """Read every leased or running item whose lease has lapsed.
 
-        A supervisor calls this to recover the work a crashed worker left behind.
+        A supervisor calls this to recover the work a crashed worker left behind. A worker
+        that dies between the claim and the first stage leaves its item ``leased``; one that
+        dies mid-cycle leaves it ``running``. Either way the lapsed lease is the only sign,
+        so both statuses are read.
 
-        :param limit: Stop after this many items.
+        :param limit: Stop after this many items of each status.
         :returns: The items with a lapsed lease.
         """
         now = _now()
         return [
             item
-            for item in self.by_status(WorkItemStatus.LEASED, limit=limit)
+            for status in (WorkItemStatus.LEASED, WorkItemStatus.RUNNING)
+            for item in self.by_status(status, limit=limit)
             if item.lease is not None and item.lease.is_expired(now)
         ]

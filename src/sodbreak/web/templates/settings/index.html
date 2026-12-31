@@ -44,7 +44,7 @@
       <p class="warn">The record store did not answer, so this page cannot list the projects.</p>
     {% else %}
       <table>
-        <thead><tr><th>Project</th><th>Enabled</th><th>Jira</th><th>Repository</th><th>Owners</th></tr></thead>
+        <thead><tr><th>Project</th><th>Enabled</th><th>Jira</th><th>Repository</th><th>Owners</th><th>Jobs cap</th><th>Spend, 30 days</th></tr></thead>
         <tbody>
           {% for project in projects %}
             <tr class="{{ 'inactive' if not project.enabled }}">
@@ -53,14 +53,47 @@
               <td>{{ project.jira.epic or 'no epic' }}</td>
               <td>{{ project.forge.org }}/{{ project.forge.repo }}</td>
               <td>{% for user_id, role in project.acl.items() if role == 'owner' %}{{ user_id }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
+              <td>{% if project.max_jobs %}{{ project.max_jobs }} <span class="tag ok">this project</span>{% else %}<span class="tag">platform default</span>{% endif %}</td>
+              <td><a href="{{ url_for('admin.project_spend', project_id=project.id) }}">${{ '%.2f' | format(spend.get(project.id, 0.0)) }}</a></td>
             </tr>
           {% else %}
-            <tr><td colspan="5">No project exists yet.</td></tr>
+            <tr><td colspan="7">No project exists yet.</td></tr>
           {% endfor %}
         </tbody>
       </table>
     {% endif %}
     <p><a class="button" href="{{ url_for('admin.new_project') }}">Create a project</a></p>
+  </div>
+
+  <h2>Workers</h2>
+  <div class="card">
+    <p class="note">
+      Every heartbeat the store holds, freshest first. A long lived worker writes one on a
+      timer. In cronjob mode the dispatcher writes one per run, and each ephemeral Job writes
+      its own while it runs and removes it when it finishes, so the rows below are the Jobs
+      in flight. A stopped row is a worker that died and left its last word.
+    </p>
+    {% if workers is none %}
+      <p class="warn">The record store did not answer, so this page cannot list the workers.</p>
+    {% else %}
+      <table>
+        <thead><tr><th>Worker</th><th>State</th><th>Project</th><th>Working on</th><th>Last wrote</th><th>Note</th></tr></thead>
+        <tbody>
+          {% for beat in workers %}
+            <tr class="{{ 'inactive' if beat.is_stale(now) }}">
+              <td><code>{{ beat.worker_id }}</code></td>
+              <td>{{ beat.state }}{% if beat.is_stale(now) and beat.state != 'stopped' %} <span class="tag bad">stale</span>{% endif %}</td>
+              <td>{{ beat.project_id or ', '.join(beat.projects) }}</td>
+              <td>{{ beat.issue_key or beat.cycle_id or '' }}</td>
+              <td>{{ '%d' | format(beat.age_seconds(now)) }}s ago</td>
+              <td>{{ beat.note or '' }}</td>
+            </tr>
+          {% else %}
+            <tr><td colspan="6">No worker has ever written a heartbeat.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
   </div>
 
   <h2>Users</h2>

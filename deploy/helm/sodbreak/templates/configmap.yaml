@@ -45,5 +45,35 @@ AWS with both unset.
 {{- if .Values.seaweedfs.enabled }}
 {{- $_ := set $out "AWS_ENDPOINT_URL_S3" (printf "http://%s-seaweedfs:%v" (include "sodbreak.fullname" .) .Values.seaweedfs.s3Port) }}
 {{- end }}
+{{- if and .Values.worker.enabled (eq .Values.worker.mode "cronjob") }}
+{{- /*
+cronjob mode. The dispatcher reads the Job shape from here as JSON, so every deployment
+detail stays in values. The Act sandbox is `local` in this mode whatever `config` says,
+because the Job pod is the boundary and a pod has no docker daemon. The namespace is the
+release's, which only the chart knows.
+*/}}
+{{- $job := dict
+  "image" (include "sodbreak.workerImage" .)
+  "imagePullPolicy" .Values.image.pullPolicy
+  "serviceAccountName" (include "sodbreak.serviceAccountName" .)
+  "envFrom" (list
+    (dict "configMapRef" (dict "name" (include "sodbreak.fullname" .)))
+    (dict "secretRef" (dict "name" (include "sodbreak.secretName" .))))
+  "resources" .Values.dispatch.job.resources
+  "securityContext" .Values.dispatch.job.securityContext
+  "podSecurityContext" .Values.podSecurityContext
+  "nodeSelector" .Values.nodeSelector
+  "tolerations" .Values.tolerations
+  "affinity" .Values.affinity
+  "varPath" .Values.dispatch.job.varPath }}
+{{- $_ := set $out "SODBREAK_DISPATCH_JOB_TEMPLATE" ($job | toJson) }}
+{{- $_ := set $out "SODBREAK_DISPATCH_NAMESPACE" .Release.Namespace }}
+{{- $_ := set $out "SODBREAK_DISPATCH_MAX_JOBS" (.Values.dispatch.maxJobs | toString) }}
+{{- $_ := set $out "SODBREAK_DISPATCH_MAX_JOBS_PER_PROJECT" (.Values.dispatch.maxJobsPerProject | toString) }}
+{{- $_ := set $out "SODBREAK_DISPATCH_JOB_DEADLINE_SECONDS" (.Values.dispatch.jobDeadlineSeconds | toString) }}
+{{- $_ := set $out "SODBREAK_DISPATCH_KEEP_FINISHED_SECONDS" (.Values.dispatch.keepFinishedSeconds | toString) }}
+{{- $_ := set $out "SODBREAK_DISPATCH_SCHEDULE_SECONDS" (.Values.dispatch.scheduleSeconds | toString) }}
+{{- $_ := set $out "SODBREAK_ACT_SANDBOX" "local" }}
+{{- end }}
 data:
   {{- toYaml $out | nindent 2 }}

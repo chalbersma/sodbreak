@@ -90,6 +90,7 @@ class RecordKind(enum.StrEnum):
     SESSION = "session"
     API_TOKEN = "api_token"
     REJECTION = "rejection"
+    SPEND = "spend"
 
 
 class Record(BaseModel):

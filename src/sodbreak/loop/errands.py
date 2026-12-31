@@ -458,19 +458,27 @@ class ErrandContext:
         testing = self.test_models or self.registry.is_test_role(self.role)
         return act_limits(self.settings, test_models=testing)
 
-    def capabilities_for(self, root: Path) -> list[Any]:
+    def capabilities_for(self, root: Path, *, use: str = "ops") -> list[Any]:
         """Return the capability list one errand carries.
 
         :param root: The working tree to read.
+        :param use: The kind of run, ``ops`` or ``planning``, which decides which sandbox
+            secrets the container gets. See :class:`~sodbreak.models.project.SecretUse`.
         :raises SandboxUnavailableError: The Kubernetes extra is not installed.
         :returns: The capability list.
         """
         if self.capabilities is not None:
             return list(self.capabilities)
-        return build_capabilities(self.settings, root, read_only=True)
+        return build_capabilities(self.settings, root, read_only=True, use=use)
 
     def build_agent(
-        self, item: WorkItem, root: Path, instructions: str, output_type: type[BaseModel]
+        self,
+        item: WorkItem,
+        root: Path,
+        instructions: str,
+        output_type: type[BaseModel],
+        *,
+        use: str = "ops",
     ) -> Agent[None, Any]:
         """Build the agent one errand runs.
 
@@ -482,6 +490,7 @@ class ErrandContext:
         :param root: The working tree to read.
         :param instructions: The persona, from :mod:`sodbreak.act.harness`.
         :param output_type: What the model answers with.
+        :param use: The kind of run, for the sandbox secrets. See :meth:`capabilities_for`.
         :raises ActError: The role is not configured.
         :raises SandboxUnavailableError: The Kubernetes extra is not installed.
         :returns: The agent.
@@ -500,7 +509,7 @@ class ErrandContext:
             instructions=instructions,
             name=f"errand-{item.key}",
             retries=self.retries,
-            capabilities=self.capabilities_for(root),
+            capabilities=self.capabilities_for(root, use=use),
         )
 
     def comment(self, issue_key: str, body: str, result: ErrandResult) -> None:
@@ -592,28 +601,30 @@ async def _run_agent(
     instructions: str,
     prompt: str,
     output_type: type[BaseModel],
+    use: str,
 ) -> _Run:
     """Run one errand agent, and report what came back.
 
-    A usage ceiling and an agent error both become a reason rather than an exception, for the
-    reason :meth:`~sodbreak.act.harness.HarnessExecutor.run` gives. The errand has nothing
-    committed to protect, and the worker has to mark the item either way, so a sentence on the
-    result beats a traceback in a log.
+        A usage ceiling and an agent error both become a reason rather than an exception, for the
+        reason :meth:`~sodbreak.act.harness.HarnessExecutor.run` gives. The errand has nothing
+        committed to protect, and the worker has to mark the item either way, so a sentence on the
+        result beats a traceback in a log.
 
-    ``capture_run_messages`` wraps the call so that a run which raised still reports the tools
-    it called. That is the one thing a person debugging a refused command needs.
+        ``capture_run_messages`` wraps the call so that a run which raised still reports the tools
+        it called. That is the one thing a person debugging a refused command needs.
 
-    :param context: The collaborators.
-    :param item: The claimed work item.
-    :param root: The working tree to read.
-    :param instructions: The persona.
-    :param prompt: The prompt.
-    :param output_type: What the model answers with.
+        :param context: The collaborators.
+        :param item: The claimed work item.
+        :param root: The working tree to read.
+        :param instructions: The persona.
+        :param prompt: The prompt.
+        :param output_type: What the model answers with.
+        :param use: The kind of run, ``ops`` or ``planning``, for the sandbox secrets.
     :raises ActError: The role is not configured.
-    :raises SandboxUnavailableError: The Kubernetes extra is not installed.
-    :returns: What the run produced.
+        :raises SandboxUnavailableError: The Kubernetes extra is not installed.
+        :returns: What the run produced.
     """
-    agent = context.build_agent(item, root, instructions, output_type)
+    agent = context.build_agent(item, root, instructions, output_type, use=use)
     model = context.registry.resolve(context.role)
     started = time.monotonic()
     with capture_run_messages() as captured:
@@ -670,6 +681,7 @@ class OpsRun:
                 item,
                 root,
                 instructions=OPS_INSTRUCTIONS,
+                use="ops",
                 prompt=ops_prompt(
                     item, rules=shell_rules(self.context.settings), instruction=instruction
                 ),
@@ -735,6 +747,7 @@ class PlanningRun:
                 item,
                 root,
                 instructions=PLANNING_INSTRUCTIONS,
+                use="planning",
                 prompt=planning_prompt(
                     item,
                     files_issues=self.files_issues,

@@ -1,0 +1,39 @@
+{{/*
+What the dispatcher may do to the cluster, and nothing more. It lists, creates, and deletes
+Jobs in its own namespace, and it reads pods so a finished Job can be told from a running
+one. A Role rather than a ClusterRole, because every Job lives in the release's namespace.
+
+The binding names the release's one ServiceAccount, which the web process and the worker
+Deployment also run under. Those two make no Kubernetes API call, so the grant costs them
+nothing, and one account keeps the EKS annotation in one place.
+*/}}
+{{- if and .Values.worker.enabled (eq .Values.worker.mode "cronjob") }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "sodbreak.fullname" . }}-dispatch
+  labels:
+    {{- include "sodbreak.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "sodbreak.fullname" . }}-dispatch
+  labels:
+    {{- include "sodbreak.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "sodbreak.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "sodbreak.fullname" . }}-dispatch
+{{- end }}

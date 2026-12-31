@@ -19,9 +19,10 @@ from flask_smorest import Blueprint, abort
 
 from sodbreak.models.auth import Role
 from sodbreak.models.project import ProjectConfig
-from sodbreak.web.api.schemas import MemberSchema, ProjectSchema
+from sodbreak.web.api.schemas import DailySpendSchema, MemberSchema, ProjectSchema, SpendArgs
 from sodbreak.web.context import context
-from sodbreak.web.security import requires, requires_login
+from sodbreak.web.scope import scope_for
+from sodbreak.web.security import requires, requires_admin, requires_login
 from sodbreak.web.views import visible_projects
 
 __all__ = ["blp", "project_view"]
@@ -96,6 +97,29 @@ class ProjectDetail(MethodView):
         :returns: The project.
         """
         return project_view(_named_project())
+
+
+@blp.route("/projects/<project_id>/spend")
+class ProjectSpend(MethodView):
+    """What one project spent, one row per UTC day.
+
+    A platform admin reads this for billing. It is the one project endpoint a project role
+    does not open, because spend is a platform matter: the bill is the platform's, and an
+    owner reading another project's spend would learn what that team is doing.
+    """
+
+    decorators = (requires_admin,)
+
+    @blp.arguments(SpendArgs, location="query")
+    @blp.response(200, DailySpendSchema(many=True))
+    def get(self, args: dict[str, Any]) -> list[dict[str, Any]]:
+        """Read the last so many days of spend, oldest first.
+
+        :param args: ``days``, how many calendar days back from today. Default 90.
+        :returns: The days that hold a record.
+        """
+        held = scope_for(_named_project())
+        return [day.model_dump() for day in held.reader.spend(int(args.get("days", 90)))]
 
 
 @blp.route("/projects/<project_id>/members")

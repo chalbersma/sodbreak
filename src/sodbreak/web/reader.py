@@ -37,13 +37,15 @@ from pydantic import BaseModel, ValidationError
 from sodbreak.act.protocol import ActEvent
 from sodbreak.councils.assessment import STANDALONE
 from sodbreak.logging import get_logger
+from sodbreak.loop.spend import SpendLedger
 from sodbreak.loop.stages import scorecard_from, scoring_cycle_id
 from sodbreak.models.council import Ballot, CouncilRun, TranscriptEvent, Verdict
 from sodbreak.models.cycle import Cycle, CycleStatus, Stage, StageRecord
 from sodbreak.models.plan import Plan
 from sodbreak.models.project import Rejection
 from sodbreak.models.score import ProjectState, Scorecard
-from sodbreak.models.work import Question, QuestionStatus, WorkItem, WorkItemStatus
+from sodbreak.models.spend import DailySpend
+from sodbreak.models.work import IssueSummary, Question, QuestionStatus, WorkItem, WorkItemStatus
 from sodbreak.models.worker import WorkerFleet, WorkerHeartbeat
 from sodbreak.storage.base import Record, RecordKind, StorageError
 from sodbreak.storage.keys import (
@@ -57,6 +59,7 @@ from sodbreak.storage.keys import (
     question_prefix,
     rejection_prefix,
     stage_prefix,
+    summary_prefix,
     target_state_key,
     transcript_blob_key,
     verdict_prefix,
@@ -465,6 +468,29 @@ class StoreReader:
         if item is None or item.project_id != self.project_id:
             return None
         return item
+
+    def spend(self, days: int = 90) -> list[DailySpend]:
+        """Read what this project spent over the last so many days, oldest first.
+
+        :param days: How many calendar days back from today, today included.
+        :returns: The days that hold a record.
+        """
+        return SpendLedger(self.records, self.project_id).recent(days)
+
+    def summaries(self, issue_key: str) -> list[IssueSummary]:
+        """Read every stored week of one item, newest first.
+
+        The work page lists them so a person sees which weeks have a comment, how many
+        rows each holds, and can ask for one to be posted again.
+
+        :param issue_key: The Jira issue key.
+        :returns: The weeks. Empty when the item is absent or no week was recorded.
+        """
+        if self.work_item(issue_key) is None:
+            return []
+        pk, _ = work_key(issue_key)
+        found = _models(IssueSummary, self.records.query(pk, sk_prefix=summary_prefix()))
+        return sorted(found, key=lambda week: week.week, reverse=True)
 
     def rejections(self, issue_key: str) -> list[Rejection]:
         """Read every rejection a person wrote on one item, oldest first.

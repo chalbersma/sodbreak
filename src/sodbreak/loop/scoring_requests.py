@@ -221,6 +221,30 @@ class ScoreRequestQueue:
                 return claimed
         return None
 
+    def claim_one(self, target_id: str, *, by: str = "") -> ScoreRequest | None:
+        """Take the waiting score of one named target, so no second worker runs it.
+
+        An ephemeral worker is started for one score and must take that one rather than the
+        oldest. A score request is keyed by its target, with
+        :data:`~sodbreak.storage.keys.EVERY_TARGET` standing for a sweep, so the target id is
+        the request's identity.
+
+        :param target_id: The target, or ``EVERY_TARGET`` for a sweep.
+        :param by: The worker taking it.
+        :returns: The claimed request, or None when it is not waiting or another worker won.
+        """
+        for ask in self.waiting():
+            if ask.target_id != target_id:
+                continue
+            claimed = self._move(ask, ScoreRequestStatus.RUNNING, waiting=False, claimed_by=by)
+            if claimed is not None:
+                LOGGER.info(
+                    "a worker claimed the score it was started for",
+                    extra={"project": ask.project_id, "target": ask.target_id, "worker": by},
+                )
+            return claimed
+        return None
+
     def finish(
         self,
         ask: ScoreRequest,

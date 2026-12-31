@@ -166,6 +166,17 @@ class GitHubForge:
         )
         return self._parse(payload)
 
+    async def repository(self) -> str:
+        """Read the repository, to prove the token reaches it.
+
+        :raises ForgeError: The token cannot see the repository, or it does not exist.
+        :returns: The repository's full name, as the forge spells it.
+        """
+        payload = await self.http.request(
+            "GET", self._repo_path(""), what=f"reading repository {self.ref.slug()}"
+        )
+        return str(payload.get("full_name") or self.ref.slug())
+
     async def comment(self, number: int, body: str) -> str:
         """Add one comment to a pull request.
 

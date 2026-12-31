@@ -60,6 +60,23 @@
       <dt>can run</dt><dd>{{ 'yes, a worker polls it' if config.can_run() else 'no, it needs a Jira site and an epic' }}</dd>
       <dt>created</dt><dd>{{ config.created_by }}{% if config.created_at %} at {{ config.created_at.strftime('%Y-%m-%d %H:%M UTC') }}{% endif %}</dd>
       <dt>last change</dt><dd>{{ config.updated_by }}{% if config.updated_at %} at {{ config.updated_at.strftime('%Y-%m-%d %H:%M UTC') }}{% endif %}</dd>
+      <dt>jobs at once</dt>
+      <dd>
+        {% if config.max_jobs %}
+          {{ config.max_jobs }} <span class="tag ok" title="A platform admin set this for the project alone.">this project</span>
+          <span class="meta">platform default: {{ platform_max_jobs }}</span>
+        {% else %}
+          {{ platform_max_jobs }} <span class="tag" title="The project reads dispatch.max_jobs_per_project.">platform default</span>
+        {% endif %}
+        <span class="meta">How many ephemeral worker Jobs the dispatcher runs for this project at once, in cronjob mode.</span>
+        {% if g.principal.is_admin %}
+          <form class="inline" method="post" action="{{ url_for('project_settings.save_max_jobs') }}">
+            {{ max_jobs_form.hidden_tag() }}
+            {{ max_jobs_form.max_jobs(size=4) }}
+            {{ max_jobs_form.save(class="button") }}
+          </form>
+        {% endif %}
+      </dd>
     </dl>
     <form method="post" action="{{ url_for('project_settings.save_project') }}">
       {{ project_form.hidden_tag() }}
@@ -88,6 +105,108 @@
       {{ field(project_form.demote_cycles) }}
       {{ project_form.save(class="button primary") }}
     </form>
+  </div>
+
+  <h2>Forge access</h2>
+  <div class="card">
+    <p class="note">
+      How this project reaches its repository. git fetches and pushes with the first row, and
+      the pull request opens with the second. Each reads the platform credential until this
+      project sets its own, and a deploy key covers git alone, so it always pairs with a token
+      for the API.
+    </p>
+    {% if access is none %}
+      <p class="warn">The credentials could not be resolved. The secret store did not answer, so the global credentials apply for now.</p>
+    {% else %}
+      <table>
+        <thead><tr><th>Reaches</th><th>With</th><th>Source</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>git, over {{ access.transport }}{% if access.clone_url %} <span class="meta"><code>{{ access.clone_url }}</code></span>{% endif %}</td>
+            <td>{{ access.git_credential }}</td>
+            <td>
+              {% if access.git_source == 'project' %}
+                <span class="tag ok" title="This project holds the credential in its secret store.">this project</span>
+              {% elif access.git_source == 'platform' %}
+                <span class="tag" title="The credential comes from the platform environment.">platform default</span>
+              {% else %}
+                <span class="tag warn">none</span>
+              {% endif %}
+            </td>
+          </tr>
+          <tr>
+            <td>pull requests, through the {{ config.forge.kind }} API</td>
+            <td>{{ access.api_credential }}</td>
+            <td>
+              {% if access.api_source == 'project' %}
+                <span class="tag ok" title="This project holds the token in its secret store.">this project</span>
+              {% elif access.api_source == 'platform' %}
+                <span class="tag" title="The token comes from the platform environment.">platform default</span>
+              {% else %}
+                <span class="tag warn">none</span>
+              {% endif %}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      {% for warning in access.warnings %}
+        <p class="warn"><span class="tag bad">cannot start</span> {{ warning }}</p>
+      {% endfor %}
+      {% if g.principal.can(config.id, 'actor') %}
+        <form method="post" action="{{ url_for('project_settings.check_forge') }}">
+          {{ check_form.hidden_tag() }}
+          {{ check_form.check(class="button") }}
+          <span class="meta">Asks the remote for the default branch with the git credential, and reads the repository with the API token. Nothing is written.</span>
+        </form>
+      {% endif %}
+    {% endif %}
+    {% if secrets_enabled %}
+      <h3>A repository scoped token</h3>
+      <p class="note">
+        Replaces the platform {{ config.forge.kind }} token for this project alone, as the
+        secret <code>{{ token_name }}</code>.
+        {% if token_name in held_secrets %}This project holds one. Setting another replaces it, and the secrets table below removes it.{% endif %}
+      </p>
+      <form method="post" action="{{ url_for('project_settings.save_forge_token') }}">
+        {{ token_form.hidden_tag() }}
+        {{ field(token_form.value, 48) }}
+        {{ token_form.save(class="button primary") }}
+      </form>
+      <h3>A deploy key</h3>
+      {% if bitbucket_cloud %}
+        <p class="warn">
+          Bitbucket Cloud access keys are read only, so a deploy key can fetch and never push,
+          and a cycle would die at its first push. Set a repository access token above instead.
+        </p>
+      {% else %}
+        <p class="note">
+          An SSH private key with write access on this repository, as the secret
+          <code>FORGE_DEPLOY_KEY</code>. With it git clones over SSH, and the token above or
+          the platform token still opens the pull request.
+          {% if 'FORGE_DEPLOY_KEY' in held_secrets %}This project holds one.{% endif %}
+        </p>
+        <form method="post" action="{{ url_for('project_settings.save_deploy_key') }}">
+          {{ key_form.hidden_tag() }}
+          {{ field(key_form.value) }}
+          {{ key_form.save(class="button primary") }}
+        </form>
+        {% if self_hosted %}
+          <h3>The host's SSH keys</h3>
+          <p class="note">
+            A self hosted forge is not in the host keys sodbreak ships, so ssh needs its
+            <code>known_hosts</code> lines as the secret <code>FORGE_KNOWN_HOSTS</code>.
+            {% if 'FORGE_KNOWN_HOSTS' in held_secrets %}This project holds them.{% endif %}
+          </p>
+          <form method="post" action="{{ url_for('project_settings.save_known_hosts') }}">
+            {{ hosts_form.hidden_tag() }}
+            {{ field(hosts_form.value) }}
+            {{ hosts_form.save(class="button primary") }}
+          </form>
+        {% endif %}
+      {% endif %}
+    {% else %}
+      <p class="note">Setting a credential for this project needs <code>SODBREAK_SECRETS_KEY</code>. See the secrets section below.</p>
+    {% endif %}
   </div>
 
   <h2>Members</h2>
@@ -189,31 +308,58 @@
   <h2>Models</h2>
   <div class="card">
     <p class="note">
-      The global <code>[models]</code> table applies unless a row below names the role. A
-      model key the provider needs can come from this project's secrets.
+      Every council seat this project runs, the model it reaches, and whether this process
+      can start it. Council code names a role and never a model, so a seat reads the platform
+      <code>[models]</code> table until a row here names it for this project alone. A seat
+      that cannot start names the value that would fix it.
     </p>
     <table>
-      <thead><tr><th>Role</th><th>Model here</th><th>Global model</th><th></th></tr></thead>
+      <thead>
+        <tr>
+          <th>Role</th>
+          <th>Model</th>
+          <th>Source</th>
+          <th>Backend</th>
+          <th>State</th>
+          <th>Unset and required</th>
+          <th></th>
+        </tr>
+      </thead>
       <tbody>
-        {% for role, model in models %}
-          <tr>
-            <td>{{ role }}</td>
-            <td><code>{{ model }}</code></td>
-            <td><code>{{ dict(global_models).get(role, '') }}</code></td>
+        {% for row in model_rows %}
+          <tr class="status-{{ row.state }}">
+            <td>{{ row.role }}</td>
             <td>
-              <form method="post" action="{{ url_for('project_settings.remove_model') }}">
-                {{ remove_form.hidden_tag() }}
-                <input type="hidden" name="key" value="{{ role }}">
-                {{ remove_form.remove(class="button") }}
-              </form>
+              <code>{{ row.model }}</code>
+              {% if row.default %}
+                <span class="meta">platform default: <code>{{ row.default }}</code></span>
+              {% endif %}
+            </td>
+            <td>
+              {% if row.source == 'platform' %}
+                <span class="tag" title="This project sets no model for this role, so it reads the platform [models] table.">platform default</span>
+              {% else %}
+                <span class="tag ok" title="This project names its own model for this role.">this project</span>
+              {% endif %}
+            </td>
+            <td>{{ row.backend }}</td>
+            <td>{{ 'ready' if row.state == 'pass' else 'cannot start' }}</td>
+            <td>{{ row.missing }}</td>
+            <td>
+              {% if row.source == 'project' %}
+                <form method="post" action="{{ url_for('project_settings.remove_model') }}">
+                  {{ remove_form.hidden_tag() }}
+                  <input type="hidden" name="key" value="{{ row.role }}">
+                  {{ remove_form.remove(class="button") }}
+                </form>
+              {% endif %}
             </td>
           </tr>
         {% else %}
-          <tr><td colspan="4">Every role reads the global table.</td></tr>
+          <tr><td colspan="7">The platform names no model role, so nothing can run.</td></tr>
         {% endfor %}
       </tbody>
     </table>
-    <p class="note">Global roles: {% for role, model in global_models %}<code>{{ role }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</p>
     <form method="post" action="{{ url_for('project_settings.save_model') }}">
       {{ model_form.hidden_tag() }}
       {{ field(model_form.role, 24) }}
@@ -224,29 +370,43 @@
 
   <h2>Budget</h2>
   <div class="card">
-    <p class="note">The global <code>[budget]</code> table applies unless a row below names the field.</p>
+    <p class="note">
+      Every ceiling this project runs under. A field reads the platform <code>[budget]</code>
+      table until a row here names it for this project alone.
+    </p>
     <table>
-      <thead><tr><th>Field</th><th>Value here</th><th>Global value</th><th></th></tr></thead>
+      <thead><tr><th>Field</th><th>Value</th><th>Source</th><th>What it bounds</th><th></th></tr></thead>
       <tbody>
-        {% for key, value in budget %}
+        {% for row in budget_rows %}
           <tr>
-            <td><code>{{ key }}</code></td>
-            <td>{{ value }}</td>
-            <td>{{ global_budget[key] if key in global_budget.model_fields else '' }}</td>
+            <td><code>{{ row.field }}</code></td>
             <td>
-              <form method="post" action="{{ url_for('project_settings.remove_budget') }}">
-                {{ remove_form.hidden_tag() }}
-                <input type="hidden" name="key" value="{{ key }}">
-                {{ remove_form.remove(class="button") }}
-              </form>
+              {{ row.value }}
+              {% if row.default is not none %}
+                <span class="meta">platform default: {{ row.default }}</span>
+              {% endif %}
+            </td>
+            <td>
+              {% if row.source == 'platform' %}
+                <span class="tag" title="This project sets no value for this field, so it reads the platform [budget] table.">platform default</span>
+              {% else %}
+                <span class="tag ok" title="This project names its own value for this field.">this project</span>
+              {% endif %}
+            </td>
+            <td><span class="meta">{{ row.description }}</span></td>
+            <td>
+              {% if row.source == 'project' %}
+                <form method="post" action="{{ url_for('project_settings.remove_budget') }}">
+                  {{ remove_form.hidden_tag() }}
+                  <input type="hidden" name="key" value="{{ row.field }}">
+                  {{ remove_form.remove(class="button") }}
+                </form>
+              {% endif %}
             </td>
           </tr>
-        {% else %}
-          <tr><td colspan="4">Every ceiling reads the global table.</td></tr>
         {% endfor %}
       </tbody>
     </table>
-    <p class="note">Fields: {% for name in budget_fields %}<code>{{ name }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</p>
     <form method="post" action="{{ url_for('project_settings.save_budget') }}">
       {{ budget_form.hidden_tag() }}
       {{ field(budget_form.key, 24) }}
@@ -262,13 +422,24 @@
       it and set it again to change it.
     </p>
     <table>
-      <thead><tr><th>Name</th><th>Kind</th><th>Sandbox</th><th>Note</th><th>Set by</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>Kind</th><th>Role</th><th>Sandbox</th><th>Note</th><th>Set by</th><th></th></tr></thead>
       <tbody>
         {% for secret in secrets %}
           <tr>
             <td><code>{{ secret.name }}</code></td>
             <td>{{ secret.kind }}</td>
-            <td>{{ 'yes' if secret.expose_to_sandbox else 'no' }}</td>
+            <td>{{ secret_roles.get(secret.name, '') }}</td>
+            <td>
+              {% if secret.expose_to_sandbox %}
+                {% if secret.uses %}
+                  {% for use in secret.uses %}<span class="tag ok">{{ use }}</span> {% endfor %}
+                {% else %}
+                  <span class="tag ok">every run</span>
+                {% endif %}
+              {% else %}
+                no
+              {% endif %}
+            </td>
             <td>{{ secret.note }}</td>
             <td>{{ secret.set_by }}</td>
             <td>
@@ -280,7 +451,7 @@
             </td>
           </tr>
         {% else %}
-          <tr><td colspan="6">This project holds no secret. The global credentials apply.</td></tr>
+          <tr><td colspan="7">This project holds no secret. The global credentials apply.</td></tr>
         {% endfor %}
       </tbody>
     </table>
@@ -291,6 +462,13 @@
         {{ field(secret_form.value) }}
         {{ field(secret_form.kind) }}
         {{ field(secret_form.expose_to_sandbox) }}
+        <p class="note">
+          Which runs may read it in their sandbox. An ops tool's key ticked for ops errands
+          alone never enters an Act cycle's container, so a pull request cannot carry it out.
+        </p>
+        <p class="field sub">{{ secret_form.use_cycle() }} {{ secret_form.use_cycle.label }} <span class="meta">{{ secret_form.use_cycle.description }}</span></p>
+        <p class="field sub">{{ secret_form.use_ops() }} {{ secret_form.use_ops.label }} <span class="meta">{{ secret_form.use_ops.description }}</span></p>
+        <p class="field sub">{{ secret_form.use_planning() }} {{ secret_form.use_planning.label }} <span class="meta">{{ secret_form.use_planning.description }}</span></p>
         {{ field(secret_form.note) }}
         {{ secret_form.save(class="button primary") }}
       </form>

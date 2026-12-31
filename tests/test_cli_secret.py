@@ -222,7 +222,7 @@ class TestSettingAValue:
             capsys, "set", "OPENAI_API_KEY", "--from-env", "MY_KEY", "--expose-to-sandbox"
         )
         assert code == EXIT_OK
-        assert "reaches the Act sandbox" in out
+        assert "reaches the sandbox of cycle, ops, planning" in out
         secret = catalog.secrets("payments").get("OPENAI_API_KEY")
         assert secret is not None
         assert secret.expose_to_sandbox
@@ -345,3 +345,64 @@ class TestRotatingTheKey:
         code, out, _ = run(capsys, "rotate-key", "--all")
         assert code == EXIT_OK
         assert "2 secrets now use the first configured key" in out
+
+
+class TestTheRunKinds:
+    def test_use_narrows_the_runs_and_the_output_says_so(
+        self,
+        catalog: ProjectCatalog,
+        payments: ProjectConfig,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from sodbreak.models.project import SecretUse
+
+        monkeypatch.setenv("MY_KEY", VALUE)
+        code, out, _ = run(
+            capsys,
+            "set",
+            "DASHBOARD_KEY",
+            "--from-env",
+            "MY_KEY",
+            "--expose-to-sandbox",
+            "--use",
+            "ops",
+        )
+        assert code == EXIT_OK
+        assert "reaches the sandbox of ops" in out
+        secret = catalog.secrets("payments").get("DASHBOARD_KEY")
+        assert secret is not None
+        assert secret.uses == [SecretUse.OPS]
+
+    def test_no_use_flag_means_every_run(
+        self,
+        catalog: ProjectCatalog,
+        payments: ProjectConfig,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from sodbreak.models.project import SecretUse
+
+        monkeypatch.setenv("MY_KEY", VALUE)
+        code, out, _ = run(capsys, "set", "A_KEY", "--from-env", "MY_KEY", "--expose-to-sandbox")
+        assert code == EXIT_OK
+        assert "cycle, ops, planning" in out
+        secret = catalog.secrets("payments").get("A_KEY")
+        assert secret is not None
+        assert secret.uses == list(SecretUse)
+
+    def test_list_names_the_runs(
+        self,
+        catalog: ProjectCatalog,
+        payments: ProjectConfig,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        catalog.secrets("payments").set(
+            "DASHBOARD_KEY", VALUE, by="t", expose_to_sandbox=True, uses=["ops"]
+        )
+        catalog.secrets("payments").set("JIRA_TOKEN", VALUE, by="t")
+        code, out, _ = run(capsys, "list")
+        assert code == EXIT_OK
+        assert "ops" in out
+        lines = [line for line in out.splitlines() if line.startswith("JIRA_TOKEN")]
+        assert lines and "  no  " in lines[0] + "  "

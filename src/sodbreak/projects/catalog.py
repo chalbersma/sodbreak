@@ -485,9 +485,12 @@ class ProjectCatalog:
                 )
         # The sandbox sees the secrets the owner marked for it and nothing else. A Jira or
         # forge token stays on the host, where the client and the push run.
-        exposed = {secret.name for secret in store.names() if secret.expose_to_sandbox}
-        sandbox = {name: value for name, value in secrets.items() if name in exposed}
-        return self.settings.for_project(config, secrets, sandbox=sandbox)
+        marked = [secret for secret in store.names() if secret.expose_to_sandbox]
+        sandbox = {s.name: secrets[s.name] for s in marked if s.name in secrets}
+        # Which runs each one reaches. An ops tool's key stays out of an Act cycle's
+        # sandbox, so a pull request cannot carry it out. See `SecretUse`.
+        uses = {s.name: [str(use) for use in s.uses] for s in marked if s.uses}
+        return self.settings.for_project(config, secrets, sandbox=sandbox, sandbox_uses=uses)
 
     # --- internals ---------------------------------------------------------------------
 

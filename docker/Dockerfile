@@ -72,7 +72,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update \
     && apt-get install -y --no-install-recommends \
-        git make ca-certificates fonts-dejavu-core \
+        git openssh-client make ca-certificates fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 # `/opt/bin` holds a symlink per installed executable, and `mise/shims` stays off PATH.
@@ -135,10 +135,15 @@ ENV UV_COMPILE_BYTECODE=1 \
     UV_PYTHON_DOWNLOADS=never
 
 # Step one. The dependencies alone, keyed on the lock file.
+#
+# `--extra cluster` pulls the Kubernetes client the dispatcher creates Jobs with, and the
+# harness's Kubernetes sandbox beside it. Both images get it, because the builder is shared
+# and a worker image that lacked it would fail at the first `sodbreak dispatch` with a
+# message naming an install step nobody can run inside a pod.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    uv sync --frozen --no-dev --no-install-project
+    uv sync --frozen --no-dev --no-install-project --extra cluster
 
 # Step two. The project itself, which is fast.
 #
@@ -153,7 +158,7 @@ COPY src/ ./src/
 # and no package. The failure is `ModuleNotFoundError: No module named 'sodbreak'` at run
 # time, from a build that reported success.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-editable
+    uv sync --frozen --no-dev --no-editable --extra cluster
 
 # ---------------------------------------------------------------------------------------
 # The application base. It carries the virtual environment and the shipped configuration.

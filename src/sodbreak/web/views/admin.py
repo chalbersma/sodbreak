@@ -10,16 +10,22 @@ The user forms post from the platform settings page and land back there.
 
 from __future__ import annotations
 
-from flask import Blueprint, flash, redirect, render_template, url_for
+import csv
+import io
+from typing import Any
+
+from flask import Blueprint, abort, flash, g, redirect, render_template, request, url_for
 from pydantic import ValidationError
 from werkzeug.wrappers import Response
 
 from sodbreak.auth.users import AuthError
 from sodbreak.models.auth import Role, UserKind, normalize_user_id
 from sodbreak.models.project import ProjectConfig
+from sodbreak.models.spend import SPEND_KINDS
 from sodbreak.projects.catalog import ProjectError
 from sodbreak.web.context import context
 from sodbreak.web.forms import EnsureUserForm, NewProjectForm, UserIdForm
+from sodbreak.web.scope import scope_for
 from sodbreak.web.security import actor, requires_admin
 
 __all__ = ["bp"]
@@ -64,6 +70,89 @@ def new_project() -> str | Response:
         "ok",
     )
     return redirect(url_for("project_settings.index", project_id=created.id))
+
+
+@bp.route("/projects/<project_id>/spend/")
+@requires_admin
+def project_spend() -> str | Response:
+    """Show what one project spent, one row per UTC day, with a chart and a CSV.
+
+    The window is ``?days=N`` and defaults to 90. ``?format=csv`` answers the same rows as a
+    file a billing job can read, with one header line and no rounding. The chart is inline
+    SVG the template draws from the rows, so the page needs no script.
+
+    The project id arrives on ``g`` rather than as an argument, because the application's
+    URL preprocessor pulls every ``project_id`` out of the view arguments, for the project
+    blueprints' sake, and this route shares the application.
+
+    :returns: The page, or the CSV.
+    """
+    project_id = str(g.get("project_id") or "")
+    config = context().catalog.get(project_id)
+    if config is None:
+        abort(404)
+    try:
+        days = max(1, min(int(request.args.get("days", 90)), 3660))
+    except ValueError:
+        days = 90
+    rows = scope_for(config).reader.spend(days)
+    if request.args.get("format") == "csv":
+        return _spend_csv(config, rows)
+    total_usd = sum(row.usd for row in rows)
+    peak = max((row.usd for row in rows), default=0.0)
+    return render_template(
+        "admin/spend.html",
+        project=config,
+        rows=list(reversed(rows)),
+        chart=rows,
+        days=days,
+        kinds=SPEND_KINDS,
+        total_usd=total_usd,
+        total_tokens=sum(row.total_tokens() for row in rows),
+        total_runs=sum(row.total_runs() for row in rows),
+        peak=peak,
+    )
+
+
+def _spend_csv(config: ProjectConfig, rows: list[Any]) -> Response:
+    """Render the days as CSV for a billing job.
+
+    :param config: The project.
+    :param rows: The days, oldest first.
+    :returns: The file.
+    """
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(
+        [
+            "project_id",
+            "day",
+            "usd",
+            "input_tokens",
+            "output_tokens",
+            "cached_tokens",
+            "requests",
+            "seconds",
+            *SPEND_KINDS,
+        ]
+    )
+    for row in rows:
+        writer.writerow(
+            [
+                row.project_id,
+                row.day,
+                f"{row.usd:.6f}",
+                row.input_tokens,
+                row.output_tokens,
+                row.cached_tokens,
+                row.requests,
+                f"{row.seconds:.1f}",
+                *(row.runs.get(kind, 0) for kind in SPEND_KINDS),
+            ]
+        )
+    response = Response(out.getvalue(), mimetype="text/csv")
+    response.headers["Content-Disposition"] = f'attachment; filename="{config.id}-spend.csv"'
+    return response
 
 
 @bp.route("/users", methods=["POST"])

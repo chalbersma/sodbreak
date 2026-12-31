@@ -137,6 +137,13 @@ as an environment variable through the same `docker_args` the mounts use. The Ji
 the forge token never do. They run on the host, in the client and the push, and the sandbox
 has no use for them. See [project secrets](projects.md#secrets).
 
+The owner also says which runs the value reaches. `sandbox_capability` takes the kind of
+run it is building a container for, `cycle` for the Act stage, its repair pass, a turn, and
+a rebase, `ops` for an ops errand, and `planning` for a report or tickets errand, and
+`Settings.sandbox_values(use)` hands over the secrets marked for that kind alone. The
+redactor reads every sandbox secret whatever the run, because a value that could have
+reached any container is worth stripping from every record.
+
 Three things keep an exposed value inside the container.
 
 1. `FileSystem` carries `denied_patterns` for `.env`, `.env.*`, `*.pem`, `*.key`, `secrets*`,
@@ -154,6 +161,15 @@ Three things keep an exposed value inside the container.
 A value shorter than six characters is never redacted, because it would also match ordinary
 text and blank out the transcript. The local workspace gets no value at all, because the
 agent then runs in this process's own environment and nothing should widen that.
+
+### An ephemeral Job is its own boundary
+
+In the chart's `cronjob` mode there is no daemon to reach and no socket to mount. Each unit
+of work runs in its own Kubernetes Job, the Job runs `act.sandbox = local`, and the pod is
+the boundary: single purpose, gone with the unit, no service account token, a fresh clone in
+an `emptyDir`, the platform credentials scrubbed from the environment before the first stage,
+and an optional NetworkPolicy over its egress. The three protections above apply unchanged.
+See [the dispatcher](dispatch.md).
 
 ### A worker in a pod still reaches a daemon
 
