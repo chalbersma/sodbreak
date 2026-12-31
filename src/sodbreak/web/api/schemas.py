@@ -631,6 +631,15 @@ class WorkItemSchema(_Base):
     status = ma.fields.Enum(WorkItemStatus, by_value=True, load_default=WorkItemStatus.QUEUED)
     lease = ma.fields.Nested(LeaseSchema, allow_none=True, load_default=None)
     branch = ma.fields.String(allow_none=True, load_default=None)
+    branch_tips = ma.fields.Dict(
+        keys=ma.fields.String(),
+        values=ma.fields.String(),
+        load_default=dict,
+        metadata={
+            "description": "The commit each branch of the issue pointed at when the weekly "
+            "summary last gathered."
+        },
+    )
     workspace = ma.fields.String(allow_none=True, load_default=None)
     cycle_ids = ma.fields.List(ma.fields.String(), load_default=list)
     token_multiplier = ma.fields.Float(

@@ -88,6 +88,7 @@ A dotted name belongs to the type before the dot. `brief.previous` is one block 
 | `plan.rejection` | `plan.draft` and `plan.merge`, when a person rejected an earlier cycle | the rejection notes |
 | `plan.branch` | `plan.draft` and `plan.merge`, when the branch already holds work | what the branch holds and what earlier runs reported |
 | `pr.ask` | the worker, for a `pr` ask | the framing around the person's words |
+| `summary.day` | the weekly Jira summary, once per day of rows | the issue, the day, and every row of that day, for one paragraph |
 
 ## Editing a persona changes the measurement
 

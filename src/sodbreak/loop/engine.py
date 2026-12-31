@@ -42,7 +42,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from sodbreak.jira.queue import clear_reset_flags
+from sodbreak.jira.queue import clear_reset_flags, record_branch
 from sodbreak.loop.budget import CycleBudget
 from sodbreak.loop.stages import (
     CycleState,
@@ -638,6 +638,14 @@ class CycleEngine:
         name = cycle.id if work_item is None else work_item.key
         branch = cycle.branch or f"{self.settings.forge.branch_prefix}{cycle.id}"
         workspace = self.git.add(name, branch)
+        if workspace.branch != branch:
+            # The claim asked for `{key}/default` and origin already holds the bare legacy
+            # branch, which git cannot hold beside it. The workspace took the one that
+            # exists, and the cycle and the item both have to say so.
+            LOGGER.info("%s works on %s, because origin already holds it", name, workspace.branch)
+            cycle.branch = workspace.branch
+            if work_item is not None and self.records is not None:
+                record_branch(self.records, work_item.key, workspace.branch)
         if work_item is None:
             return workspace
         asked = work_item.discard_commits or work_item.refresh_from_origin

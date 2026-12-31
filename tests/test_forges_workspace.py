@@ -1316,3 +1316,100 @@ class TestTheRebase:
         assert manager.push(workspace, force=True) == "sodbreak/sod-1"
         parent = git("rev-parse", "refs/heads/sodbreak/sod-1~1", cwd=upstream)
         assert parent == git("rev-parse", "refs/heads/main", cwd=upstream)
+
+
+@requires_git
+class TestEveryBranchOfAnIssue:
+    """The weekly summary reads every branch of an issue, whoever pushed it."""
+
+    def test_branch_tips_lists_every_work_branch_on_origin(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        push_to_origin(upstream, "sodbreak/sod-1/default", "a.txt", "a\n", "feat: a")
+        push_to_origin(upstream, "sodbreak/sod-1/jane", "b.txt", "b\n", "fix: b")
+        commit_file(upstream, "main.txt", "m\n", "docs: on main")
+        tips = manager.branch_tips()
+        assert set(tips) == {"sodbreak/sod-1/default", "sodbreak/sod-1/jane"}
+        assert all(len(sha) == 40 for sha in tips.values())
+
+    def test_a_deleted_branch_leaves_the_tips(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        push_to_origin(upstream, "sodbreak/sod-1/jane", "b.txt", "b\n", "fix: b")
+        assert "sodbreak/sod-1/jane" in manager.branch_tips()
+        git("branch", "-D", "sodbreak/sod-1/jane", cwd=upstream)
+        assert manager.branch_tips() == {}
+
+    def test_branch_commits_read_beyond_main_with_the_email_and_the_time(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        push_to_origin(upstream, "sodbreak/sod-1/jane", "b.txt", "b\n", "fix: b")
+        manager.ensure_mirror()
+        found = manager.branch_commits("sodbreak/sod-1/jane")
+        assert [commit.subject for commit in found] == ["fix: b"]
+        assert found[0].email == "test@example.invalid"
+        assert found[0].authored_at is not None
+        assert found[0].authored_at.tzinfo is not None
+        assert found[0].branch == "sodbreak/sod-1/jane"
+
+    def test_an_unknown_branch_has_no_commits(self, manager: WorkspaceManager) -> None:
+        manager.ensure_mirror()
+        assert manager.branch_commits("sodbreak/sod-1/nope") == []
+
+    def test_issue_commits_take_every_shape_once_and_leave_other_issues_alone(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """A commit shared by two branches counts on ``/default``, the first in rank."""
+        push_to_origin(upstream, "sodbreak/sod-1/default", "a.txt", "a\n", "feat: a")
+        git(
+            "switch", "--quiet", "-c", "sodbreak/sod-1/jane", "sodbreak/sod-1/default", cwd=upstream
+        )
+        commit_file(upstream, "b.txt", "b\n", "fix: b")
+        git("switch", "--quiet", "main", cwd=upstream)
+        push_to_origin(upstream, "sodbreak/sod-1-note", "c.txt", "c\n", "docs: c")
+        push_to_origin(upstream, "sodbreak/sod-2/default", "d.txt", "d\n", "feat: d")
+        found = manager.issue_commits("SOD-1")
+        assert {(commit.subject, commit.branch) for commit in found} == {
+            ("feat: a", "sodbreak/sod-1/default"),
+            ("fix: b", "sodbreak/sod-1/jane"),
+            ("docs: c", "sodbreak/sod-1-note"),
+        }
+        assert len({commit.sha for commit in found}) == 3
+        stamps = [commit.authored_at for commit in found]
+        assert stamps == sorted(stamps)  # type: ignore[type-var]
+
+    def test_issue_commits_are_empty_for_an_issue_with_no_branch(
+        self, manager: WorkspaceManager
+    ) -> None:
+        assert manager.issue_commits("SOD-9") == []
+
+    def test_add_takes_the_bare_legacy_branch_when_origin_holds_it(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """Git cannot hold ``x`` and ``x/default`` together, so the one that exists wins."""
+        push_to_origin(upstream, "sodbreak/sod-1", "a.txt", "a\n", "feat: a")
+        workspace = manager.add("SOD-1", "sodbreak/sod-1/default")
+        assert workspace.branch == "sodbreak/sod-1"
+        assert (workspace.path / "a.txt").exists()
+
+    def test_add_starts_the_new_shape_from_origin_when_origin_holds_it(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """A fresh mirror, as an ephemeral worker has, must not start from main again."""
+        push_to_origin(upstream, "sodbreak/sod-1/default", "a.txt", "a\n", "feat: a")
+        workspace = manager.add("SOD-1", "sodbreak/sod-1/default")
+        assert workspace.branch == "sodbreak/sod-1/default"
+        assert (workspace.path / "a.txt").exists()
+
+    def test_add_makes_the_new_shape_for_a_fresh_issue(self, manager: WorkspaceManager) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1/default")
+        assert workspace.branch == "sodbreak/sod-1/default"
+        assert git("rev-parse", "--abbrev-ref", "HEAD", cwd=workspace.path) == workspace.branch
+
+    def test_commits_carry_the_author_email_and_the_time(self, manager: WorkspaceManager) -> None:
+        workspace = manager.add("SOD-1", "sodbreak/sod-1")
+        commit_file_in(workspace.path, "a.txt", "a\n", "feat: a")
+        found = manager.commits(workspace)
+        assert found[0].email == "agent@example.invalid"
+        assert found[0].authored_at is not None
+        assert manager.head(workspace).email == "agent@example.invalid"

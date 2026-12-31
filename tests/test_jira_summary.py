@@ -22,7 +22,6 @@ path and the module imports as a top level name.
 
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 import logging
 from typing import TYPE_CHECKING, Any
@@ -33,20 +32,26 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
 
 from sodbreak.config import DEFAULT_TIMEZONE, load_settings
+from sodbreak.forges.base import RepoRef
+from sodbreak.forges.workspace import Commit
 from sodbreak.jira.client import JiraClient, JiraError, JiraNotFoundError
 from sodbreak.jira.summary import (
     CHART_DATE,
     CHART_WIDTH,
+    MAX_MILESTONES,
     MIN_BAR_MINUTES,
     SUMMARIZER_ROLE,
     CycleSummary,
     SummaryChannel,
     ask_note,
+    author_slug,
     chart_name,
     comment_body,
+    commit_note,
+    day_digest,
     failed_note,
     gantt_source,
-    rebase_notes,
+    rebase_note,
     rejected_note,
     summary_marker,
     week_of,
@@ -57,8 +62,17 @@ from sodbreak.mermaid import MermaidError, render
 from sodbreak.models.cycle import STAGE_ORDER, Cycle, CycleStatus, StageRecord, StageStatus
 from sodbreak.models.plan import Plan, PlanStep
 from sodbreak.models.usage import Usage
-from sodbreak.models.work import CycleNote, IssueSummary, NoteKind, StageBar, WorkItem
-from sodbreak.storage.keys import summary_key
+from sodbreak.models.work import (
+    BranchLine,
+    CycleNote,
+    DayParagraph,
+    IssueSummary,
+    NoteKind,
+    StageBar,
+    WorkItem,
+)
+from sodbreak.storage.base import Record, RecordKind
+from sodbreak.storage.keys import summary_key, work_key
 from sodbreak.storage.memory import MemoryRecordStore
 from test_jira_client import FakeApi, an_issue
 
@@ -183,6 +197,58 @@ def a_cycle(
         pull_request_url=url,
         created_at=finished_at - dt.timedelta(minutes=109),
         finished_at=finished_at,
+    )
+
+
+OWN_EMAIL = "sodbreak@sodbreak.invalid"
+BRANCH = "sodbreak/sod-412/default"
+SIBLING = "sodbreak/sod-412/jane"
+
+
+def a_commit(
+    sha: str = "0123456789abcdef0123456789abcdef01234567",
+    *,
+    author: str = "A Person",
+    email: str = "a.person@example.invalid",
+    at: dt.datetime = MONDAY,
+    subject: str = "fix: by hand",
+    branch: str = SIBLING,
+) -> Commit:
+    """Build one commit as :meth:`WorkspaceManager.issue_commits` would return it.
+
+    :param sha: The full sha.
+    :param author: The author name.
+    :param email: The author email. sodbreak's own marks the row as sodbreak's.
+    :param at: The author date.
+    :param subject: The subject line.
+    :param branch: The branch the commit was read from.
+    :returns: The commit.
+    """
+    return Commit(
+        sha=sha, author=author, email=email, authored_at=at, subject=subject, branch=branch
+    )
+
+
+def a_commit_note(**fields: Any) -> CycleNote:
+    """Build one commit row the way the gather does.
+
+    :param fields: Anything :func:`a_commit` takes.
+    :returns: The row.
+    """
+    return commit_note(a_commit(**fields), own_email=OWN_EMAIL)
+
+
+def store_item(records: MemoryRecordStore, item: WorkItem) -> None:
+    """Put one work item in the store, so the channel can read its title and its tips.
+
+    :param records: The store.
+    :param item: The item.
+    """
+    pk, sk = work_key(item.key)
+    records.put(
+        Record(
+            pk=pk, sk=sk, kind=RecordKind.WORK, data=item.model_dump(mode="json"), status="queued"
+        )
     )
 
 
@@ -412,10 +478,53 @@ class TestTheCommentBody:
 
     def test_it_names_the_week_and_both_counts(self) -> None:
         body = comment_body(a_summary(a_note("cy-1"), a_note("cy-2"), issue_cycles=11))
-        assert "Week 2026-W52. 2 cycles this week, 11 on this issue to date." in body
+        assert (
+            "Week 2026-W52. 2 cycles and 0 commits this week, 11 cycles on this issue to date."
+            in body
+        )
 
     def test_one_cycle_reads_as_a_singular(self) -> None:
-        assert "1 cycle this week" in comment_body(a_summary())
+        assert "1 cycle and 0 commits this week" in comment_body(a_summary())
+
+    def test_commits_are_counted_beside_the_cycles(self) -> None:
+        body = comment_body(a_summary(a_note(), a_commit_note()))
+        assert "1 cycle and 1 commit this week" in body
+
+    def test_a_day_paragraph_sits_under_its_heading_before_the_rows(self) -> None:
+        week = a_summary(paragraphs={"2026-12-21": DayParagraph(text="Monday went well.")})
+        body = comment_body(week)
+        heading = body.index("h4. Monday 21 December")
+        assert heading < body.index("Monday went well.") < body.index("* feat(docs): tidy the page")
+
+    def test_a_day_with_no_paragraph_prints_its_rows_alone(self) -> None:
+        body = comment_body(a_summary())
+        assert "h4. Monday 21 December\n\n* feat(docs): tidy the page" in body
+
+    def test_the_branches_block_lists_every_branch_in_name_order(self) -> None:
+        week = a_summary(
+            branches=[
+                BranchLine(branch=SIBLING, commits=2, url="https://forge.example.invalid/jane"),
+                BranchLine(
+                    branch=BRANCH,
+                    commits=3,
+                    pull_request_url="https://forge.example.invalid/pull/7",
+                ),
+            ]
+        )
+        body = comment_body(week)
+        assert "*Branches:*" in body
+        default = body.index(
+            f"* {BRANCH}: 3 commits, [Pull request|https://forge.example.invalid/pull/7]"
+        )
+        jane = body.index(f"* [{SIBLING}|https://forge.example.invalid/jane]: 2 commits")
+        assert default < jane
+
+    def test_no_branches_prints_no_block(self) -> None:
+        assert "Branches" not in comment_body(a_summary())
+
+    def test_a_commit_row_names_the_person_and_the_branch(self) -> None:
+        body = comment_body(a_summary(a_commit_note()))
+        assert f"* (commit 0123456 by A Person on {SIBLING}) fix: by hand" in body
 
     def test_a_day_heading_reads_as_prose(self) -> None:
         assert "h4. Monday 21 December" in comment_body(a_summary())
@@ -452,13 +561,14 @@ class TestTheCommentBody:
 
     def test_the_footer_names_the_week_and_the_zone(self) -> None:
         body = comment_body(a_summary())
-        assert "It edits this comment on each cycle in week 2026-W52." in body
+        assert "It edits this comment through week 2026-W52" in body
+        assert "a day's paragraph is rewritten until the day closes" in body
         assert f"Days read in {PACIFIC}." in body
 
     def test_a_week_with_no_notes_still_renders(self) -> None:
         """A stored week with no comment is a week a later cycle can still publish."""
         body = comment_body(IssueSummary(issue_key="SOD-412", week=WEEK, issue_cycles=0))
-        assert "0 cycles this week" in body
+        assert "0 cycles and 0 commits this week" in body
 
 
 # --- the chart source ------------------------------------------------------------------------
@@ -565,37 +675,41 @@ class TestTheOutput:
 class TestThePrompt:
     """The prompt is the summarizer's whole world, because it reaches no repository."""
 
-    def test_it_names_the_issue_and_the_subject(self) -> None:
-        found = SummaryChannel.prompt_for(an_item(), a_cycle(), a_plan(), "feat(docs): tidy")
+    def test_it_names_the_issue_the_title_and_the_day(
+        self, channel: SummaryChannel, records: MemoryRecordStore
+    ) -> None:
+        store_item(records, an_item())
+        found = channel.prompt_for(a_summary(), dt.date(2026, 12, 21), [a_note()])
         assert "Issue: SOD-412" in found
         assert "Title: Document the summary comment" in found
-        assert "Commit subject: feat(docs): tidy" in found
+        assert "Day: Monday 21 December 2026" in found
 
-    def test_it_carries_the_rationale_and_every_step(self) -> None:
-        found = SummaryChannel.prompt_for(an_item(), a_cycle(), a_plan(), "subject")
-        assert "The page documents three settings that no longer exist." in found
-        assert "- Rewrite the configuration page" in found
-        assert "- Add the missing example" in found
+    def test_an_unknown_item_leaves_the_title_empty(self, channel: SummaryChannel) -> None:
+        found = channel.prompt_for(a_summary(), dt.date(2026, 12, 21), [a_note()])
+        assert "Title: \n" in found
 
-    def test_it_reports_each_stage_and_its_time(self) -> None:
-        found = SummaryChannel.prompt_for(an_item(), a_cycle(), a_plan(), "subject")
-        assert "- act: done, 94 minutes" in found
+    def test_every_row_kind_reads_as_one_line(self, channel: SummaryChannel) -> None:
+        found = channel.prompt_for(a_summary(), dt.date(2026, 12, 21), every_kind())
+        assert "- sodbreak cycle delivered: feat(docs): tidy the page" in found
+        assert "- sodbreak cycle failed: cy-0002. Reason: the cycle failed" in found
+        assert "- you@example.com rejected the work: wrong file" in found
+        assert "- you@example.com asked for a report: two issues cover the topic" in found
+        assert f"- commit 0123456 by A Person on {SIBLING}: fix: by hand" in found
+        assert "- sodbreak rebased the branch: rebased with no conflict, and pushed" in found
 
-    def test_an_unfinished_stage_says_so(self) -> None:
-        cycle = a_cycle()
-        cycle.stages[-1].finished_at = None
-        found = SummaryChannel.prompt_for(an_item(), cycle, a_plan(), "subject")
-        assert "unfinished" in found
+    def test_sodbreaks_own_commit_reads_as_sodbreak(self, channel: SummaryChannel) -> None:
+        note = a_commit_note(email=OWN_EMAIL, author="sodbreak", branch=BRANCH)
+        found = channel.prompt_for(a_summary(), dt.date(2026, 12, 21), [note])
+        assert f"- commit 0123456 by sodbreak on {BRANCH}: fix: by hand" in found
 
-    def test_a_pull_request_appears(self) -> None:
-        cycle = a_cycle(url="https://forge.example.invalid/pull/7")
-        found = SummaryChannel.prompt_for(an_item(), cycle, a_plan(), "subject")
-        assert "Pull request: https://forge.example.invalid/pull/7" in found
+    def test_a_pull_request_rides_on_the_cycle_line(self, channel: SummaryChannel) -> None:
+        found = channel.prompt_for(
+            a_summary(), dt.date(2026, 12, 21), [a_note(url="https://forge.example.invalid/pull/7")]
+        )
+        assert "(pull request https://forge.example.invalid/pull/7)" in found
 
-    def test_no_plan_still_builds_a_prompt(self) -> None:
-        found = SummaryChannel.prompt_for(an_item(), a_cycle(), None, "subject")
-        assert "Issue: SOD-412" in found
-        assert "Steps the agent carried out" not in found
+    def test_a_day_with_no_rows_says_nothing(self, channel: SummaryChannel) -> None:
+        assert "- nothing" in channel.prompt_for(a_summary(), dt.date(2026, 12, 21), [])
 
 
 class TestTheRole:
@@ -605,7 +719,8 @@ class TestTheRole:
         channel.limits = LIMITS
         found = await channel.record(a_cycle(), an_item("cy-0001"))
         assert found is not None
-        assert found.notes[0].body == "The agent rewrote the page."
+        assert found.paragraph_for(dt.date(2026, 12, 21)).text == "The agent rewrote the page."
+        assert found.notes[0].body == ""
 
     async def test_an_unknown_role_falls_back_to_the_actor(
         self, records: MemoryRecordStore, caplog: pytest.LogCaptureFixture
@@ -620,16 +735,19 @@ class TestTheRole:
         with caplog.at_level(logging.INFO, logger="sodbreak.jira.summary"):
             found = await channel.record(a_cycle(), an_item("cy-0001"))
         assert found is not None
-        assert found.notes[0].body == "The actor wrote this."
+        assert found.paragraph_for(dt.date(2026, 12, 21)).text == "The actor wrote this."
         assert "so the summary runs as 'actor'" in caplog.text
 
-    async def test_no_registry_falls_back_to_the_headline(self, records: MemoryRecordStore) -> None:
+    async def test_no_registry_leaves_no_paragraph_and_keeps_the_headline(
+        self, records: MemoryRecordStore
+    ) -> None:
         channel = SummaryChannel(records=records, timezone=PACIFIC, limits=LIMITS)
         found = await channel.record(a_cycle(), an_item("cy-0001"), headline="feat(x): a thing")
         assert found is not None
-        assert found.notes[0].body == "feat(x): a thing"
+        assert found.paragraph_for(dt.date(2026, 12, 21)).text == ""
+        assert found.notes[0].headline == "feat(x): a thing"
 
-    async def test_an_agent_that_cannot_be_built_leaves_the_headline(
+    async def test_an_agent_that_cannot_be_built_leaves_no_paragraph(
         self,
         records: MemoryRecordStore,
         monkeypatch: pytest.MonkeyPatch,
@@ -650,10 +768,10 @@ class TestTheRole:
         with caplog.at_level(logging.INFO, logger="sodbreak.jira.summary"):
             found = await channel.record(a_cycle(), an_item("cy-0001"), headline="feat(x): a thing")
         assert found is not None
-        assert found.notes[0].body == "feat(x): a thing"
+        assert found.paragraph_for(dt.date(2026, 12, 21)).text == ""
         assert "the summarizer could not start" in caplog.text
 
-    async def test_a_raising_model_leaves_the_headline(
+    async def test_a_raising_model_leaves_no_paragraph(
         self, records: MemoryRecordStore, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The work shipped, so a refusing model costs the paragraph and nothing else."""
@@ -670,7 +788,7 @@ class TestTheRole:
         )
         found = await channel.record(a_cycle(), an_item("cy-0001"), headline="feat(x): a thing")
         assert found is not None
-        assert found.notes[0].body == "feat(x): a thing"
+        assert found.paragraph_for(dt.date(2026, 12, 21)).text == ""
 
 
 # --- storage ------------------------------------------------------------------------------------
@@ -789,14 +907,14 @@ class TestPosting:
         body = _body(api)
         assert "Monday 21 December" in body
         assert "Tuesday 22 December" in body
-        assert "2 cycles this week" in body
+        assert "2 cycles and 0 commits this week" in body
 
     async def test_the_running_total_comes_from_the_work_item(
         self, channel: SummaryChannel, api: FakeApi
     ) -> None:
         """The item carries every cycle across every week, so it owns the total."""
         await channel.record(a_cycle(), an_item(*[f"cy-{n}" for n in range(11)]))
-        assert "11 on this issue to date" in _body(api)
+        assert "11 cycles on this issue to date" in _body(api)
 
     async def test_a_stale_work_item_cannot_undercount(self, channel: SummaryChannel) -> None:
         """An item read before the report lacks this cycle, so the week is the floor."""
@@ -874,7 +992,7 @@ class TestTheAttachment:
         def boom(*_args: Any, **_kwargs: Any) -> Any:
             raise MermaidError("merman is missing")
 
-        monkeypatch.setattr("sodbreak.jira.summary.render", boom)
+        monkeypatch.setattr("sodbreak.jira.summary.render_chart", boom)
         found = await channel.record(a_cycle(), an_item("cy-0001"))
         assert found is not None
         assert api.attached == []
@@ -999,6 +1117,31 @@ class TestBuildingFromSettings:
         assert channel.limits is not None
         assert channel.limits.cost_limit is None
 
+    def test_no_git_gathers_nothing(self, settings: Settings, records: MemoryRecordStore) -> None:
+        channel = SummaryChannel.from_settings(settings, records=records)
+        assert channel.commits_for is None
+        assert channel.tips_for is None
+        assert channel.branch_url is None
+
+    def test_a_workspace_manager_wires_the_three_reads(
+        self, settings: Settings, records: MemoryRecordStore, tmp_path: Path
+    ) -> None:
+        from sodbreak.forges.workspace import WorkspaceManager
+
+        git = WorkspaceManager(
+            ref=RepoRef(kind="github", org="acme", repo="widgets"),
+            repo_url="https://github.com/acme/widgets.git",
+            mirror_root=tmp_path / "m",
+            worktree_root=tmp_path / "w",
+        )
+        channel = SummaryChannel.from_settings(settings, records=records, git=git)
+        assert channel.commits_for == git.issue_commits
+        assert channel.tips_for == git.branch_tips
+        assert channel.branch_url is not None
+        assert channel.branch_url(BRANCH) == f"https://github.com/acme/widgets/tree/{BRANCH}"
+        assert channel.own_email == settings.forge.committer_email
+        assert channel.branch_prefix == settings.forge.branch_prefix
+
     async def test_a_zero_dollar_budget_still_posts_the_headline(
         self, settings: Settings, records: MemoryRecordStore, client: JiraClient, api: FakeApi
     ) -> None:
@@ -1057,12 +1200,7 @@ def every_kind(moment: dt.datetime = MONDAY) -> list[CycleNote]:
     :returns: Six rows, one per kind, none in time order.
     """
     return [
-        rebase_notes(
-            "cy-0003",
-            at=moment + dt.timedelta(hours=3),
-            headline="rebased with no conflict, and pushed",
-            foreign=[("0123456789abcdef0123456789abcdef01234567", "A Person", "fix: by hand")],
-        )[1],
+        a_commit_note(at=moment + dt.timedelta(hours=3)),
         a_note("cy-0001", finished_at=moment),
         failed_note(
             a_cycle(
@@ -1083,12 +1221,11 @@ def every_kind(moment: dt.datetime = MONDAY) -> list[CycleNote]:
             finished=moment + dt.timedelta(hours=2, minutes=25),
             headline="two issues cover the topic",
         ),
-        rebase_notes(
+        rebase_note(
             "cy-0003",
             at=moment + dt.timedelta(hours=3),
             headline="rebased with no conflict, and pushed",
-            foreign=[],
-        )[0],
+        ),
     ]
 
 
@@ -1105,7 +1242,7 @@ class TestTheOtherRows:
 
     def test_the_header_counts_delivered_cycles_alone(self) -> None:
         body = comment_body(a_summary(*every_kind()))
-        assert "1 cycle this week" in body
+        assert "1 cycle and 1 commit this week" in body
 
     def test_a_failed_row_reads_failed_with_its_reason(self) -> None:
         body = comment_body(a_summary(*every_kind()))
@@ -1122,9 +1259,9 @@ class TestTheOtherRows:
         body = comment_body(a_summary(*every_kind()))
         assert "* (report ask by you@example.com) two issues cover the topic" in body
 
-    def test_a_foreign_commit_row_carries_seven_characters_of_sha(self) -> None:
+    def test_a_commit_row_carries_seven_characters_of_sha(self) -> None:
         body = comment_body(a_summary(*every_kind()))
-        assert "* (commit 0123456 by A Person) fix: by hand" in body
+        assert f"* (commit 0123456 by A Person on {SIBLING}) fix: by hand" in body
         assert "0123456789abcdef" not in body
 
     def test_a_rebase_row_reads_rebased(self) -> None:
@@ -1149,8 +1286,24 @@ class TestTheOtherRows:
 
     def test_a_commit_and_a_rebase_are_milestones(self) -> None:
         source = gantt_source(a_summary(*every_kind()))
-        assert f"    commit-0123456 0003 :milestone, {CHART_DATE} 12:30, 0m" in source
+        assert f"    commit-0123456 a-person :milestone, {CHART_DATE} 12:30, 0m" in source
         assert f"    rebase 0003 :milestone, {CHART_DATE} 12:30, 0m" in source
+
+    def test_the_chart_stops_drawing_commits_past_the_cap(self) -> None:
+        """Mermaid stacks every milestone on its own line, so a busy week would run off the page."""
+        notes = [
+            a_commit_note(sha=f"{n:040x}", at=MONDAY + dt.timedelta(minutes=n))
+            for n in range(MAX_MILESTONES + 5)
+        ]
+        source = gantt_source(a_summary(*notes))
+        assert source.count(":milestone,") == MAX_MILESTONES
+        assert f"commit-{0:07x}" in source
+        assert f"commit-{MAX_MILESTONES + 4:07x}" not in source
+        assert comment_body(a_summary(*notes)).count("* (commit ") == MAX_MILESTONES + 5
+
+    def test_an_author_slug_is_a_safe_task_name(self) -> None:
+        assert author_slug("A. Person (she/her)") == "a-person-she-her"
+        assert author_slug("") == "someone"
 
     def test_an_ask_draws_one_bar_from_its_start(self) -> None:
         source = gantt_source(a_summary(*every_kind()))
@@ -1194,20 +1347,39 @@ class TestTheRowBuilders:
         assert note.stage_bars[0].stage == "ask-turn"
         assert note.ask_kind == "turn"
 
-    def test_rebase_notes_put_the_rebase_first(self) -> None:
-        notes = rebase_notes(
-            "cy-1",
-            at=MONDAY,
-            headline="rebased",
-            foreign=[("a" * 40, "A Person", "fix: one"), ("b" * 40, "B Person", "fix: two")],
+    def test_a_rebase_note_is_one_row_and_carries_no_commit(self) -> None:
+        """The gather reads the carried commits off origin at their own time."""
+        note = rebase_note("cy-1", at=MONDAY, headline="rebased", reason="", usd=0.5)
+        assert note.kind is NoteKind.REBASE
+        assert note.sha == ""
+        assert note.usd == 0.5
+
+    def test_a_commit_note_sits_at_the_author_time_on_its_branch(self) -> None:
+        note = a_commit_note(at=MONDAY + dt.timedelta(hours=2))
+        assert note.kind is NoteKind.COMMIT
+        assert note.finished_at == MONDAY + dt.timedelta(hours=2)
+        assert note.branch == SIBLING
+        assert note.cycle_id == SIBLING
+        assert note.author == "A Person"
+        assert note.own is False
+
+    def test_sodbreaks_own_email_marks_the_row_as_its_own(self) -> None:
+        assert a_commit_note(email=OWN_EMAIL.upper()).own is True
+        assert a_commit_note(email="").own is False
+
+    def test_a_fingerprint_survives_a_rebase_and_a_key_does_not(self) -> None:
+        before = a_commit_note(sha="a" * 40)
+        after = a_commit_note(sha="b" * 40)
+        assert before.fingerprint() == after.fingerprint()
+        assert before.key() != after.key()
+        assert a_note().fingerprint() == ""
+
+    def test_a_stored_foreign_commit_reads_as_a_commit(self) -> None:
+        """A record from before every commit was gathered spelled the kind the old way."""
+        note = CycleNote.model_validate(
+            {"cycle_id": "cy-1", "kind": "foreign_commit", "finished_at": MONDAY.isoformat()}
         )
-        assert [note.kind for note in notes] == [
-            NoteKind.REBASE,
-            NoteKind.FOREIGN_COMMIT,
-            NoteKind.FOREIGN_COMMIT,
-        ]
-        assert [note.sha[:1] for note in notes[1:]] == ["a", "b"]
-        assert notes[1].author == "A Person"
+        assert note.kind is NoteKind.COMMIT
 
     def test_every_row_has_a_distinct_key(self) -> None:
         keys = [note.key() for note in every_kind()]
@@ -1217,26 +1389,26 @@ class TestTheRowBuilders:
 class TestNotingARow:
     """The channel stores a row the way it stores a cycle, with no model call."""
 
-    def test_a_row_lands_in_the_week_of_its_moment(self, channel: SummaryChannel) -> None:
+    async def test_a_row_lands_in_the_week_of_its_moment(self, channel: SummaryChannel) -> None:
         note = rejected_note("cy-0001", by="a@b.c", at=MONDAY, note="wrong")
-        stored = channel.note("SOD-412", note)
+        stored = await channel.note("SOD-412", note)
         assert stored is not None
         assert stored.week == WEEK
         assert [one.kind for one in stored.notes] == [NoteKind.REJECTED]
         assert channel.get("SOD-412", WEEK) == stored
 
-    def test_the_same_row_twice_lands_once(self, channel: SummaryChannel) -> None:
+    async def test_the_same_row_twice_lands_once(self, channel: SummaryChannel) -> None:
         note = rejected_note("cy-0001", by="a@b.c", at=MONDAY, note="wrong")
-        channel.note("SOD-412", note)
-        stored = channel.note("SOD-412", note)
+        await channel.note("SOD-412", note)
+        stored = await channel.note("SOD-412", note)
         assert stored is not None
         assert len(stored.notes) == 1
 
-    def test_a_cycle_and_its_rejection_are_two_rows(
+    async def test_a_cycle_and_its_rejection_are_two_rows(
         self, channel: SummaryChannel, api: FakeApi
     ) -> None:
-        asyncio.run(channel.record(a_cycle(), an_item("cy-0001"), a_plan(), headline="done"))
-        stored = channel.note(
+        await channel.record(a_cycle(), an_item("cy-0001"), a_plan(), headline="done")
+        stored = await channel.note(
             "SOD-412", rejected_note("cy-0001", by="a@b.c", at=MONDAY, note="wrong")
         )
         assert stored is not None
@@ -1244,76 +1416,447 @@ class TestNotingARow:
         assert stored.issue_cycles == 1
         assert "(rejected by a@b.c)" in _body(api)
 
-    def test_two_foreign_commits_are_two_rows(self, channel: SummaryChannel) -> None:
-        notes = rebase_notes(
-            "cy-1",
-            at=MONDAY,
-            headline="rebased",
-            foreign=[("a" * 40, "A", "one"), ("b" * 40, "B", "two")],
-        )
+    async def test_two_commit_rows_are_two_rows(self, channel: SummaryChannel) -> None:
         stored = None
-        for note in notes:
-            stored = channel.note("SOD-412", note)
+        for sha in ("a" * 40, "b" * 40):
+            stored = await channel.note("SOD-412", a_commit_note(sha=sha, subject=sha[:1]))
         assert stored is not None
-        assert len(stored.notes) == 3
+        assert len(stored.notes) == 2
 
-    def test_a_disabled_channel_writes_nothing(self, records: MemoryRecordStore) -> None:
+    async def test_a_disabled_channel_writes_nothing(self, records: MemoryRecordStore) -> None:
         channel = SummaryChannel(records=records, enabled=False)
-        assert channel.note("SOD-412", rejected_note("cy-1", by="a", at=MONDAY, note="x")) is None
+        note = rejected_note("cy-1", by="a", at=MONDAY, note="x")
+        assert await channel.note("SOD-412", note) is None
         assert channel.weeks("SOD-412") == []
 
 
 class TestRepublish:
-    """A person asks for one stored week to be posted again, and nothing is added to it."""
+    """A person asks for one stored week to be posted again."""
 
-    def test_a_stored_week_is_posted_from_its_rows(
+    async def test_a_stored_week_is_posted_from_its_rows(
         self, channel: SummaryChannel, records: MemoryRecordStore, api: FakeApi
     ) -> None:
         stored = a_summary(
             a_note("cy-0001"), a_note("cy-0002", finished_at=MONDAY + dt.timedelta(days=1))
         )
         records.put(channel._record(stored))
-        posted = channel.republish("SOD-412", WEEK)
+        posted = await channel.republish("SOD-412", WEEK)
         assert posted is not None
         assert posted.comment_id
         assert posted.revision == 1
         assert len(posted.notes) == 2
         body = _body(api)
         assert summary_marker("SOD-412", WEEK) in body
-        assert "2 cycles this week" in body
+        assert "2 cycles and 0 commits this week" in body
         again = channel.get("SOD-412", WEEK)
         assert again is not None
         assert again.comment_id == posted.comment_id
 
-    def test_a_second_post_edits_the_same_comment(
+    async def test_a_second_post_edits_the_same_comment(
         self, channel: SummaryChannel, records: MemoryRecordStore, api: FakeApi
     ) -> None:
         records.put(channel._record(a_summary()))
-        first = channel.republish("SOD-412", WEEK)
-        second = channel.republish("SOD-412", WEEK)
+        first = await channel.republish("SOD-412", WEEK)
+        second = await channel.republish("SOD-412", WEEK)
         assert first is not None and second is not None
         assert second.comment_id == first.comment_id
         assert second.revision == 2
         assert len(api.comments["SOD-412"]) == 1
 
-    def test_an_unknown_week_is_nothing(self, channel: SummaryChannel, api: FakeApi) -> None:
-        assert channel.republish("SOD-412", "2031-W01") is None
+    async def test_an_unknown_week_is_nothing(self, channel: SummaryChannel, api: FakeApi) -> None:
+        assert await channel.republish("SOD-412", "2031-W01") is None
         assert "SOD-412" not in api.comments
 
-    def test_a_disabled_channel_still_posts_when_asked(
+    async def test_a_disabled_channel_still_posts_when_asked(
         self, channel: SummaryChannel, records: MemoryRecordStore, api: FakeApi
     ) -> None:
         """A person asked, so ``enabled`` does not apply."""
         channel.enabled = False
         records.put(channel._record(a_summary()))
-        assert channel.republish("SOD-412", WEEK) is not None
+        assert await channel.republish("SOD-412", WEEK) is not None
         assert len(api.comments["SOD-412"]) == 1
 
-    def test_no_client_steps_the_revision_and_posts_nothing(
+    async def test_no_client_steps_the_revision_and_posts_nothing(
         self, records: MemoryRecordStore
     ) -> None:
         channel = SummaryChannel(records=records, timezone=PACIFIC)
         records.put(channel._record(a_summary()))
-        posted = channel.republish("SOD-412", WEEK)
+        posted = await channel.republish("SOD-412", WEEK)
         assert posted is not None
         assert posted.comment_id == ""
+
+    async def test_a_republish_gathers_the_commits_first(
+        self, channel: SummaryChannel, records: MemoryRecordStore, api: FakeApi
+    ) -> None:
+        """A push nobody told sodbreak about lands on the republish too."""
+        records.put(channel._record(a_summary()))
+        channel.commits_for = lambda _key: [a_commit(at=MONDAY + dt.timedelta(hours=1))]
+        posted = await channel.republish("SOD-412", WEEK)
+        assert posted is not None
+        assert [note.kind for note in posted.notes] == [NoteKind.CYCLE, NoteKind.COMMIT]
+        assert f"(commit 0123456 by A Person on {SIBLING})" in _body(api)
+
+
+# --- gathering every commit -----------------------------------------------------------------
+
+
+def scripted_paragraphs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Replace the model call with one that records each prompt and answers with a count.
+
+    :param monkeypatch: The pytest patcher.
+    :returns: The prompts, appended to on every call. Its length is the call count.
+    """
+    prompts: list[str] = []
+
+    class Run:
+        def __init__(self, text: str) -> None:
+            self.output = CycleSummary(body=text)
+
+    async def fake(agent: Any, prompt: str, **_kwargs: Any) -> Any:
+        prompts.append(prompt)
+        return Run(f"Paragraph {len(prompts)}.")
+
+    monkeypatch.setattr("sodbreak.jira.summary.run_agent", fake)
+    return prompts
+
+
+class TestGatheringCommits:
+    """Every commit on every branch of the issue becomes a row at its own moment."""
+
+    async def test_commits_land_in_the_week_and_day_of_their_author_time(
+        self, channel: SummaryChannel
+    ) -> None:
+        channel.commits_for = lambda _key: [
+            a_commit(sha="a" * 40, at=MONDAY, subject="one"),
+            a_commit(sha="b" * 40, at=MONDAY + dt.timedelta(days=8), subject="two"),
+        ]
+        await channel.record(a_cycle(), an_item("cy-0001"))
+        weeks = {week.week: week for week in channel.weeks("SOD-412")}
+        assert set(weeks) == {WEEK, "2026-W53"}
+        assert [note.headline for note in weeks[WEEK].notes if note.kind is NoteKind.COMMIT] == [
+            "one"
+        ]
+        assert [note.headline for note in weeks["2026-W53"].notes] == ["two"]
+
+    async def test_a_commit_the_week_holds_is_not_added_twice(
+        self, channel: SummaryChannel
+    ) -> None:
+        channel.commits_for = lambda _key: [a_commit()]
+        await channel.record(a_cycle("cy-0001"), an_item("cy-0001"))
+        found = await channel.record(
+            a_cycle("cy-0002", finished_at=MONDAY + dt.timedelta(hours=1)),
+            an_item("cy-0001", "cy-0002"),
+        )
+        assert found is not None
+        assert sum(1 for note in found.notes if note.kind is NoteKind.COMMIT) == 1
+
+    async def test_a_rebased_commit_replaces_its_sha_rather_than_doubling(
+        self, channel: SummaryChannel
+    ) -> None:
+        channel.commits_for = lambda _key: [a_commit(sha="a" * 40)]
+        await channel.record(a_cycle("cy-0001"), an_item("cy-0001"))
+        channel.commits_for = lambda _key: [a_commit(sha="b" * 40)]
+        found = await channel.record(
+            a_cycle("cy-0002", finished_at=MONDAY + dt.timedelta(hours=1)),
+            an_item("cy-0001", "cy-0002"),
+        )
+        assert found is not None
+        commits = [note for note in found.notes if note.kind is NoteKind.COMMIT]
+        assert [note.sha for note in commits] == ["b" * 40]
+
+    async def test_sodbreaks_own_commit_is_marked_and_a_persons_is_not(
+        self, channel: SummaryChannel
+    ) -> None:
+        channel.own_email = OWN_EMAIL
+        channel.commits_for = lambda _key: [
+            a_commit(sha="a" * 40, email=OWN_EMAIL, author="sodbreak", branch=BRANCH),
+            a_commit(sha="b" * 40),
+        ]
+        found = await channel.record(a_cycle(), an_item("cy-0001"))
+        assert found is not None
+        own = {note.sha[:1]: note.own for note in found.notes if note.kind is NoteKind.COMMIT}
+        assert own == {"a": True, "b": False}
+
+    async def test_the_branches_block_counts_each_branch_and_links_the_pull_request(
+        self, channel: SummaryChannel, api: FakeApi
+    ) -> None:
+        channel.branch_url = lambda branch: f"https://forge.example.invalid/tree/{branch}"
+        channel.commits_for = lambda _key: [
+            a_commit(sha="a" * 40, branch=BRANCH, email=OWN_EMAIL),
+            a_commit(sha="b" * 40, branch=BRANCH, email=OWN_EMAIL),
+            a_commit(sha="c" * 40, branch=SIBLING),
+        ]
+        cycle = a_cycle(url="https://forge.example.invalid/pull/7")
+        cycle.branch = BRANCH
+        found = await channel.record(cycle, an_item("cy-0001"))
+        assert found is not None
+        assert [(line.branch, line.commits) for line in found.sorted_branches()] == [
+            (BRANCH, 2),
+            (SIBLING, 1),
+        ]
+        body = _body(api)
+        assert (
+            f"* [{BRANCH}|https://forge.example.invalid/tree/{BRANCH}]: 2 commits, "
+            "[Pull request|https://forge.example.invalid/pull/7]"
+        ) in body
+        assert f"* [{SIBLING}|https://forge.example.invalid/tree/{SIBLING}]: 1 commit" in body
+
+    async def test_a_week_started_for_an_old_commit_counts_the_cycles_before_it(
+        self, channel: SummaryChannel
+    ) -> None:
+        """The header must not read as if no cycle had ever run."""
+        await channel.record(a_cycle(), an_item("cy-0001"))
+        channel.commits_for = lambda _key: [a_commit(at=MONDAY + dt.timedelta(days=8))]
+        await channel.record(
+            a_cycle("cy-0002", finished_at=MONDAY + dt.timedelta(days=15)),
+            an_item("cy-0001", "cy-0002"),
+        )
+        between = channel.get("SOD-412", "2026-W53")
+        assert between is not None
+        assert between.issue_cycles == 1
+        assert [note.kind for note in between.notes] == [NoteKind.COMMIT]
+
+    async def test_a_commit_with_no_author_time_is_skipped(self, channel: SummaryChannel) -> None:
+        channel.commits_for = lambda _key: [Commit(sha="a" * 40, subject="undated")]
+        found = await channel.record(a_cycle(), an_item("cy-0001"))
+        assert found is not None
+        assert [note.kind for note in found.notes] == [NoteKind.CYCLE]
+
+    async def test_a_git_fault_changes_nothing_and_the_row_still_posts(
+        self, channel: SummaryChannel, api: FakeApi, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        def boom(_key: str) -> list[Commit]:
+            raise RuntimeError("the mirror is gone")
+
+        channel.commits_for = boom
+        with caplog.at_level(logging.ERROR, logger="sodbreak.jira.summary"):
+            found = await channel.record(a_cycle(), an_item("cy-0001"))
+        assert found is not None
+        assert [note.kind for note in found.notes] == [NoteKind.CYCLE]
+        assert len(api.added) == 1
+        assert "could not be read" in caplog.text
+
+
+class TestTheDayParagraph:
+    """One paragraph per day, rewritten while the day runs, closed the day after."""
+
+    async def test_todays_paragraph_is_rewritten_only_when_its_rows_change(
+        self, channel: SummaryChannel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        prompts = scripted_paragraphs(monkeypatch)
+        channel.limits = LIMITS
+        channel.clock = lambda: MONDAY + dt.timedelta(hours=1)
+        first = await channel.record(a_cycle("cy-0001"), an_item("cy-0001"))
+        assert first is not None
+        assert first.paragraph_for(dt.date(2026, 12, 21)).text == "Paragraph 1."
+        assert first.paragraph_for(dt.date(2026, 12, 21)).final is False
+        # A republish with no new row pays nothing.
+        again = await channel.republish("SOD-412", WEEK)
+        assert again is not None
+        assert again.paragraph_for(dt.date(2026, 12, 21)).text == "Paragraph 1."
+        assert len(prompts) == 1
+        # A new row on the same day rewrites it.
+        second = await channel.record(
+            a_cycle("cy-0002", finished_at=MONDAY + dt.timedelta(minutes=30)),
+            an_item("cy-0001", "cy-0002"),
+        )
+        assert second is not None
+        assert second.paragraph_for(dt.date(2026, 12, 21)).text == "Paragraph 2."
+        assert len(prompts) == 2
+
+    async def test_yesterday_closes_once_on_the_first_publish_after_midnight(
+        self, channel: SummaryChannel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        prompts = scripted_paragraphs(monkeypatch)
+        channel.limits = LIMITS
+        channel.clock = lambda: MONDAY + dt.timedelta(hours=1)
+        await channel.record(a_cycle("cy-0001"), an_item("cy-0001"))
+        # Tuesday. A row on Tuesday rewrites Monday once more and closes it.
+        channel.clock = lambda: MONDAY + dt.timedelta(days=1, hours=1)
+        tuesday = a_cycle("cy-0002", finished_at=MONDAY + dt.timedelta(days=1))
+        found = await channel.record(tuesday, an_item("cy-0001", "cy-0002"))
+        assert found is not None
+        monday = found.paragraph_for(dt.date(2026, 12, 21))
+        assert monday.final is True
+        assert monday.text == "Paragraph 2."
+        assert found.paragraph_for(dt.date(2026, 12, 22)).text == "Paragraph 3."
+        assert len(prompts) == 3
+        # Another Tuesday row touches Tuesday alone.
+        later = a_cycle("cy-0003", finished_at=MONDAY + dt.timedelta(days=1, minutes=30))
+        found = await channel.record(later, an_item("cy-0001", "cy-0002", "cy-0003"))
+        assert found is not None
+        assert found.paragraph_for(dt.date(2026, 12, 21)).text == "Paragraph 2."
+        assert found.paragraph_for(dt.date(2026, 12, 22)).text == "Paragraph 4."
+        assert len(prompts) == 4
+
+    async def test_a_closed_day_still_takes_a_late_row_and_keeps_its_words(
+        self, channel: SummaryChannel, monkeypatch: pytest.MonkeyPatch, api: FakeApi
+    ) -> None:
+        prompts = scripted_paragraphs(monkeypatch)
+        channel.limits = LIMITS
+        channel.clock = lambda: MONDAY + dt.timedelta(days=1, hours=1)
+        await channel.record(a_cycle("cy-0001"), an_item("cy-0001"))
+        assert len(prompts) == 1
+        channel.commits_for = lambda _key: [a_commit(at=MONDAY + dt.timedelta(hours=2))]
+        found = await channel.republish("SOD-412", WEEK)
+        assert found is not None
+        assert [note.kind for note in found.notes] == [NoteKind.CYCLE, NoteKind.COMMIT]
+        assert found.paragraph_for(dt.date(2026, 12, 21)).text == "Paragraph 1."
+        assert len(prompts) == 1
+        assert "(commit 0123456 by A Person" in _body(api)
+
+    async def test_a_republish_keeps_every_closed_paragraph(
+        self, channel: SummaryChannel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        prompts = scripted_paragraphs(monkeypatch)
+        channel.limits = LIMITS
+        channel.clock = lambda: MONDAY + dt.timedelta(days=9)
+        await channel.record(a_cycle("cy-0001"), an_item("cy-0001"))
+        assert len(prompts) == 1
+        found = await channel.republish("SOD-412", WEEK)
+        assert found is not None
+        assert found.paragraph_for(dt.date(2026, 12, 21)).final is True
+        assert len(prompts) == 1
+
+    async def test_a_week_of_seven_days_carries_seven_paragraphs(
+        self, channel: SummaryChannel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        scripted_paragraphs(monkeypatch)
+        channel.limits = LIMITS
+        channel.clock = lambda: MONDAY + dt.timedelta(days=9)
+        notes = [
+            rejected_note(f"cy-{n}", by="a@b.c", at=MONDAY + dt.timedelta(days=n), note=f"day {n}")
+            for n in range(7)
+        ]
+        found = None
+        for note in notes:
+            found = await channel.note("SOD-412", note)
+        assert found is not None
+        assert len(found.paragraphs) == 7
+        assert all(paragraph.final for paragraph in found.paragraphs.values())
+
+    async def test_no_model_leaves_every_paragraph_empty_and_still_closes_the_day(
+        self, channel: SummaryChannel
+    ) -> None:
+        channel.clock = lambda: MONDAY + dt.timedelta(days=1)
+        found = await channel.record(a_cycle(), an_item("cy-0001"))
+        assert found is not None
+        monday = found.paragraph_for(dt.date(2026, 12, 21))
+        assert monday.text == ""
+        assert monday.final is True
+
+    def test_the_digest_ignores_the_order_of_the_rows(self) -> None:
+        rows = every_kind()
+        assert day_digest(rows) == day_digest(list(reversed(rows)))
+        assert day_digest(rows) != day_digest(rows[:-1])
+
+
+class TestTheSweep:
+    """The groom reads origin for every issue and closes yesterday's paragraphs."""
+
+    @pytest.fixture
+    def swept(self, channel: SummaryChannel, records: MemoryRecordStore) -> SummaryChannel:
+        """Give the channel a git that answers with one sibling branch.
+
+        :param channel: The channel under test.
+        :param records: The store, which gets the work item.
+        :returns: The channel.
+        """
+        store_item(records, an_item("cy-0001"))
+        channel.tips_for = lambda: {SIBLING: "0123456789abcdef0123456789abcdef01234567"}
+        channel.commits_for = lambda _key: [a_commit()]
+        channel.clock = lambda: MONDAY + dt.timedelta(hours=1)
+        return channel
+
+    async def test_moved_tips_gather_the_issue_and_are_written_back(
+        self, swept: SummaryChannel, records: MemoryRecordStore
+    ) -> None:
+        report = await swept.sweep([an_item("cy-0001")])
+        assert report.gathered == ["SOD-412"]
+        week = swept.get("SOD-412", WEEK)
+        assert week is not None
+        assert [note.kind for note in week.notes] == [NoteKind.COMMIT]
+        stored = WorkItem.model_validate(records.get(*work_key("SOD-412")).data)
+        assert stored.branch_tips == {SIBLING: "0123456789abcdef0123456789abcdef01234567"}
+
+    async def test_unmoved_tips_read_no_log(self, swept: SummaryChannel) -> None:
+        calls: list[str] = []
+
+        def counting(key: str) -> list[Commit]:
+            calls.append(key)
+            return [a_commit()]
+
+        swept.commits_for = counting
+        item = an_item("cy-0001").model_copy(
+            update={"branch_tips": {SIBLING: "0123456789abcdef0123456789abcdef01234567"}}
+        )
+        report = await swept.sweep([item])
+        assert report.gathered == []
+        assert calls == []
+
+    async def test_a_branch_of_another_issue_is_not_this_issues(
+        self, swept: SummaryChannel
+    ) -> None:
+        swept.tips_for = lambda: {"sodbreak/sod-999/default": "f" * 40}
+        report = await swept.sweep([an_item("cy-0001")])
+        assert report.gathered == []
+        assert swept.weeks("SOD-412") == []
+
+    async def test_yesterday_closes_even_when_nothing_else_happened(
+        self, swept: SummaryChannel, monkeypatch: pytest.MonkeyPatch, api: FakeApi
+    ) -> None:
+        prompts = scripted_paragraphs(monkeypatch)
+        swept.limits = LIMITS
+        swept.tips_for = None
+        swept.commits_for = None
+        await swept.record(a_cycle(), an_item("cy-0001"))
+        assert len(prompts) == 1
+        swept.clock = lambda: MONDAY + dt.timedelta(days=1, hours=1)
+        report = await swept.sweep([an_item("cy-0001")])
+        assert report.closed == [("SOD-412", WEEK)]
+        assert len(prompts) == 2
+        week = swept.get("SOD-412", WEEK)
+        assert week is not None
+        assert week.paragraph_for(dt.date(2026, 12, 21)).final is True
+        assert len(api.edited) == 1
+        # Nothing is due the second time.
+        again = await swept.sweep([an_item("cy-0001")])
+        assert again.closed == []
+
+    async def test_an_old_week_is_left_alone(self, swept: SummaryChannel) -> None:
+        swept.tips_for = None
+        swept.commits_for = None
+        await swept.record(a_cycle(), an_item("cy-0001"))
+        swept.clock = lambda: MONDAY + dt.timedelta(days=30)
+        report = await swept.sweep([an_item("cy-0001")])
+        assert report.closed == []
+
+    async def test_a_disabled_channel_sweeps_nothing(self, swept: SummaryChannel) -> None:
+        swept.enabled = False
+        report = await swept.sweep([an_item("cy-0001")])
+        assert report.gathered == [] and report.closed == []
+
+    async def test_a_listing_fault_is_reported_and_the_closing_still_runs(
+        self, swept: SummaryChannel
+    ) -> None:
+        def boom() -> dict[str, str]:
+            raise RuntimeError("origin is down")
+
+        swept.tips_for = boom
+        report = await swept.sweep([an_item("cy-0001")])
+        assert report.errors == ["origin could not be listed: origin is down"]
+        assert "1 failed" in report.summarize()
+
+    async def test_one_issues_fault_does_not_stop_the_next(self, swept: SummaryChannel) -> None:
+        def boom(key: str) -> list[Commit]:
+            if key == "SOD-412":
+                raise RuntimeError("no")
+            return [a_commit(branch="sodbreak/sod-7/jane")]
+
+        swept.commits_for = boom
+        swept.tips_for = lambda: {SIBLING: "a" * 40, "sodbreak/sod-7/jane": "b" * 40}
+        other = WorkItem(key="SOD-7", summary="other")
+        report = await swept.sweep([an_item("cy-0001"), other])
+        # The gather logs its own fault and keeps the rows, so neither issue errors here.
+        assert report.errors == []
+        assert report.gathered == ["SOD-412", "SOD-7"]

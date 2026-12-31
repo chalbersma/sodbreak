@@ -56,6 +56,8 @@ from sodbreak.models.work import (
     QuestionStatus,
     WorkItem,
     WorkItemStatus,
+    is_issue_branch,
+    issue_key_of_branch,
 )
 
 RUBRIC = {
@@ -905,11 +907,12 @@ class TestWorkItem:
     def test_a_finished_item_is_never_claimable(self, status: WorkItemStatus) -> None:
         assert self._item(status=status).is_claimable(NOW) is False
 
-    def test_the_branch_name_carries_the_issue_key(self) -> None:
-        assert self._item().branch_name() == "sodbreak/sod-412"
+    def test_the_branch_name_carries_the_issue_key_and_ends_in_default(self) -> None:
+        """The leaf leaves room for a person's sibling branch under the same stem."""
+        assert self._item().branch_name() == "sodbreak/sod-412/default"
 
     def test_the_branch_prefix_is_configurable(self) -> None:
-        assert self._item().branch_name("agent/") == "agent/sod-412"
+        assert self._item().branch_name("agent/") == "agent/sod-412/default"
 
     def test_the_prompt_joins_the_summary_and_the_description(self) -> None:
         item = self._item(description="Log every admin action.")
@@ -1085,3 +1088,37 @@ class TestQuestion:
         question = self._question(kind=QuestionKind.APPROVAL, step_id="step-3")
         assert question.kind is QuestionKind.APPROVAL
         assert question.step_id == "step-3"
+
+
+class TestTheIssueInABranch:
+    """Four branch shapes name one issue, and nothing else does."""
+
+    @pytest.mark.parametrize(
+        "branch",
+        [
+            "sodbreak/sod-412/default",
+            "sodbreak/sod-412/jane",
+            "sodbreak/sod-412-jane-tests",
+            "sodbreak/sod-412",
+            "sodbreak/SOD-412/Jane",
+        ],
+    )
+    def test_every_shape_names_the_issue(self, branch: str) -> None:
+        assert issue_key_of_branch(branch) == "SOD-412"
+        assert is_issue_branch(branch, "sod-412") is True
+
+    @pytest.mark.parametrize(
+        "branch",
+        ["main", "feature/sod-412", "sodbreak/cy-20261231T010203-abcdef", "sodbreak/sod-4120/x"],
+    )
+    def test_another_branch_names_no_such_issue(self, branch: str) -> None:
+        assert is_issue_branch(branch, "SOD-412") is False
+
+    def test_the_key_is_read_whole(self) -> None:
+        """``is-5316/x`` is IS-5316 and never IS-53, because the digits are read greedily."""
+        assert issue_key_of_branch("sodbreak/is-5316/x") == "IS-5316"
+        assert is_issue_branch("sodbreak/is-5316/x", "IS-53") is False
+
+    def test_another_prefix_is_honoured(self) -> None:
+        assert issue_key_of_branch("agent/sod-412/default", "agent/") == "SOD-412"
+        assert issue_key_of_branch("sodbreak/sod-412/default", "agent/") is None

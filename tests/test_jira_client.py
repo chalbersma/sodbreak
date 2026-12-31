@@ -526,7 +526,7 @@ class TestMappingAnIssue:
 
     def test_the_branch_name_comes_from_the_key(self) -> None:
         item = a_client(FakeApi()).work_item(an_issue())
-        assert item.branch_name() == "sodbreak/sod-1"
+        assert item.branch_name() == "sodbreak/sod-1/default"
 
     def test_no_site_url_gives_no_browse_url(self) -> None:
         client = JiraClient(api=FakeApi())

@@ -452,6 +452,15 @@ class FakeQueue:
         found = self.held.get(issue_key)
         return None if found is None else (found, 1)
 
+    def by_status(self, status: WorkItemStatus, *, limit: int | None = None) -> list[WorkItem]:
+        """Read the held items carrying one status.
+
+        :param status: The status.
+        :param limit: Ignored.
+        :returns: The items.
+        """
+        return [item for item in self.held.values() if item.status is status]
+
     def next_item(self, jql: str | None = None) -> WorkItem | None:
         """Claim the next item the test scripted.
 
@@ -2780,7 +2789,10 @@ class TestTheSummaryRows:
         await make_worker(queue, engine, summary=channel).run_turn(ask_turn(records))
         assert channel.weeks("SOD-1") == []
 
-    async def test_a_rebase_adds_its_rows(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_a_rebase_adds_one_row_and_no_commit_row(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The commits a rebase carried along are gathered off origin, not written here."""
         from sodbreak.forges.workspace import Commit
         from sodbreak.loop.rebase import RebaseResult
         from sodbreak.models.cycle import AskKind
@@ -2804,9 +2816,8 @@ class TestTheSummaryRows:
         ask = ContinuationQueue(records=records).ask("cy-1", "rebase it", kind=AskKind.REBASE)
         await make_worker(queue, engine, summary=channel).run_turn(ask)
         notes = [note for week in channel.weeks("SOD-1") for note in week.notes]
-        assert [note.kind for note in notes] == [NoteKind.REBASE, NoteKind.FOREIGN_COMMIT]
-        assert notes[1].sha == "a" * 40
-        assert notes[1].author == "A Person"
+        assert [note.kind for note in notes] == [NoteKind.REBASE]
+        assert notes[0].headline == result.summarize()
 
     async def test_a_channel_that_raises_does_not_fail_the_turn(self) -> None:
         class Refusing(SummaryChannel):
@@ -3092,3 +3103,93 @@ class TestTheEphemeralHeartbeat:
         found = records.get(*worker_key("box-123"))
         assert found is not None
         assert "the disk is gone" in found.data["note"]
+
+
+class TestTheSummarySweep:
+    """The groom reads origin for commits people pushed, at most once per interval."""
+
+    @staticmethod
+    def recording(monkeypatch: pytest.MonkeyPatch) -> list[list[WorkItem]]:
+        """Replace the channel's sweep with one that records what it was given.
+
+        :param monkeypatch: The pytest patcher.
+        :returns: One entry per call, holding the items.
+        """
+        from sodbreak.jira.summary import SweepReport
+
+        calls: list[list[WorkItem]] = []
+
+        async def fake(_self: Any, items: Any) -> SweepReport:
+            calls.append(list(items))
+            return SweepReport(gathered=["SOD-1"])
+
+        monkeypatch.setattr(SummaryChannel, "sweep", fake)
+        monkeypatch.setattr(ProjectWorker, "_items_to_sweep", lambda _self: [make_item()])
+        return calls
+
+    async def test_it_runs_once_per_interval(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = self.recording(monkeypatch)
+        queue, engine, channel, _records = TestTheSummaryRows.build()
+        worker = make_worker(queue, engine, summary=channel, sweep_seconds=3600.0)
+        await worker._sweep()
+        await worker._sweep()
+        assert len(calls) == 1
+        assert [item.key for item in calls[0]] == ["SOD-1"]
+
+    async def test_a_zero_interval_sweeps_every_time(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = self.recording(monkeypatch)
+        queue, engine, channel, _records = TestTheSummaryRows.build()
+        worker = make_worker(queue, engine, summary=channel, sweep_seconds=0.0)
+        await worker._sweep()
+        await worker._sweep()
+        assert len(calls) == 2
+
+    async def test_a_dry_run_and_a_worker_with_no_channel_sweep_nothing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls = self.recording(monkeypatch)
+        queue, engine, channel, _records = TestTheSummaryRows.build()
+        await make_worker(queue, engine, summary=channel, dry_run=True)._sweep()
+        await make_worker(queue, engine, summary=None)._sweep()
+        assert calls == []
+
+    async def test_a_groom_unit_sweeps(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sodbreak.worker.runner import UnitKind, WorkerReport, WorkUnit
+
+        calls = self.recording(monkeypatch)
+        queue, engine, channel, _records = TestTheSummaryRows.build()
+        worker = make_worker(queue, engine, summary=channel, sweep_seconds=0.0)
+        await worker.run_unit(WorkerReport(), WorkUnit(kind=UnitKind.GROOM, id="groom"))
+        assert len(calls) == 1
+
+    async def test_a_raising_sweep_does_not_stop_the_worker(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        async def boom(_self: Any, items: Any) -> Any:
+            raise RuntimeError("origin is down")
+
+        monkeypatch.setattr(SummaryChannel, "sweep", boom)
+        monkeypatch.setattr(ProjectWorker, "_items_to_sweep", lambda _self: [])
+        queue, engine, channel, _records = TestTheSummaryRows.build()
+        worker = make_worker(queue, engine, summary=channel, sweep_seconds=0.0)
+        with caplog.at_level(logging.ERROR, logger="sodbreak.worker.runner"):
+            await worker._sweep()
+        assert "the weekly summary sweep failed" in caplog.text
+
+    def test_the_items_swept_skip_work_finished_long_ago(self) -> None:
+        queue, engine, channel, _records = TestTheSummaryRows.build()
+        now = dt.datetime.now(tz=dt.UTC)
+        queue.held = {
+            "SOD-1": make_item(key="SOD-1"),
+            "SOD-2": make_item(key="SOD-2").model_copy(
+                update={"status": WorkItemStatus.DONE, "updated_at": now - dt.timedelta(days=1)}
+            ),
+            "SOD-3": make_item(key="SOD-3").model_copy(
+                update={"status": WorkItemStatus.DONE, "updated_at": now - dt.timedelta(days=30)}
+            ),
+            "SOD-4": make_item(key="SOD-4").model_copy(
+                update={"status": WorkItemStatus.FAILED, "updated_at": now - dt.timedelta(days=30)}
+            ),
+        }
+        worker = make_worker(queue, engine, summary=channel)
+        assert sorted(item.key for item in worker._items_to_sweep()) == ["SOD-1", "SOD-2"]

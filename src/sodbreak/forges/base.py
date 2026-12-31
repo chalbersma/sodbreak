@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from importlib import resources
 from typing import Protocol, runtime_checkable
+from urllib.parse import quote
 
 from pydantic import BaseModel, Field, SecretStr
 
@@ -135,6 +136,28 @@ class RepoRef(BaseModel):
         :returns: The slug, as both forges spell it in a URL path.
         """
         return f"{self.org}/{self.repo}"
+
+    def branch_url(self, branch: str) -> str:
+        """Return the page a person opens to read one branch on the forge.
+
+        Four shapes, picked the way :func:`sodbreak.forges.workspace.repo_url_for` picks the
+        clone URL: GitHub hosted, GitHub Enterprise under its base URL with ``/api/v3``
+        dropped, Bitbucket Cloud, and Bitbucket Data Center, whose branch page takes the ref
+        as a query value and so needs the slashes escaped.
+
+        :param branch: The branch name, as origin spells it.
+        :returns: The URL. Empty for a forge kind this does not know.
+        """
+        if self.kind == "github":
+            host = (self.base_url.rstrip("/").removesuffix("/api/v3")) or "https://github.com"
+            return f"{host}/{self.slug()}/tree/{quote(branch, safe='/')}"
+        if self.kind == "bitbucket":
+            if bitbucket_cloud(self.base_url):
+                return f"https://bitbucket.org/{self.slug()}/branch/{quote(branch, safe='/')}"
+            at = quote(f"refs/heads/{branch}", safe="")
+            base = self.base_url.rstrip("/")
+            return f"{base}/projects/{self.org}/repos/{self.repo}/browse?at={at}"
+        return ""
 
     def mirror_name(self) -> str:
         """Return the directory name of the bare mirror for this repository.

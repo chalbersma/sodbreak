@@ -49,6 +49,7 @@ EXPECTED = (
     "plan.scope.ticket",
     "plan.scope.ticket.no-targets",
     "pr.ask",
+    "summary.day",
     "verdict",
     "verdict.previous",
 )

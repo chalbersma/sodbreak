@@ -47,13 +47,16 @@ other issue, and one planner path serves both sources.
 from __future__ import annotations
 
 import enum
+import hashlib
+import re
 from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 __all__ = [
+    "DEFAULT_BRANCH_LEAF",
     "DONE_CATEGORY",
     "OPS_LABEL",
     "REPORT_LABEL",
@@ -61,7 +64,9 @@ __all__ = [
     "TICKET_LABEL",
     "WAIT_LABEL",
     "BranchBrief",
+    "BranchLine",
     "CycleNote",
+    "DayParagraph",
     "EarlierRun",
     "FrameworkTicket",
     "IssueSummary",
@@ -75,10 +80,53 @@ __all__ = [
     "WorkItem",
     "WorkItemStatus",
     "WorkKind",
+    "is_issue_branch",
+    "issue_key_of_branch",
 ]
 
 #: How many seconds one day holds. The refile window counts whole days.
 SECONDS_PER_DAY = 86_400
+
+#: The last path segment of the branch sodbreak itself works on. A work branch is
+#: ``{prefix}{key}/default``, so a person can push ``{prefix}{key}/anything`` beside it and
+#: the weekly summary reads both as work on the issue. See :func:`issue_key_of_branch`.
+DEFAULT_BRANCH_LEAF = "default"
+
+#: An issue key at the front of a branch name with the prefix removed. The key ends at the
+#: end of the name, at a slash, or at a hyphen, so ``is-5316/default``, ``is-5316/jane``,
+#: ``is-5316-jane``, and the bare legacy ``is-5316`` all name ``IS-5316``. ``\d+`` is greedy,
+#: so ``is-5316/x`` never reads as ``IS-53``.
+_ISSUE_IN_BRANCH = re.compile(r"^(?P<key>[a-z][a-z0-9_]*-\d+)(?:$|/|-)", re.IGNORECASE)
+
+
+def issue_key_of_branch(branch: str, prefix: str = "sodbreak/") -> str | None:
+    """Read the Jira issue key a branch name carries.
+
+    Four shapes count as work on one issue. The branch sodbreak works on,
+    ``{prefix}{key}/default``; a branch a person pushed beside it, ``{prefix}{key}/anything``
+    or ``{prefix}{key}-anything``; and the bare ``{prefix}{key}`` an older build used. A
+    branch outside the prefix, or one whose stem is not an issue key, names no issue.
+
+    :param branch: The branch name, as origin spells it.
+    :param prefix: The configured branch prefix.
+    :returns: The issue key, upper cased, or ``None``.
+    """
+    if not branch.startswith(prefix):
+        return None
+    match = _ISSUE_IN_BRANCH.match(branch[len(prefix) :])
+    return match.group("key").upper() if match else None
+
+
+def is_issue_branch(branch: str, key: str, prefix: str = "sodbreak/") -> bool:
+    """Report whether a branch carries work on one issue.
+
+    :param branch: The branch name.
+    :param key: The Jira issue key.
+    :param prefix: The configured branch prefix.
+    :returns: True when :func:`issue_key_of_branch` names this key.
+    """
+    return issue_key_of_branch(branch, prefix) == key.upper()
+
 
 #: The status category key Jira gives every status that means the work is over. A board
 #: owner renames a status freely and cannot rename a category, so this value is stable.
@@ -260,6 +308,14 @@ class WorkItem(BaseModel):
     status: WorkItemStatus = WorkItemStatus.QUEUED
     lease: Lease | None = None
     branch: str | None = None
+    branch_tips: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "The commit each branch of this issue pointed at when the weekly summary last "
+            "gathered. The sweep compares origin against this, so an issue nobody pushed to "
+            "costs no log."
+        ),
+    )
     workspace: str | None = Field(
         default=None,
         description="The worktree path, while one exists.",
@@ -426,12 +482,15 @@ class WorkItem(BaseModel):
         """Return the work branch name for this item.
 
         The branch carries the issue key, so a reviewer can find the issue from the branch
-        and the forge layer can refuse anything that is not a work branch.
+        and the forge layer can refuse anything that is not a work branch. It ends in
+        :data:`DEFAULT_BRANCH_LEAF`, so a person can push a sibling under the same stem and
+        the weekly summary reads both as work on the issue. An item that already holds an
+        older bare branch keeps it, because git cannot hold ``x`` and ``x/default`` at once.
 
         :param prefix: The configured branch prefix.
         :returns: The branch name.
         """
-        return f"{prefix}{self.key.lower()}"
+        return f"{prefix}{self.key.lower()}/{DEFAULT_BRANCH_LEAF}"
 
     def prompt_text(self) -> str:
         """Render the issue as the text a planning stage reads.
@@ -759,17 +818,20 @@ class NoteKind(enum.StrEnum):
 
     A delivered cycle was the only row for a long time, and the chart drew one bar per
     stage. The other kinds exist so the week says what else happened to the issue: a cycle
-    that failed, a cycle a person sent back, a thing a person asked for, a commit a person
-    pushed by hand that a rebase carried along, and the rebase itself. The chart draws a
-    failed or rejected row as a critical bar and a commit or a rebase as a milestone, so
-    the week reads at a glance.
+    that failed, a cycle a person sent back, a thing a person asked for, every commit on
+    every branch of the issue whoever made it, and a rebase. The chart draws a failed or
+    rejected row as a critical bar and a commit or a rebase as a milestone, so the week
+    reads at a glance.
+
+    A record from before every commit was gathered spells the commit kind
+    ``foreign_commit``. :meth:`CycleNote.kind` reads that spelling as :attr:`COMMIT`.
     """
 
     CYCLE = "cycle"
     FAILED = "failed"
     REJECTED = "rejected"
     ASK = "ask"
-    FOREIGN_COMMIT = "foreign_commit"
+    COMMIT = "commit"
     REBASE = "rebase"
 
     @property
@@ -784,9 +846,9 @@ class NoteKind(enum.StrEnum):
     def is_milestone(self) -> bool:
         """Report whether the chart draws this row as a point rather than a bar.
 
-        :returns: True for a foreign commit and a rebase.
+        :returns: True for a commit and a rebase.
         """
-        return self in (NoteKind.FOREIGN_COMMIT, NoteKind.REBASE)
+        return self in (NoteKind.COMMIT, NoteKind.REBASE)
 
 
 class CycleNote(BaseModel):
@@ -798,11 +860,17 @@ class CycleNote(BaseModel):
     :ivar kind: What the row reports. A record from before kinds existed is a cycle.
     :ivar finished_at: When the row's moment was, in UTC. :meth:`IssueSummary.days` converts
         it, and nothing else reads a zone.
+    :ivar cycle_id: The cycle the row belongs to. A commit row has no cycle, so it carries
+        the branch the commit sits on instead, which is what the chart prints beside it.
     :ivar headline: The commit subject the cycle already wrote, or the one line the row has.
-    :ivar body: The paragraph the summarizer wrote, or the headline when no model ran.
-    :ivar sha: The commit a foreign commit row names.
-    :ivar author: Who did the thing the row reports: the person who pushed the commit, the
+    :ivar body: A paragraph an older build stored per cycle. New rows leave it empty; the
+        day's paragraph on :class:`IssueSummary` carries the prose now.
+    :ivar sha: The commit a commit row names.
+    :ivar author: Who did the thing the row reports: the person who wrote the commit, the
         person who rejected the cycle, or the person who asked.
+    :ivar email: The author email of a commit row. It is what :attr:`own` was decided on.
+    :ivar own: Whether sodbreak itself wrote the commit, by its configured committer email.
+    :ivar branch: The branch a commit row sits on, as origin spells it.
     :ivar ask_kind: What an ask row asked for.
     :ivar reason: Why a failed or a rejected row happened, in one line.
     """
@@ -818,18 +886,50 @@ class CycleNote(BaseModel):
     tokens: int = Field(default=0, ge=0)
     sha: str = Field(default="")
     author: str = Field(default="")
+    email: str = Field(default="")
+    own: bool = Field(default=False)
+    branch: str = Field(default="")
     ask_kind: str = Field(default="")
     reason: str = Field(default="")
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _read_the_old_spelling(cls, value: object) -> object:
+        """Read ``foreign_commit``, which an older build stored, as a commit.
+
+        :param value: The stored kind.
+        :returns: The kind, with the old spelling mapped.
+        """
+        return NoteKind.COMMIT if value == "foreign_commit" else value
 
     def key(self) -> tuple[str, str, str]:
         """Return what makes this row the same row as another.
 
-        A cycle and its rejection share a cycle id and differ in kind. Two foreign commits
-        share a kind and a cycle and differ in sha. So all three take part.
+        A cycle and its rejection share a cycle id and differ in kind. A commit row has no
+        cycle of its own, so its sha alone names it, whichever branch it was first seen on.
 
         :returns: The kind, the cycle id, and the sha.
         """
+        if self.kind is NoteKind.COMMIT:
+            return (str(self.kind), "", self.sha)
         return (str(self.kind), self.cycle_id, self.sha)
+
+    def fingerprint(self) -> str:
+        """Return what survives a rebase of a commit row.
+
+        A rebase gives every commit a new sha and keeps the author, the author time, and the
+        subject. So a row that matches on these three is the same commit moved, and the
+        week replaces its sha rather than adding a second row.
+
+        :returns: A short hex digest, or empty for a row that is not a commit.
+        """
+        if self.kind is not NoteKind.COMMIT:
+            return ""
+        moment = self.finished_at
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        text = "\n".join((moment.astimezone(UTC).isoformat(), self.email, self.headline))
+        return hashlib.sha1(text.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
 
     def order(self) -> tuple[datetime, str, str, str]:
         """Return the sort key that makes a week render the same bytes every time.
@@ -843,6 +943,41 @@ class CycleNote(BaseModel):
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=UTC)
         return (moment, str(self.kind), self.cycle_id, self.sha)
+
+
+class DayParagraph(BaseModel):
+    """The prose one day of a week's comment carries.
+
+    A model writes it from the day's rows. While the day runs it is rewritten whenever the
+    rows change, so the comment keeps up with the afternoon. On the first publish after the
+    day ends it is written once more and then it is final: nothing rewrites a closed day,
+    and a republish keeps it, so the comment a person read on Tuesday still reads the same
+    on Friday.
+
+    :ivar text: The paragraph. Empty when no model ran.
+    :ivar final: Whether the day has closed and the text is frozen.
+    :ivar of: A digest of the row keys the text described, so a publish that changed no row
+        of this day pays no model call.
+    """
+
+    text: str = Field(default="")
+    final: bool = Field(default=False)
+    of: str = Field(default="")
+
+
+class BranchLine(BaseModel):
+    """One branch of the issue, as the Branches block of the comment lists it.
+
+    :ivar branch: The branch name, as origin spells it.
+    :ivar commits: How many commits the branch holds beyond the default branch.
+    :ivar pull_request_url: The pull request opened from it, when the week knows one.
+    :ivar url: Where a person reads the branch on the forge. Empty when unknown.
+    """
+
+    branch: str = Field(min_length=1)
+    commits: int = Field(default=0, ge=0)
+    pull_request_url: str | None = None
+    url: str = Field(default="")
 
 
 class IssueSummary(BaseModel):
@@ -861,6 +996,9 @@ class IssueSummary(BaseModel):
         record.
     :ivar revision: How many times the comment has been written. The chart file name
         carries it, because Jira keeps two attachments of the same name.
+    :ivar paragraphs: One :class:`DayParagraph` per day that has one, keyed by the ISO date
+        in :attr:`timezone`.
+    :ivar branches: Every branch of the issue the last gather saw, with its commit count.
     """
 
     issue_key: str = Field(min_length=1)
@@ -874,6 +1012,8 @@ class IssueSummary(BaseModel):
     revision: int = Field(default=0, ge=0)
     issue_cycles: int = Field(default=0, ge=0)
     notes: list[CycleNote] = Field(default_factory=list)
+    paragraphs: dict[str, DayParagraph] = Field(default_factory=dict)
+    branches: list[BranchLine] = Field(default_factory=list)
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -897,8 +1037,41 @@ class IssueSummary(BaseModel):
         :param sha: The commit, for a foreign commit row.
         :returns: True when that row exists.
         """
+        if kind is NoteKind.COMMIT:
+            return any(note.kind is NoteKind.COMMIT and note.sha == sha for note in self.notes)
         wanted = (str(kind), cycle_id, sha)
         return any(note.key() == wanted for note in self.notes)
+
+    def holds_commit(self, note: CycleNote) -> CycleNote | None:
+        """Find the stored commit row that is this commit, by sha or by fingerprint.
+
+        :param note: A commit row.
+        :returns: The stored row, or ``None`` when the week has never seen the commit.
+        """
+        if note.kind is not NoteKind.COMMIT:
+            return None
+        print_ = note.fingerprint()
+        for stored in self.notes:
+            if stored.kind is not NoteKind.COMMIT:
+                continue
+            if stored.sha == note.sha or stored.fingerprint() == print_:
+                return stored
+        return None
+
+    def paragraph_for(self, day: date) -> DayParagraph:
+        """Read the paragraph one day carries, or an empty one.
+
+        :param day: The local date.
+        :returns: The paragraph.
+        """
+        return self.paragraphs.get(day.isoformat(), DayParagraph())
+
+    def sorted_branches(self) -> list[BranchLine]:
+        """Return the branches in name order, so the comment renders the same bytes twice.
+
+        :returns: The branches, sorted.
+        """
+        return sorted(self.branches, key=lambda line: line.branch)
 
     def cycle_notes(self) -> list[CycleNote]:
         """Return the rows that report a delivered cycle.

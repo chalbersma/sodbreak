@@ -192,7 +192,7 @@ class TestRefreshingTheQueue:
         assert again.status is WorkItemStatus.LEASED
         assert again.lease is not None
         assert again.lease.owner == "worker-a"
-        assert again.branch == "sodbreak/sod-1"
+        assert again.branch == "sodbreak/sod-1/default"
 
     def test_a_refresh_updates_the_jira_side(self, queue: WorkQueue, api: FakeApi) -> None:
         queue.refresh()
@@ -252,7 +252,7 @@ class TestClaimingAnIssue:
         assert leased.status is WorkItemStatus.LEASED
         assert leased.lease is not None
         assert leased.lease.owner == "worker-a"
-        assert leased.branch == "sodbreak/sod-1"
+        assert leased.branch == "sodbreak/sod-1/default"
 
     def test_an_unknown_issue_cannot_be_claimed(self, queue: WorkQueue) -> None:
         assert queue.claim("SOD-404") is None
@@ -277,7 +277,7 @@ class TestClaimingAnIssue:
         queue.refresh()
         leased = queue.claim("SOD-1")
         assert leased is not None
-        assert leased.branch == "bots/sod-1"
+        assert leased.branch == "bots/sod-1/default"
 
     def test_a_lost_race_returns_none(
         self, queue: WorkQueue, client: JiraClient, records: MemoryRecordStore

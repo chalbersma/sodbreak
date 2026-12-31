@@ -1511,6 +1511,46 @@ class TestTheWorkspace:
         engine.workspace_for(cycle, item)
         assert git.added == [("SOD-412", "sodbreak/sod-412")]
 
+    async def test_a_fresh_issue_gets_the_default_leaf(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        git = FakeGit(tmp_path)
+        engine = make_engine(settings, registry, targets, tmp_path, git=git, runner=Script())
+        item = WorkItem(key="SOD-412", summary="Add the sink")
+        cycle = engine.new_cycle(work_item=item)
+        assert cycle.branch == "sodbreak/sod-412/default"
+        engine.workspace_for(cycle, item)
+        assert git.added == [("SOD-412", "sodbreak/sod-412/default")]
+
+    async def test_the_branch_the_workspace_chose_is_written_back(
+        self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
+    ) -> None:
+        """Origin held the bare legacy branch, so the workspace took it and the item must say so."""
+        from sodbreak.jira.queue import work_record
+        from sodbreak.storage.keys import work_key
+        from sodbreak.storage.memory import MemoryRecordStore
+
+        class StemGit(FakeGit):
+            def add(self, name: str, branch: str) -> Workspace:
+                found = super().add(name, branch)
+                return Workspace(path=found.path, branch=branch.removesuffix("/default"), name=name)
+
+        git = StemGit(tmp_path)
+        records = MemoryRecordStore()
+        item = WorkItem(key="SOD-412", summary="Add the sink")
+        records.put(work_record(item, version=0))
+        engine = make_engine(
+            settings, registry, targets, tmp_path, git=git, runner=Script(), records=records
+        )
+        cycle = engine.new_cycle(work_item=item)
+        workspace = engine.workspace_for(cycle, item)
+        assert workspace is not None
+        assert workspace.branch == "sodbreak/sod-412"
+        assert cycle.branch == "sodbreak/sod-412"
+        stored = records.get(*work_key("SOD-412"))
+        assert stored is not None
+        assert WorkItem.model_validate(stored.data).branch == "sodbreak/sod-412"
+
     async def test_a_plain_cycle_refreshes_nothing(
         self, settings: Settings, registry: ModelRegistry, targets: TargetRegistry, tmp_path: Path
     ) -> None:

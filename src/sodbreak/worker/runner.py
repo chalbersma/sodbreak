@@ -102,6 +102,7 @@ import datetime as dt
 import enum
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -113,7 +114,7 @@ from sodbreak.jira.summary import (
     SummaryChannel,
     ask_note,
     failed_note,
-    rebase_notes,
+    rebase_note,
     rejected_note,
     week_of,
 )
@@ -407,6 +408,7 @@ class ProjectWorker:
     pulse_seconds: float = 0.0
     dry_run: bool = False
     summary: SummaryChannel | None = None
+    sweep_seconds: float = 900.0
     groom: GroomChannel | None = None
     errands: ErrandContext | None = None
     spend: SpendLedger | None = None
@@ -420,6 +422,8 @@ class ProjectWorker:
 
     #: How many queue polls in a row Jira did not answer.
     poll_failures: int = field(default=0, init=False)
+    #: When the weekly summary last swept origin, on the monotonic clock. ``None`` means never.
+    _last_sweep: float | None = field(default=None, init=False)
 
     @property
     def project_id(self) -> str:
@@ -488,12 +492,14 @@ class ProjectWorker:
             records=queue.records,
             client=queue.client,
             registry=registry,
+            git=git,
             test_models=test_models,
         )
         return cls(
             queue=queue,
             engine=engine,
             poll_seconds=settings.worker.poll_seconds,
+            sweep_seconds=float(settings.jira.summary_sweep_seconds),
             backoff_seconds=tuple(settings.worker.jira_backoff_seconds),
             heartbeat_seconds=heartbeat_interval(settings),
             pulse_seconds=pulse_interval(settings),
@@ -557,7 +563,7 @@ class ProjectWorker:
             if runner is not None:
                 errand = await runner.run(item)
             else:
-                self._note_rejections(item)
+                await self._note_rejections(item)
                 result = await self.engine.run(work_item=item, dry_run=self.dry_run)
         except Exception:
             LOGGER.exception("the run for %s raised, so the item is failed", item.key)
@@ -573,7 +579,7 @@ class ProjectWorker:
         self._report(item, result)
         self._spend(result.cycle.usage(), kind="cycle")
         if result.failed:
-            self._note(item.key, failed_note(result.cycle, headline=item.summary))
+            await self._note(item.key, failed_note(result.cycle, headline=item.summary))
         await self._summarize(item, result)
         return result
 
@@ -614,7 +620,7 @@ class ProjectWorker:
                 total = total + one
         self._spend(total, kind=kind)
 
-    def _note(self, issue_key: str | None, note: CycleNote) -> None:
+    async def _note(self, issue_key: str | None, note: CycleNote) -> None:
         """Add one row to the issue's weekly Jira comment, and never raise doing it.
 
         A failed cycle, a rejection, an ask, and a rebase each add a row beside the
@@ -629,13 +635,13 @@ class ProjectWorker:
         if self.summary is None or self.dry_run or not issue_key:
             return
         try:
-            self.summary.note(issue_key, note)
+            await self.summary.note(issue_key, note)
         except Exception:
             LOGGER.exception(
                 "the weekly summary row for %s failed, so the comment is stale", issue_key
             )
 
-    def _note_rejections(self, item: WorkItem) -> None:
+    async def _note_rejections(self, item: WorkItem) -> None:
         """Add a row for every rejection the issue carries, once each.
 
         This runs when a cycle starts rather than when a person presses the button, because
@@ -654,7 +660,7 @@ class ProjectWorker:
             LOGGER.exception("the rejections of %s could not be read for the summary", item.key)
             return
         for rejection in rejections:
-            self._note(
+            await self._note(
                 item.key,
                 rejected_note(
                     rejection.cycle_id, by=rejection.by, at=rejection.at, note=rejection.note
@@ -719,6 +725,53 @@ class ProjectWorker:
             LOGGER.info("groom: %s", report.summarize())
         for note in report.notes:
             LOGGER.info("groom: %s", note)
+
+    async def _sweep(self) -> None:
+        """Read origin for commits people pushed and close yesterday's paragraphs.
+
+        This runs beside the groom, on a poll that claimed nothing, and at most once per
+        ``jira.summary_sweep_seconds``, because the groom runs on every idle poll and the
+        sweep opens a network connection. In cronjob mode a groom Job runs this once.
+
+        Nothing in here may raise. The comment reports work that already happened, so a
+        fault logs and the loop goes on.
+        """
+        if self.summary is None or self.dry_run:
+            return
+        now = time.monotonic()
+        if self._last_sweep is not None and now - self._last_sweep < self.sweep_seconds:
+            return
+        self._last_sweep = now
+        try:
+            items = self._items_to_sweep()
+            report = await self.summary.sweep(items)
+        except Exception:
+            LOGGER.exception("the weekly summary sweep failed, so no comment changed")
+            return
+        if report.gathered or report.closed or report.errors:
+            LOGGER.info(report.summarize())
+
+    def _items_to_sweep(self) -> list[WorkItem]:
+        """List the issues whose branches the sweep reads.
+
+        Every item that is not finished, and every finished one still inside the window a
+        closing paragraph can need, which is the current and the previous ISO week.
+
+        :param: None.
+        :returns: The items, each once.
+        """
+        found: dict[str, WorkItem] = {}
+        floor = dt.datetime.now(tz=dt.UTC) - dt.timedelta(days=14)
+        for status in WorkItemStatus:
+            for item in self.queue.by_status(status):
+                if status in (WorkItemStatus.DONE, WorkItemStatus.FAILED):
+                    stamp = item.updated_at
+                    if stamp is not None and stamp.tzinfo is None:
+                        stamp = stamp.replace(tzinfo=dt.UTC)
+                    if stamp is not None and stamp < floor:
+                        continue
+                found.setdefault(item.key, item)
+        return list(found.values())
 
     def _report(self, item: WorkItem, result: CycleResult) -> None:
         """Write the cycle outcome back onto the work item.
@@ -811,7 +864,7 @@ class ProjectWorker:
             await self._run_rebase_ask(queue, ask, cycle)
             return None
         if ask.kind is AskKind.SUMMARY:
-            self._run_summary_ask(queue, ask, cycle)
+            await self._run_summary_ask(queue, ask, cycle)
             return None
         # Read the turn number before the run. The engine numbers the turn the same way, and
         # a run that fails before it writes a transcript records no label to count.
@@ -843,7 +896,7 @@ class ProjectWorker:
             error = "the turn ended with no pull request, so nothing was delivered"
         self._finish_turn(queue, ask, turn=number, error=error)
         self._spend(outcome.usage, kind="turn")
-        self._note(
+        await self._note(
             cycle.work_item_key,
             ask_note(
                 cycle.id,
@@ -908,25 +961,31 @@ class ProjectWorker:
             self._state_is(WorkerState.IDLE)
         self._finish_turn(queue, ask, error=result.error, result_text=result.summarize())
         self._spend(result.usage, kind="rebase")
-        for note in rebase_notes(
-            cycle.id,
-            at=dt.datetime.now(tz=dt.UTC),
-            headline=result.summarize(),
-            foreign=[(commit.sha, commit.author, commit.subject) for commit in result.foreign],
-            reason=result.error or "",
-            usd=result.usage.usd,
-        ):
-            self._note(cycle.work_item_key, note)
+        # The commits a person pushed that the rebase carried along are not rows of the
+        # rebase. The channel gathers them off origin on this publish, at their own time.
+        await self._note(
+            cycle.work_item_key,
+            rebase_note(
+                cycle.id,
+                at=dt.datetime.now(tz=dt.UTC),
+                headline=result.summarize(),
+                reason=result.error or "",
+                usd=result.usage.usd,
+            ),
+        )
         LOGGER.info(
             "cycle %s ran a rebase ask for %s: %s", ask.cycle_id, ask.asked_by, result.summarize()
         )
 
-    def _run_summary_ask(self, queue: ContinuationQueue, ask: Continuation, cycle: Cycle) -> None:
+    async def _run_summary_ask(
+        self, queue: ContinuationQueue, ask: Continuation, cycle: Cycle
+    ) -> None:
         """Post the weekly comment for the cycle's issue again, from the stored week.
 
         The message names the ISO week, such as ``2026-W52``. An empty or unshaped message
-        means the current week in the summary's zone. No model runs and no row is added, so
-        this writes no ask row of its own into the week it is reposting.
+        means the current week in the summary's zone. The commits on every branch of the
+        issue are gathered first and today's paragraph is brought up to date, and no ask row
+        is written into the week it is reposting.
 
         :param queue: The ask queue.
         :param ask: The claimed ask.
@@ -943,7 +1002,7 @@ class ProjectWorker:
         if not WEEK_SHAPE.match(week):
             week = week_of(dt.datetime.now(tz=dt.UTC), self.summary.timezone)
         try:
-            posted = self.summary.republish(issue_key, week)
+            posted = await self.summary.republish(issue_key, week)
         except Exception as exc:
             LOGGER.exception("the summary ask on cycle %s raised", ask.cycle_id)
             self._finish_turn(queue, ask, error=f"{type(exc).__name__}: {exc}")
@@ -1012,7 +1071,7 @@ class ProjectWorker:
             result_text=result.summary,
         )
         self._spend(result.usage, kind="errand")
-        self._note(
+        await self._note(
             item.key,
             ask_note(
                 cycle.id,
@@ -1524,6 +1583,7 @@ class ProjectWorker:
             if score is not None:
                 await self.run_score(score)
             self._groom()
+            await self._sweep()
             return PollOutcome(PollKind.IDLE)
         result = await self.run_item(item)
         if isinstance(result, ErrandResult):
@@ -1589,6 +1649,7 @@ class ProjectWorker:
             await self.run_score(score)
             return PollOutcome(PollKind.SCORE)
         self._groom()
+        await self._sweep()
         return PollOutcome(PollKind.GROOM)
 
     async def run(
