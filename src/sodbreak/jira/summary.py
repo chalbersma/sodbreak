@@ -497,6 +497,30 @@ class SummaryChannel:
             for record in self.records.query(pk, sk_prefix=summary_prefix())
         ]
 
+    def republish(self, issue_key: str, week: str) -> IssueSummary | None:
+        """Post or edit the comment for one stored week again, adding nothing to it.
+
+        A person asks for this from the work page. Two reasons exist. Jira was down when a
+        row landed, so the record holds rows the comment does not show. Or the week is
+        still running and somebody wants the comment now rather than at the next cycle.
+        Either way the record is the truth and the comment is rebuilt from it, with the
+        revision stepped so the chart file gets a new name.
+
+        This ignores ``enabled``, because a person asked. A channel with no client writes
+        the record again and posts nothing, which is what a dry run wants.
+
+        :param issue_key: The Jira issue key.
+        :param week: The ISO week, such as ``2026-W52``.
+        :returns: The stored week after the post, or ``None`` when the store holds no
+            such week, so there is nothing to say.
+        """
+        summary = self.get(issue_key, week)
+        if summary is None:
+            return None
+        summary = self._publish(summary.model_copy(update={"updated_at": _now()}))
+        self.records.put(self._record(summary))
+        return summary
+
     # --- the model call ------------------------------------------------------------------
 
     def _role_for(self, registry: ModelRegistry) -> str:

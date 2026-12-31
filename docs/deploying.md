@@ -80,6 +80,13 @@ before it runs it, and this one would print every token.
 queue, and both write the same mirror and worktree directories under `var/`. Run
 `make legacy-stack-down` first.
 
+### A deploy key needs ssh in the worker image
+
+A project that fetches over SSH with a deploy key runs `ssh` from the worker pod, so
+`docker/Dockerfile` installs `openssh-client` beside git. The key itself is written under
+`var/keys/` for the length of the worker's life and removed when the fleet drops or rebuilds
+the project. See [forge access](projects.md#forge-access).
+
 ### Why cluster-up forwards two host paths
 
 A k3d node is itself a container, and it runs containerd rather than Docker. So the node has no
@@ -179,6 +186,27 @@ So `values-eks.yaml` sets `worker.enabled: false`, and the open item is the sand
 yet, and that branch of `sandbox_capability()` has never run. Until it does, a cloud install
 serves the dashboard and the read only API alone. [The Act stage](act.md) covers the sandbox in
 full.
+
+## Two worker modes
+
+`worker.mode` picks how the worker runs.
+
+`deployment`
+: The default, and what every section above describes. One long lived poller, one replica,
+  `strategy: Recreate`, and on a laptop the node's docker socket for the Act sandbox.
+
+`cronjob`
+: No poller. A CronJob runs `sodbreak dispatch` on `dispatch.schedule`, and each run starts
+  one ephemeral Job per unit of outstanding work. The Job pod is the Act sandbox boundary,
+  so it mounts no socket and no service account token, and the ConfigMap sets the sandbox to
+  `local`. The chart renders the CronJob, a namespace scoped Role and RoleBinding for the
+  release's ServiceAccount, and an optional NetworkPolicy over the Jobs. `values-eks.yaml`
+  runs this mode, and `make deploy-local-cronjob` lays `values-local-cronjob.yaml` over the
+  local install to run it on k3d. See [the dispatcher](dispatch.md).
+
+A redeploy in cronjob mode touches no running Job, which is the whole point: `make
+deploy-local-cronjob` rolls nothing but the web pod, and a cycle in flight finishes in the
+pod it started in.
 
 ## Real AWS
 

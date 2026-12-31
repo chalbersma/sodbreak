@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from sodbreak.cli.common import (
     EXIT_OK,
+    EXIT_POLICY,
     EXIT_USAGE,
     add_global_arguments,
     cli_actor,
@@ -56,6 +57,8 @@ ACTIONS = (
     "target-enable",
     "model-set",
     "model-unset",
+    "forge-access",
+    "forge-check",
 )
 
 #: The output formats the command accepts.
@@ -121,7 +124,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "first project from the TOML file. grant ID USER ROLE and revoke ID USER change "
             "the members. target-set ID FILE and target-remove ID TARGET manage overrides, "
             "and target-disable and target-enable hide or restore a shipped target. "
-            "model-set ID ROLE MODEL and model-unset ID ROLE change the model overrides."
+            "model-set ID ROLE MODEL and model-unset ID ROLE change the model overrides. "
+            "forge-access ID says which credential reaches the repository, and forge-check "
+            "ID proves it does, exiting 3 when it does not."
         ),
     )
     parser.add_argument(
@@ -274,6 +279,8 @@ def _dispatch(args: argparse.Namespace, catalog: ProjectCatalog) -> int:
         return EXIT_OK
     if args.action in ("target-disable", "target-enable"):
         return _toggle_target(args, catalog, by=by)
+    if args.action in ("forge-access", "forge-check"):
+        return _forge(args, catalog)
     held = catalog.require(args.project_id)
     models = dict(held.models)
     if args.action == "model-set":
@@ -288,6 +295,67 @@ def _dispatch(args: argparse.Namespace, catalog: ProjectCatalog) -> int:
     config = catalog.update(held.model_copy(update={"models": models}), by=by)
     print(f"project {config.id} overrides {len(config.models)} model roles.")
     return EXIT_OK
+
+
+def _forge(args: argparse.Namespace, catalog: ProjectCatalog) -> int:
+    """Say which credential reaches the repository, and with ``forge-check`` prove it.
+
+    :param args: The parsed arguments.
+    :param catalog: The project catalog.
+    :raises ProjectError: The catalog refused.
+    :returns: ``EXIT_OK``, or ``EXIT_POLICY`` when the check found a credential that does
+        not reach the repository.
+    """
+    from sodbreak.forges.access import ForgeAccess, probe_api, probe_git
+    from sodbreak.forges.base import ForgeError
+    from sodbreak.forges.workspace import GitError
+
+    config = catalog.require(args.project_id)
+    settings = catalog.settings_for(config)
+    held = {secret.name for secret in catalog.secrets(config).names()}
+    access = ForgeAccess.resolve(settings, held)
+    if args.output_format == "json" and args.action == "forge-access":
+        _dump(
+            {
+                "project": config.id,
+                "transport": access.transport,
+                "clone_url": access.clone_url,
+                "git": {"credential": access.git_credential, "source": access.git_source},
+                "api": {"credential": access.api_credential, "source": access.api_source},
+                "warnings": list(access.warnings),
+            }
+        )
+        return EXIT_OK
+    print(f"{config.id}  forge access")
+    print()
+    print(f"git            over {access.transport} to {access.clone_url or '(no url)'}")
+    print(f"               with the {access.git_credential} ({access.git_source})")
+    print(f"pull requests  through the {config.forge.kind} API")
+    print(f"               with the {access.api_credential} ({access.api_source})")
+    for warning in access.warnings:
+        print(f"cannot start   {warning}")
+    if args.action == "forge-access":
+        return EXIT_OK
+    if access.warnings:
+        return EXIT_POLICY
+    print()
+    failed = False
+    try:
+        sha = probe_git(settings)
+    except (ForgeError, GitError) as exc:
+        print(f"git            FAILED: {exc}")
+        failed = True
+    else:
+        print(f"git            ok, {config.forge.default_branch} is at {sha[:12]}")
+    if access.transport != "local":
+        try:
+            name = probe_api(settings)
+        except ForgeError as exc:
+            print(f"api            FAILED: {exc}")
+            failed = True
+        else:
+            print(f"api            ok, reached {name}")
+    return EXIT_POLICY if failed else EXIT_OK
 
 
 def _toggle_target(args: argparse.Namespace, catalog: ProjectCatalog, *, by: str) -> int:

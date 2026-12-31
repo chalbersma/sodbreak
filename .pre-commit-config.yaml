@@ -57,7 +57,12 @@ repos:
         args: [--maxkb=512]
       - id: check-merge-conflict
       - id: check-case-conflict
+      # Three tests paste a placeholder deploy key, with the OpenSSH markers around the text
+      # `not-a-real-key`, to check that a pasted key is stored and switches the workspace to
+      # SSH. The markers are what this hook greps for, so it reads them as a key. gitleaks
+      # still scans the same files through `make secrets` and knows the `not-a-real-` prefix.
       - id: detect-private-key
+        exclude: ^tests/(test_forges_access|test_forges_workspace_ssh|test_web_project_settings)\.py$
       # The vendored htmx build is byte for byte what upstream published, and
       # web-assets.toml records its digest. A hook that appended one newline would change
       # that digest and fail tests/test_web_assets.py. So these three skip the path.

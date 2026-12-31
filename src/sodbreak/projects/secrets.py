@@ -25,11 +25,13 @@ from typing import TYPE_CHECKING
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 from sodbreak.logging import get_logger
-from sodbreak.models.project import ProjectSecret, SecretKind
+from sodbreak.models.project import ProjectSecret, SecretKind, SecretUse
 from sodbreak.storage.base import Record, RecordKind
 from sodbreak.storage.keys import project_secret_key, project_secret_prefix
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
+    from collections.abc import Collection
+
     from sodbreak.storage.base import RecordStore
 
 __all__ = [
@@ -134,6 +136,7 @@ class SecretStore:
         kind: SecretKind = SecretKind.OTHER,
         expose_to_sandbox: bool = False,
         note: str = "",
+        uses: Collection[SecretUse | str] | None = None,
     ) -> ProjectSecret:
         """Write one secret, replacing any value under the same name.
 
@@ -143,6 +146,8 @@ class SecretStore:
         :param kind: What it is for.
         :param expose_to_sandbox: Let an Act sandbox read it as an environment variable.
         :param note: What it is for, in one line.
+        :param uses: Which kinds of run may read it in their sandbox. ``None`` means every
+            kind. See :class:`~sodbreak.models.project.SecretUse`.
         :raises SecretStoreError: No key is set, the value is empty, or another writer won.
         :returns: The stored record.
         """
@@ -161,6 +166,7 @@ class SecretStore:
             ciphertext=token,
             kind=kind,
             expose_to_sandbox=expose_to_sandbox,
+            uses=sorted({SecretUse(use) for use in uses}) if uses is not None else list(SecretUse),
             note=note,
             set_by=by,
             created_at=created_at,

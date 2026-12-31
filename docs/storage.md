@@ -27,6 +27,7 @@ every ballot of one council, with no join and no second call.
 | `PROJECT#<id>` | `META` | The project state: its maturity and the queue switch |
 | `PROJECT#<id>` | `CONFIG` | The project configuration an owner edits, with its ACL and overrides |
 | `PROJECT#<id>` | `SECRET#<name>` | One encrypted project secret |
+| `PROJECT#<id>` | `SPEND#<YYYY-MM-DD>` | What the project spent on one UTC day, every run kind counted |
 | `PROJECT#<id>` | `TARGETDEF#<target_id>` | One target the project supplies or replaces |
 | `PROJECT#<id>` | `TARGET#<target_id>` | One target's state and last score |
 | `PROJECT#<id>` | `TICKET#<target_id>` | The Jira issue sodbreak drafted for that target |

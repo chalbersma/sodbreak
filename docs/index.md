@@ -74,6 +74,7 @@ asks
 cli
 running-locally
 deploying
+dispatch
 development
 ```
 

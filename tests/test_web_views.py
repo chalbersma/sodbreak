@@ -3139,7 +3139,7 @@ class TestRejectCycle:
         self, client: FlaskClient, records: MemoryRecordStore
     ) -> None:
         body = page(client, f"{PP}/cycles/{CYCLE_ID}")
-        for value in ("turn", "pr", "report", "tickets", "ops", "rebase"):
+        for value in ("turn", "pr", "report", "tickets", "ops", "rebase", "summary"):
             assert f'value="{value}"' in body
 
     def test_a_report_ask_is_queued_with_its_kind(
@@ -3152,3 +3152,88 @@ class TestRejectCycle:
         body = page(client, f"{PP}/cycles/{CYCLE_ID}")
         assert "the report ask is queued" in body
         assert ">report<" in body
+
+
+class TestTheWeeklySummaryButton:
+    """The work page lists the stored weeks and queues a summary ask for one of them."""
+
+    def test_the_page_lists_the_weeks_and_offers_the_form(
+        self, client: FlaskClient, records: MemoryRecordStore
+    ) -> None:
+        from sodbreak.models.work import CycleNote, IssueSummary
+        from sodbreak.storage.base import Record, RecordKind
+        from sodbreak.storage.keys import summary_key
+
+        week = IssueSummary(
+            issue_key=ISSUE_KEY,
+            week="2026-W52",
+            notes=[CycleNote(cycle_id=CYCLE_ID, finished_at=SEEDED_NOW, headline="feat: x")],
+            comment_id="10001",
+            revision=2,
+        )
+        pk, sk = summary_key(ISSUE_KEY, "2026-W52")
+        records.put(
+            Record(pk=pk, sk=sk, kind=RecordKind.SUMMARY, data=week.model_dump(mode="json"))
+        )
+        body = page(client, f"{PP}/work/{ISSUE_KEY}")
+        assert "Weekly summary" in body
+        assert "2026-W52" in body
+        assert "posted as 10001" in body
+        assert "Post the weekly summary" in body
+        assert 'value="2026-W52"' in body
+
+    def test_an_unposted_week_says_so(
+        self, client: FlaskClient, records: MemoryRecordStore
+    ) -> None:
+        from sodbreak.models.work import IssueSummary
+        from sodbreak.storage.base import Record, RecordKind
+        from sodbreak.storage.keys import summary_key
+
+        week = IssueSummary(issue_key=ISSUE_KEY, week="2026-W51")
+        pk, sk = summary_key(ISSUE_KEY, "2026-W51")
+        records.put(
+            Record(pk=pk, sk=sk, kind=RecordKind.SUMMARY, data=week.model_dump(mode="json"))
+        )
+        assert "not posted" in page(client, f"{PP}/work/{ISSUE_KEY}")
+
+    def test_the_post_queues_a_summary_ask_on_the_latest_cycle(
+        self, client: FlaskClient, records: MemoryRecordStore
+    ) -> None:
+        from sodbreak.loop.continuations import ContinuationQueue
+        from sodbreak.models.cycle import AskKind
+        from test_web_api import DEV_USER
+
+        client.post(
+            f"{PP}/work/{ISSUE_KEY}/summary",
+            data={"week": "2026-W52", "post": "Post the weekly summary"},
+        )
+        waiting = ContinuationQueue(records=records, project_id=PROJECT_ID).waiting()
+        assert len(waiting) == 1
+        assert waiting[0].kind is AskKind.SUMMARY
+        assert waiting[0].message == "2026-W52"
+        assert waiting[0].cycle_id == CYCLE_ID
+        assert waiting[0].asked_by == DEV_USER
+        assert "posts the 2026-W52 summary" in page(client, f"{PP}/work/{ISSUE_KEY}")
+
+    def test_an_item_with_no_cycle_has_nothing_to_post(
+        self, client: FlaskClient, records: MemoryRecordStore
+    ) -> None:
+        put_work(records, make_work_item().model_copy(update={"cycle_ids": []}))
+        body = page(client, f"{PP}/work/{ISSUE_KEY}")
+        assert "no week to post" in body
+        assert "Post the weekly summary" not in body
+        client.post(
+            f"{PP}/work/{ISSUE_KEY}/summary",
+            data={"week": "2026-W52", "post": "Post the weekly summary"},
+        )
+        assert "has run no cycle" in page(client, f"{PP}/work/{ISSUE_KEY}")
+
+    def test_a_second_ask_while_one_waits_is_refused(
+        self, client: FlaskClient, records: MemoryRecordStore
+    ) -> None:
+        for _ in range(2):
+            client.post(
+                f"{PP}/work/{ISSUE_KEY}/summary",
+                data={"week": "2026-W52", "post": "Post the weekly summary"},
+            )
+        assert "already" in page(client, f"{PP}/work/{ISSUE_KEY}")

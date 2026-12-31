@@ -15,9 +15,18 @@ import datetime as dt
 from flask import Blueprint, abort, flash, redirect, render_template, request, url_for
 from werkzeug.wrappers import Response
 
+from sodbreak.jira.summary import week_of
+from sodbreak.loop.continuations import ContinuationError
 from sodbreak.models.auth import Role
+from sodbreak.models.cycle import AskKind
 from sodbreak.models.work import WorkItemStatus
-from sodbreak.web.forms import RejectForm, ReleaseWaitForm, RequeueForm, StartNowForm
+from sodbreak.web.forms import (
+    RejectForm,
+    ReleaseWaitForm,
+    RequeueForm,
+    StartNowForm,
+    SummaryForm,
+)
 from sodbreak.web.scope import scope
 from sodbreak.web.security import actor, requires
 from sodbreak.web.writer import RejectError, RequeueError, StartNowError, WaitError
@@ -68,19 +77,73 @@ def detail(issue_key: str) -> str:
     item = ctx.reader.work_item(issue_key)
     if item is None:
         abort(404)
+    summaries = ctx.reader.summaries(issue_key)
     return render_template(
         "work/detail.html",
         item=item,
         questions=ctx.reader.questions(issue_key=issue_key),
         report=ctx.reader.report(item),
         rejections=ctx.reader.rejections(issue_key),
+        summaries=summaries,
         now=dt.datetime.now(tz=dt.UTC),
         form=RequeueForm(),
         start_form=StartNowForm(),
         release_form=ReleaseWaitForm(),
         reject_form=RejectForm(),
+        summary_form=_summary_form(summaries),
         start_delay=ctx.settings.jira.start_delay_seconds,
     )
+
+
+def _summary_form(summaries: list[object]) -> SummaryForm:
+    """Build the weekly summary form, with the current week first and every stored week after.
+
+    :param summaries: The stored weeks, newest first.
+    :returns: The form.
+    """
+    current = week_of(dt.datetime.now(tz=dt.UTC), scope().settings.jira.summary_timezone)
+    weeks = [current, *(week.week for week in summaries if week.week != current)]  # type: ignore[attr-defined]
+    form = SummaryForm()
+    form.week.choices = [(week, week) for week in weeks]
+    return form
+
+
+@bp.route("/<issue_key>/summary", methods=["POST"])
+@requires(Role.ACTOR)
+def summary(issue_key: str) -> Response:
+    """Ask the worker to post the weekly Jira comment for one week again.
+
+    The web process reaches no Jira, so this queues a ``summary`` ask on the item's latest
+    cycle and the worker posts the comment on its next poll, rebuilt from the stored week.
+    The ask shows on that cycle's page like any other, with what it posted or why it could
+    not.
+
+    :param issue_key: The Jira issue key.
+    :returns: A redirect back to the item.
+    """
+    ctx = scope()
+    item = ctx.reader.work_item(issue_key)
+    if item is None:
+        abort(404)
+    form = SummaryForm()
+    if not form.validate_on_submit():
+        flash("that form is stale. Reload the page and try again.", "error")
+        return redirect(url_for("work.detail", issue_key=issue_key))
+    if not item.cycle_ids:
+        flash(f"{issue_key} has run no cycle, so there is no week to post.", "error")
+        return redirect(url_for("work.detail", issue_key=issue_key))
+    week = (form.week.data or "").strip()
+    try:
+        ctx.writer.say(item.cycle_ids[-1], week, by=actor(), kind=AskKind.SUMMARY)
+    except ContinuationError as exc:
+        flash(str(exc), "error")
+    else:
+        flash(
+            f"the worker posts the {week} summary for {issue_key} on its next poll. The ask "
+            f"shows on cycle {item.cycle_ids[-1]}.",
+            "ok",
+        )
+    return redirect(url_for("work.detail", issue_key=issue_key))
 
 
 @bp.route("/<issue_key>/reject", methods=["POST"])

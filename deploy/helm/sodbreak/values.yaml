@@ -93,6 +93,11 @@ web:
 # -----------------------------------------------------------------------------------------
 worker:
   enabled: true
+  # deployment: one long lived poller, below. cronjob: no poller at all. A CronJob runs
+  # `sodbreak dispatch` on `dispatch.schedule`, and each run starts one ephemeral Job per unit
+  # of outstanding work. Each Job is its own Act sandbox boundary, so it mounts no docker
+  # socket and the ConfigMap sets the sandbox to local. See docs/dispatch.md.
+  mode: deployment
   replicaCount: 1
   image:
     # Empty means reuse image.repository, which is what a single image deployment wants.
@@ -131,6 +136,63 @@ worker:
       memory: 512Mi
     limits:
       memory: 2Gi
+
+# The dispatcher, for `worker.mode: cronjob`. Nothing here renders in deployment mode.
+dispatch:
+  # Every five minutes. One run lists what is outstanding and starts the Jobs; it does not
+  # wait for them, so a short period costs one small pod per run and nothing else.
+  schedule: "*/5 * * * *"
+  # A run that missed its slot by less than this still starts. A longer miss is dropped,
+  # because the next slot is closer than the deadline.
+  startingDeadlineSeconds: 240
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  # One dispatcher run reaches Jira once per project and the cluster once. It is done in
+  # seconds, and this stops a hung one before the next slot.
+  runDeadlineSeconds: 240
+  # Jobs in flight across every project, and per project unless a project record sets its
+  # own max_jobs. The two map to dispatch.max_jobs and dispatch.max_jobs_per_project.
+  maxJobs: 4
+  maxJobsPerProject: 2
+  # activeDeadlineSeconds on every Job. Keep it above jira.lease_seconds, so the lease never
+  # outlives the pod that holds it.
+  jobDeadlineSeconds: 7200
+  # ttlSecondsAfterFinished on every Job, and how long the dispatcher keeps a finished one
+  # before reaping it itself. A groom runs again once the last groom Job is gone.
+  keepFinishedSeconds: 3600
+  # What the schedule means in seconds. The dispatcher heartbeat carries it as its interval,
+  # so the dashboard knows when a missing run is a dead CronJob.
+  scheduleSeconds: 300
+  # The dispatcher pod. It runs under the shared non root container rules, because it
+  # starts no sandbox.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+  # The ephemeral worker Job. The pod is the Act sandbox boundary, so it runs as the image's
+  # non root user with every capability dropped, and the Act sandbox inside it is local.
+  job:
+    varPath: /app/var
+    resources:
+      requests:
+        cpu: 200m
+        memory: 512Mi
+      limits:
+        memory: 2Gi
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 10001
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: [ALL]
+  # A NetworkPolicy over the Jobs. Off by default, because a cluster with no policy
+  # controller accepts the object and enforces nothing. `egress` takes NetworkPolicy egress
+  # rules for the forge, Jira, and the model providers; DNS and the local stores are added.
+  networkPolicy:
+    enabled: false
+    egress: []
 
 # -----------------------------------------------------------------------------------------
 # The storage init container

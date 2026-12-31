@@ -12,5 +12,6 @@ Submodules
 .. toctree::
    :maxdepth: 4
 
+   sodbreak.worker.dispatch
    sodbreak.worker.fleet
    sodbreak.worker.runner

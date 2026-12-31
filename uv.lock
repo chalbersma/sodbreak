@@ -2783,6 +2783,7 @@ dependencies = [
 
 [package.optional-dependencies]
 cluster = [
+    { name = "kubernetes" },
     { name = "pydantic-ai-harness", extra = ["kubernetes"] },
 ]
 
@@ -2826,6 +2827,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28" },
     { name = "jinja2", specifier = ">=3.1" },
     { name = "joserfc", specifier = ">=1.8.0" },
+    { name = "kubernetes", marker = "extra == 'cluster'", specifier = ">=37.0.3" },
     { name = "pydantic", specifier = ">=2.12" },
     { name = "pydantic-ai-harness", extras = ["coder", "anthropic", "prompt-injection-defender"], specifier = "==0.79.0" },
     { name = "pydantic-ai-harness", extras = ["kubernetes"], marker = "extra == 'cluster'", specifier = "==0.79.0" },

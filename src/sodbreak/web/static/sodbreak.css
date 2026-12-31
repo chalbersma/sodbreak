@@ -401,6 +401,13 @@ button.link {
   margin-bottom: 0.75rem;
 }
 
+/* A box that belongs under another box, such as the run kinds under the sandbox box on the
+   secret form. The indent is the whole statement of that relationship. */
+.field.sub {
+  margin-left: 1.75rem;
+  margin-bottom: 0.25rem;
+}
+
 .field .meta,
 td .meta {
   color: var(--muted);

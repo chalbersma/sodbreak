@@ -267,6 +267,47 @@
     </ul>
   </section>
 
+  <section>
+    <h2>Weekly summary</h2>
+    <p class="note">
+      sodbreak writes one Jira comment per ISO week of work on this issue, and edits it as
+      the week goes on. The rows live in the store, and the comment is built from them. Ask
+      for a week to be posted again when Jira was down as a row landed, or when you want
+      this week's comment now rather than at the next cycle. The worker posts it on its next
+      poll, and the ask shows on the latest cycle's page.
+    </p>
+    <table>
+      <thead><tr><th>Week</th><th>Rows</th><th>Cycles delivered</th><th>Comment</th><th>Revision</th><th>Updated</th></tr></thead>
+      <tbody>
+        {% for week in summaries %}
+          <tr>
+            <td>{{ week.week }}</td>
+            <td>{{ week.notes | length }}</td>
+            <td>{{ week.cycle_notes() | length }}</td>
+            <td>{% if week.comment_id %}posted as {{ week.comment_id }}{% else %}<span class="tag warn">not posted</span>{% endif %}</td>
+            <td>{{ week.revision }}</td>
+            <td>{{ week.updated_at.strftime('%Y-%m-%d %H:%M UTC') if week.updated_at else '' }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="6">No week of work is recorded on this issue yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% if item.cycle_ids and g.principal.can(current_project.id, 'actor') %}
+      <form method="post" action="{{ url_for('work.summary', issue_key=item.key) }}">
+        {{ summary_form.hidden_tag() }}
+        <p class="field">
+          {{ summary_form.week.label }}
+          {{ summary_form.week() }}
+          <span class="meta">{{ summary_form.week.description }}</span>
+        </p>
+        {{ summary_form.post(class="button") }}
+      </form>
+    {% elif not item.cycle_ids %}
+      <p class="note">No cycle has run against this issue, so there is no week to post.</p>
+    {% endif %}
+  </section>
+
   {% if rejections %}
   <section>
     <h2>Rejected cycles</h2>

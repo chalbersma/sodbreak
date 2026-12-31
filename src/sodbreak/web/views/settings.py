@@ -29,13 +29,17 @@ deployment topology. That is why it belongs to a platform admin and to no projec
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 from typing import TYPE_CHECKING, Any
 
 from flask import Blueprint, render_template
+from pydantic import ValidationError
 
+from sodbreak.models.worker import WorkerHeartbeat
 from sodbreak.storage.base import StorageError
+from sodbreak.storage.keys import WORKER_PARTITION, worker_prefix
 from sodbreak.web.context import context
 from sodbreak.web.forms import EnsureUserForm, UserIdForm
 from sodbreak.web.seats import seat_rows
@@ -67,10 +71,14 @@ def index() -> str:
     ctx = context()
     settings = ctx.settings
     providers = resolve_providers(settings.providers)
+    projects = _projects()
     return render_template(
         "settings/index.html",
         users=_users(),
-        projects=_projects(),
+        projects=projects,
+        spend=_spend(projects or []),
+        workers=_workers(),
+        now=dt.datetime.now(tz=dt.UTC),
         ensure_form=EnsureUserForm(),
         user_form=UserIdForm(),
         backends=_backends(providers),
@@ -95,6 +103,47 @@ def _users() -> list[User] | None:
     except StorageError:
         LOGGER.warning("the settings page could not read the users", exc_info=True)
         return None
+
+
+def _workers() -> list[WorkerHeartbeat] | None:
+    """Read every heartbeat, freshest first.
+
+    In cronjob mode these are the dispatcher and the ephemeral Jobs still running, which is
+    the list an admin wants when asking what the cluster is doing right now.
+
+    :returns: The heartbeats, or ``None`` when the record store did not answer.
+    """
+    try:
+        records = context().records.query(WORKER_PARTITION, sk_prefix=worker_prefix())
+    except StorageError:
+        LOGGER.warning("the settings page could not read the workers", exc_info=True)
+        return None
+    beats: list[WorkerHeartbeat] = []
+    for record in records:
+        try:
+            beats.append(WorkerHeartbeat.model_validate(record.data))
+        except ValidationError:
+            continue
+    return sorted(beats, key=lambda beat: beat.updated_at, reverse=True)
+
+
+def _spend(projects: list[ProjectConfig]) -> dict[str, float]:
+    """Read what every project spent over the last thirty days.
+
+    :param projects: The projects.
+    :returns: Dollars by project id. A project whose store did not answer is absent.
+    """
+    from sodbreak.web.scope import scope_for
+
+    found: dict[str, float] = {}
+    for project in projects:
+        try:
+            found[project.id] = sum(day.usd for day in scope_for(project).reader.spend(30))
+        except StorageError:
+            LOGGER.warning(
+                "the settings page could not read the spend", extra={"project": project.id}
+            )
+    return found
 
 
 def _projects() -> list[ProjectConfig] | None:

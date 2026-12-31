@@ -271,3 +271,116 @@ class TestTheUsersSection:
         body = client.get("/settings/").text
         assert f"/p/{PROJECT_ID}/settings/" in body
         assert "project secrets" in body
+
+
+class TestTheSpendPages:
+    """A platform admin reads what a project spent, and a billing job reads the CSV."""
+
+    @staticmethod
+    def land(records: MemoryRecordStore, usd: float = 2.5) -> None:
+        from sodbreak.loop.spend import SpendLedger
+        from sodbreak.models.usage import Usage
+
+        SpendLedger(records, PROJECT_ID).add(
+            Usage(usd=usd, requests=3, input_tokens=1000, output_tokens=100), kind="cycle"
+        )
+
+    def test_the_dashboard_card_shows_the_month_to_an_admin(
+        self, client: FlaskClient, records: MemoryRecordStore
+    ) -> None:
+        self.land(records)
+        body = client.get("/").text
+        assert "spend, 30 days" in body
+        assert "$2.50" in body
+        assert f"/admin/projects/{PROJECT_ID}/spend/" in body
+
+    def test_the_platform_settings_list_the_month(
+        self, client: FlaskClient, records: MemoryRecordStore
+    ) -> None:
+        self.land(records)
+        body = client.get("/settings/").text
+        assert "Spend, 30 days" in body
+        assert "$2.50" in body
+
+    def test_the_spend_page_lists_the_days_and_draws_the_chart(
+        self, client: FlaskClient, records: MemoryRecordStore
+    ) -> None:
+        self.land(records)
+        body = client.get(f"/admin/projects/{PROJECT_ID}/spend/").text
+        assert "spend-chart" in body
+        assert "$2.5000" in body
+        assert "<th>cycles</th>" in body
+        assert "CSV for billing" in body
+
+    def test_an_empty_window_says_so(self, client: FlaskClient) -> None:
+        body = client.get(f"/admin/projects/{PROJECT_ID}/spend/?days=7").text
+        assert "No run has landed in this window" in body
+        assert "spend-chart" not in body
+
+    def test_the_csv_carries_one_header_and_one_row_per_day(
+        self, client: FlaskClient, records: MemoryRecordStore
+    ) -> None:
+        self.land(records)
+        response = client.get(f"/admin/projects/{PROJECT_ID}/spend/?format=csv")
+        assert response.mimetype == "text/csv"
+        assert "attachment" in response.headers["Content-Disposition"]
+        lines = response.text.strip().splitlines()
+        assert lines[0].startswith("project_id,day,usd,input_tokens")
+        assert lines[0].endswith("cycle,turn,errand,score,rebase")
+        assert len(lines) == 2
+        assert lines[1].startswith(f"{PROJECT_ID},")
+        assert ",2.500000," in lines[1]
+
+    def test_an_unknown_project_is_a_404(self, client: FlaskClient) -> None:
+        assert client.get("/admin/projects/nope/spend/").status_code == 404
+
+    def test_a_bad_window_falls_back_to_the_default(self, client: FlaskClient) -> None:
+        assert client.get(f"/admin/projects/{PROJECT_ID}/spend/?days=lots").status_code == 200
+
+
+class TestTheWorkersList:
+    """The platform settings page lists every heartbeat, which in cronjob mode is the Jobs."""
+
+    def test_the_page_lists_the_dispatcher_and_a_job(
+        self, client: FlaskClient, records: MemoryRecordStore
+    ) -> None:
+        from sodbreak.models.worker import DISPATCHER_WORKER_ID, WorkerHeartbeat, WorkerState
+        from sodbreak.storage.base import Record, RecordKind
+        from sodbreak.storage.keys import worker_key
+
+        for beat in (
+            WorkerHeartbeat(
+                worker_id=DISPATCHER_WORKER_ID,
+                state=WorkerState.IDLE,
+                interval_seconds=300.0,
+                note="launched 1, 1 in flight",
+                projects=[PROJECT_ID],
+                updated_at=SEEDED_NOW,
+            ),
+            WorkerHeartbeat(
+                worker_id="sodbreak-sodbreak-issue-sod-1-abc123",
+                state=WorkerState.RUNNING,
+                interval_seconds=30.0,
+                issue_key="SOD-1",
+                project_id=PROJECT_ID,
+                updated_at=SEEDED_NOW,
+            ),
+        ):
+            pk, sk = worker_key(beat.worker_id)
+            records.put(
+                Record(pk=pk, sk=sk, kind=RecordKind.WORKER, data=beat.model_dump(mode="json"))
+            )
+        body = client.get("/settings/").text
+        assert "<h2>Workers</h2>" in body
+        assert "dispatcher" in body
+        assert "launched 1, 1 in flight" in body
+        assert "sodbreak-sodbreak-issue-sod-1-abc123" in body
+        assert "SOD-1" in body
+        assert "Jobs cap" in body
+
+    def test_the_seeded_worker_is_listed(self, client: FlaskClient) -> None:
+        """The seed writes one ordinary worker heartbeat, and the table carries it."""
+        body = client.get("/settings/").text
+        assert "<h2>Workers</h2>" in body
+        assert "<th>Last wrote</th>" in body
+        assert "No worker has ever written a heartbeat" not in body

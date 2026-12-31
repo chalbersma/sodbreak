@@ -1146,6 +1146,18 @@ class TestForProject:
         assert resolved.forge.kind == "bitbucket"
         assert resolved.forge.repo == "alpha-repo"
 
+    def test_a_deploy_key_and_its_hosts_reach_the_settings(self, no_config_file: Path) -> None:
+        """The two forge secrets travel like the tokens, so git can read them off settings."""
+        resolved = self.base().for_project(
+            self.config(),
+            {"FORGE_DEPLOY_KEY": "not-a-real-key", "FORGE_KNOWN_HOSTS": "host ssh-ed25519 AAAA"},
+        )
+        assert resolved.forge_deploy_key is not None
+        assert resolved.forge_deploy_key.get_secret_value() == "not-a-real-key"
+        assert resolved.forge_known_hosts is not None
+        assert resolved.forge_known_hosts.get_secret_value() == "host ssh-ed25519 AAAA"
+        assert self.base().for_project(self.config()).forge_deploy_key is None
+
     def test_the_process_wide_tables_stay(self, no_config_file: Path) -> None:
         resolved = self.base().for_project(self.config())
         assert resolved.storage.backend == "memory"
@@ -1294,3 +1306,41 @@ class TestTheRebaseBudget:
 
         config = ProjectConfig(id="beta", budget={"rebase_run_usd": 0.5})
         assert Settings().for_project(config).budget.rebase_run_usd == 0.5
+
+
+class TestTheSandboxUses:
+    """A sandbox secret also says which runs reach it."""
+
+    @staticmethod
+    def widened() -> Settings:
+        return Settings().with_sandbox(
+            {"OPS_KEY": "not-a-real-key-1", "SHARED_KEY": "not-a-real-key-2"},
+            {"OPS_KEY": ["ops"]},
+        )
+
+    def test_a_run_kind_filters_the_values(self) -> None:
+        settings = self.widened()
+        assert settings.sandbox_values("ops") == {
+            "OPS_KEY": "not-a-real-key-1",
+            "SHARED_KEY": "not-a-real-key-2",
+        }
+        assert settings.sandbox_values("cycle") == {"SHARED_KEY": "not-a-real-key-2"}
+        assert settings.sandbox_values("planning") == {"SHARED_KEY": "not-a-real-key-2"}
+
+    def test_no_kind_means_every_value(self) -> None:
+        """The redactor reads this form, because any value could have reached a container."""
+        assert set(self.widened().sandbox_values()) == {"OPS_KEY", "SHARED_KEY"}
+
+    def test_a_use_for_an_unset_name_is_dropped(self) -> None:
+        settings = Settings().with_sandbox({"A": "not-a-real-key-1"}, {"B": ["ops"]})
+        assert settings.sandbox_values("cycle") == {"A": "not-a-real-key-1"}
+
+    def test_for_project_threads_the_uses(self, no_config_file: Path) -> None:
+        resolved = Settings(storage={"backend": "memory"}).for_project(
+            ProjectConfig(id="alpha"),
+            {"OPS_KEY": "not-a-real-key-1"},
+            sandbox={"OPS_KEY": "not-a-real-key-1"},
+            sandbox_uses={"OPS_KEY": ["ops"]},
+        )
+        assert resolved.sandbox_values("ops") == {"OPS_KEY": "not-a-real-key-1"}
+        assert resolved.sandbox_values("cycle") == {}

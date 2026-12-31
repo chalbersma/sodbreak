@@ -443,6 +443,21 @@ class TestTheImageTargets:
         for name in ("pyproject.toml", "uv.lock", "README.md", "LICENSE"):
             assert name in builder, f"the builder never copies {name}"
 
+    def test_the_builder_installs_the_cluster_extra(self, dockerfile: str) -> None:
+        """The dispatcher creates Jobs with the Kubernetes client, which is an extra.
+
+        A worker image without it fails the first `sodbreak dispatch` with a message naming an
+        install step nobody can run inside a pod, so the builder has to carry it.
+        """
+        builder = stage(dockerfile, "builder")
+        installs = [line for line in builder.splitlines() if "uv sync" in line]
+        assert len(installs) == 2
+        assert all("--extra cluster" in line for line in installs)
+
+    def test_the_tool_base_carries_ssh(self, dockerfile: str) -> None:
+        """A deploy key runs ssh from the worker pod, so the client has to be in the image."""
+        assert "openssh-client" in stage(dockerfile, "tools")
+
     def test_the_tool_base_carries_git(self, dockerfile: str) -> None:
         """Install git in the image, because it is a runtime dependency.
 

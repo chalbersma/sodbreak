@@ -153,7 +153,16 @@ $ sodbreak project create payments --name "Payments" \
 $ sodbreak project grant payments alice@example.com owner
 $ sodbreak project model-set payments actor anthropic:claude-sonnet-4-5
 $ sodbreak project target-set payments ./my-target.md
+$ sodbreak project forge-access payments   # which credential reaches the repository
+$ sodbreak project forge-check payments    # prove it does, exit 3 when it does not
 ```
+
+`forge-access` prints how the project reaches its repository: the transport, the clone URL,
+what git authenticates with, what the API authenticates with, and whether each came from
+the project or the platform. `forge-check` runs the same two probes the settings page's
+Check access button runs. A repository scoped token or a deploy key is set with
+`sodbreak secret set GITHUB_TOKEN`, `BITBUCKET_TOKEN`, or `FORGE_DEPLOY_KEY`, see
+[forge access](projects.md#forge-access).
 
 `seed` writes the first project from the TOML file when the store holds none. The web
 process and the worker both do this at startup, so an operator rarely runs it by hand. See
@@ -163,6 +172,34 @@ process and the worker both do this at startup, so an operator rarely runs it by
 :module: sodbreak.cli.project_cmd
 :func: get_argparse
 :prog: sodbreak project
+```
+
+## sodbreak dispatch
+
+One run of the dispatcher: refresh every enabled project's queue, list what is outstanding,
+and start one ephemeral worker Job per unit, bounded by the caps in `[dispatch]`. A CronJob
+runs it every few minutes in the chart's `cronjob` mode. `--dry-run` reaches no cluster and
+prints the Jobs a run would start. See [the dispatcher](dispatch.md).
+
+```console
+$ sodbreak dispatch --dry-run
+$ sodbreak dispatch --max-jobs 2 --namespace sodbreak
+```
+
+The Jobs the dispatcher starts run `sodbreak worker` with one of the unit flags, which also
+run from a terminal against the real stores:
+
+```console
+$ sodbreak worker --project payments --ephemeral --issue PAY-412
+$ sodbreak worker --project payments --ask 32dc1982
+$ sodbreak worker --project payments --score ALL
+$ sodbreak worker --project payments --groom
+```
+
+```{argparse}
+:module: sodbreak.cli.dispatch_cmd
+:func: get_argparse
+:prog: sodbreak dispatch
 ```
 
 ## sodbreak secret
@@ -175,6 +212,8 @@ lands in the shell history. `list` prints names, kinds, and write times and neve
 ```console
 $ printf '%s' "$JIRA_TOKEN" | sodbreak secret set JIRA_TOKEN --project payments --kind credential
 $ sodbreak secret set OPENAI_API_KEY --project payments --from-env OPENAI_API_KEY --expose-to-sandbox
+$ sodbreak secret set DASHBOARD_KEY --project payments --from-env DASHBOARD_KEY \
+    --expose-to-sandbox --use ops          # ops errands alone, never an Act cycle
 $ sodbreak secret list --project payments
 ```
 

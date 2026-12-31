@@ -318,6 +318,31 @@ class TestClaimingAnIssue:
         api.pages = [{"issues": [an_issue("SOD-1")], "total": 1}]
         assert queue.next_item() is None
 
+    def test_claimable_lists_the_free_queued_issues_oldest_first(
+        self, queue: WorkQueue, client: JiraClient, records: MemoryRecordStore, api: FakeApi
+    ) -> None:
+        """The dispatcher reads this list against real stored items, so it runs here too.
+
+        The order comes from the Jira created timestamp, the only creation time an item
+        carries, and an issue without one sorts last. A held issue is not in the list.
+        """
+        api.pages = [
+            {
+                "issues": [
+                    an_issue("SOD-1"),
+                    an_issue("SOD-2", created="2026-12-08T11:00:00.000+0000"),
+                    an_issue("SOD-3", created="2026-12-08T09:00:00.000+0000"),
+                    an_issue("SOD-4"),
+                ],
+                "total": 4,
+            }
+        ]
+        queue.refresh()
+        other = WorkQueue(client=client, records=records, owner="worker-b")
+        assert other.claim("SOD-4") is not None
+        assert [item.key for item in queue.claimable()] == ["SOD-3", "SOD-2", "SOD-1"]
+        assert all(item.status is WorkItemStatus.QUEUED for item in queue.claimable())
+
 
 class TestTheLeaseClock:
     """A crashed worker must release its issue, and a long run must keep its claim."""
@@ -383,6 +408,24 @@ class TestTheLeaseClock:
             traveller.move_to(START + dt.timedelta(seconds=601))
             lapsed = queue.expired()
         assert [item.key for item in lapsed] == ["SOD-1"]
+
+    def test_a_worker_that_died_mid_cycle_leaves_a_running_item_to_recover(
+        self, queue: WorkQueue
+    ) -> None:
+        """A pod killed between two stages leaves ``running``, not ``leased``, behind.
+
+        The lease is the only sign it is gone, so the recovery list reads both statuses.
+        This is the state a worker Deployment removed mid cycle leaves, and the dispatcher
+        would otherwise never start that issue again.
+        """
+        with time_machine.travel(START, tick=False) as traveller:
+            queue.refresh()
+            queue.claim("SOD-1")
+            queue.set_status("SOD-1", WorkItemStatus.RUNNING)
+            assert queue.expired() == []
+            traveller.move_to(START + dt.timedelta(seconds=601))
+            lapsed = queue.expired()
+        assert [(item.key, item.status) for item in lapsed] == [("SOD-1", WorkItemStatus.RUNNING)]
 
 
 class TestLosingTheRace:

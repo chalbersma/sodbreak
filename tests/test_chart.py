@@ -46,13 +46,21 @@ ROOT = Path(__file__).resolve().parent.parent
 CHART = ROOT / "deploy" / "helm" / "sodbreak"
 
 #: Every values file in the chart, including the defaults. `make helm-lint` renders all three.
-VALUES_FILES = ("values.yaml", "values-local.yaml", "values-eks.yaml")
+VALUES_FILES = (
+    "values.yaml",
+    "values-local.yaml",
+    "values-local-cronjob.yaml",
+    "values-eks.yaml",
+)
 
 #: Every template the chart carries. A new file belongs here, so an untested template fails
 #: this list rather than passing unread.
 TEMPLATES = (
     "_helpers.tpl",
     "configmap.yaml",
+    "cronjob-dispatch.yaml",
+    "rbac-dispatch.yaml",
+    "networkpolicy-job.yaml",
     "secret.yaml",
     "deployment-web.yaml",
     "deployment-worker.yaml",
@@ -503,12 +511,12 @@ class TestTheActSandbox:
     def test_the_cloud_values_mount_no_socket(self, eks: dict[str, Any]) -> None:
         """A node in a shared cluster is not a laptop.
 
-        `worker.enabled: false` there makes the question moot, and the comment in that file
-        records that the Kubernetes sandbox is what reopens it.
+        The cloud values run the worker in cronjob mode, where each unit of work runs in its
+        own Job pod and the pod is the sandbox boundary, so no socket is ever mounted.
 
         :param eks: The parsed values-eks.yaml.
         """
-        assert eks["worker"]["enabled"] is False
+        assert eks["worker"]["mode"] == "cronjob"
         assert not (eks["worker"].get("dockerSocket") or {}).get("enabled")
 
     def test_the_local_values_mount_it(self, local: dict[str, Any]) -> None:
@@ -883,3 +891,85 @@ class TestBedrockIsOff:
     def test_the_install_forwards_the_opt_in_from_the_shell(self, makefile: str) -> None:
         """An operator who wants the chain sets one word in `.envrc`, and the install carries it."""
         assert "forward-config,SODBREAK_PROVIDERS__BEDROCK__CREDENTIALS" in makefile
+
+
+@pytest.fixture(scope="module")
+def local_cronjob() -> dict[str, Any]:
+    """Parse `values-local-cronjob.yaml`.
+
+    :returns: The local cronjob overlay.
+    """
+    return yaml.safe_load((CHART / "values-local-cronjob.yaml").read_text(encoding="utf-8"))
+
+
+class TestCronjobMode:
+    """`worker.mode: cronjob` swaps the poller for a dispatcher and one Job per unit."""
+
+    def test_the_default_mode_is_the_deployment(self, defaults: dict[str, Any]) -> None:
+        """An existing release changes nothing on upgrade."""
+        assert defaults["worker"]["mode"] == "deployment"
+
+    def test_each_worker_shape_renders_in_its_own_mode_alone(
+        self, templates: dict[str, str]
+    ) -> None:
+        assert 'eq .Values.worker.mode "deployment"' in templates["deployment-worker.yaml"]
+        for name in ("cronjob-dispatch.yaml", "rbac-dispatch.yaml", "networkpolicy-job.yaml"):
+            assert 'eq .Values.worker.mode "cronjob"' in templates[name], name
+
+    def test_the_cronjob_runs_the_dispatcher_one_at_a_time(self, templates: dict[str, str]) -> None:
+        text = templates["cronjob-dispatch.yaml"]
+        assert "kind: CronJob" in text
+        assert "concurrencyPolicy: Forbid" in text
+        # The image sets a CMD and no ENTRYPOINT, so the command has to name the binary.
+        assert "- sodbreak\n                - dispatch" in text
+        assert 'include "sodbreak.workerImage"' in text
+        assert "checksum/config:" in text
+
+    def test_the_role_grants_jobs_in_the_namespace_alone(self, templates: dict[str, str]) -> None:
+        text = templates["rbac-dispatch.yaml"]
+        assert "kind: Role\n" in text
+        assert "kind: ClusterRole" not in text
+        assert '"jobs"' in text
+        assert '"create"' in text
+        assert 'include "sodbreak.serviceAccountName"' in text
+
+    def test_the_configmap_hands_the_dispatcher_its_job_shape(
+        self, templates: dict[str, str]
+    ) -> None:
+        """The Job shape is JSON in the ConfigMap, so every deployment detail stays in values."""
+        text = templates["configmap.yaml"]
+        assert "SODBREAK_DISPATCH_JOB_TEMPLATE" in text
+        assert "toJson" in text
+        assert '"SODBREAK_ACT_SANDBOX" "local"' in text
+        assert "SODBREAK_DISPATCH_NAMESPACE" in text
+
+    def test_the_job_shape_names_no_socket(self, defaults: dict[str, Any]) -> None:
+        """The Job pod is the sandbox boundary, and it runs as the image's own user."""
+        job = defaults["dispatch"]["job"]
+        assert job["securityContext"]["runAsNonRoot"] is True
+        assert job["securityContext"]["runAsUser"] == 10001
+        assert "dockerSocket" not in job
+
+    def test_the_network_policy_is_off_by_default(self, defaults: dict[str, Any]) -> None:
+        """A cluster with no policy controller would accept it and enforce nothing."""
+        assert defaults["dispatch"]["networkPolicy"]["enabled"] is False
+
+    def test_the_local_overlay_turns_the_mode_on_and_the_socket_off(
+        self, local_cronjob: dict[str, Any]
+    ) -> None:
+        assert local_cronjob["worker"]["mode"] == "cronjob"
+        assert local_cronjob["worker"]["dockerSocket"]["enabled"] is False
+
+    def test_the_cloud_values_run_the_worker_as_jobs(self, eks: dict[str, Any]) -> None:
+        """The mode that needs no socket is the one a cluster can run."""
+        assert eks["worker"]["enabled"] is True
+        assert eks["worker"]["mode"] == "cronjob"
+
+    def test_make_installs_the_local_overlay(self, makefile: str) -> None:
+        assert "deploy-local-cronjob:" in makefile
+        assert "values-local-cronjob.yaml" in makefile
+        assert "$(EXTRA_VALUES)" in makefile
+
+    def test_the_deadline_outlives_the_lease(self, defaults: dict[str, Any]) -> None:
+        """A lease that outlived its pod would hold an issue nobody is working on."""
+        assert defaults["dispatch"]["jobDeadlineSeconds"] >= 3600

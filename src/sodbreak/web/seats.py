@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from sodbreak.config import BudgetSettings
 from sodbreak.llm.providers import missing_for_model, options_for, provider_for_model
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
@@ -22,7 +23,39 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
 
     from sodbreak.llm.providers import ProviderSpec
 
-__all__ = ["seat_rows"]
+__all__ = ["budget_rows", "seat_rows"]
+
+
+def budget_rows(platform: BudgetSettings, overrides: Mapping[str, object]) -> list[dict[str, Any]]:
+    """Resolve every budget ceiling to the value one project runs under, and say where it came from.
+
+    The page used to list the overrides alone, so a project with none read "every ceiling
+    reads the global table" and an owner had to open the configuration to learn what that
+    meant. This lists every field of ``[budget]`` with the value this project runs under,
+    the platform default it replaced when an owner set one, and the sentence the field's
+    description carries.
+
+    :param platform: The platform ``[budget]`` table.
+    :param overrides: The project's ``budget`` overlay, already validated on the way in.
+    :returns: One row per field, in declaration order. Each row carries ``field``,
+        ``value``, ``source`` of ``platform`` or ``project``, ``default``, which is the
+        platform value when the project replaced it and ``None`` otherwise, and
+        ``description``.
+    """
+    merged = BudgetSettings(**{**platform.model_dump(), **overrides})
+    rows: list[dict[str, Any]] = []
+    for name, info in BudgetSettings.model_fields.items():
+        overridden = name in overrides
+        rows.append(
+            {
+                "field": name,
+                "value": getattr(merged, name),
+                "source": "project" if overridden else "platform",
+                "default": getattr(platform, name) if overridden else None,
+                "description": info.description or "",
+            }
+        )
+    return rows
 
 
 def seat_rows(

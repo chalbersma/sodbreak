@@ -453,3 +453,26 @@ class TestAnotherProjectsScores:
         claimed = queue.claim(by="box-7")
         assert claimed is not None
         assert queue.finish(claimed, scored=1).claimed_by == "box-7"
+
+
+class TestClaimOne:
+    """An ephemeral worker takes the one score it was started for, through the same lease."""
+
+    def test_the_named_target_is_claimed(self, queue: ScoreRequestQueue) -> None:
+        queue.ask(TARGET)
+        queue.ask()
+        claimed = queue.claim_one(EVERY_TARGET, by="job-1")
+        assert claimed is not None
+        assert claimed.target_id == EVERY_TARGET
+        assert claimed.claimed_by == "job-1"
+        assert [ask.target_id for ask in queue.waiting()] == [TARGET]
+
+    def test_an_unknown_target_claims_nothing(self, queue: ScoreRequestQueue) -> None:
+        queue.ask(TARGET)
+        assert queue.claim_one("nope", by="job-1") is None
+        assert len(queue.waiting()) == 1
+
+    def test_a_second_claim_finds_nothing(self, queue: ScoreRequestQueue) -> None:
+        queue.ask(TARGET)
+        assert queue.claim_one(TARGET, by="job-1") is not None
+        assert queue.claim_one(TARGET, by="job-2") is None

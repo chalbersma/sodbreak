@@ -115,7 +115,7 @@ $ direnv allow
 A `gitleaks` pre-commit hook scans every staged change. A pasted credential fails the commit
 rather than reaching the history.
 
-These eight fields read from the environment only.
+These ten fields read from the environment only.
 
 | Field | Variable | Holds |
 | --- | --- | --- |
@@ -123,6 +123,8 @@ These eight fields read from the environment only.
 | `jira_token` | `SODBREAK_JIRA_TOKEN` | its API token |
 | `github_token` | `SODBREAK_GITHUB_TOKEN` | the GitHub token |
 | `bitbucket_token` | `SODBREAK_BITBUCKET_TOKEN` | the Bitbucket token |
+| `forge_deploy_key` | `SODBREAK_FORGE_DEPLOY_KEY` | an SSH private key for git alone. A project usually supplies it instead, see [forge access](projects.md#forge-access) |
+| `forge_known_hosts` | `SODBREAK_FORGE_KNOWN_HOSTS` | `known_hosts` lines for a self hosted forge |
 | `web_secret_key` | `SODBREAK_WEB_SECRET_KEY` | signs the session cookie and the CSRF token |
 | `oidc_client_secret` | `SODBREAK_OIDC_CLIENT_SECRET` | completes the login code exchange |
 | `api_token_key` | `SODBREAK_API_TOKEN_KEY` | signs the API tokens. Unset reuses the web secret key |
@@ -460,6 +462,9 @@ export SODBREAK_BITBUCKET_TOKEN=
 ```
 
 Put the value in `.envrc` and run `direnv allow`. Set the one that matches `forge.kind`.
+That token is the platform default. A project owner narrows it to one repository, with a
+repository scoped token or a deploy key, on the project settings page. See
+[forge access](projects.md#forge-access).
 `WorkspaceManager.from_settings` reads `bitbucket_token` when the kind is `bitbucket`, and
 `github_token` otherwise. The `worker` service in `compose.yaml` forwards both names, so a
 restart picks up a new value. The `web` service forwards neither, because the dashboard
@@ -830,6 +835,29 @@ No tool call limit appears here, because a model with no tools cannot run away t
 `summary_run_usd = 0.0` turns the model call off. The comment still goes out, with the commit
 subject in place of the paragraph. That matches `repair_run_usd`, and for the same reason.
 The feature degrades rather than stopping.
+
+## The dispatcher
+
+`[dispatch]` configures the CronJob shape of the worker, where every unit of work runs in its
+own Kubernetes Job. See [the dispatcher](dispatch.md). Nothing here is read in deployment
+mode.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `namespace` | `""` | Where the Jobs run. Empty reads the pod's own namespace. |
+| `max_jobs` | `4` | Jobs in flight across every project. |
+| `max_jobs_per_project` | `2` | Jobs in flight for one project, unless its record sets `max_jobs`. |
+| `job_deadline_seconds` | `7200` | `activeDeadlineSeconds` on every Job. Keep it above `jira.lease_seconds`. |
+| `keep_finished_seconds` | `3600` | `ttlSecondsAfterFinished` on every Job, and when the dispatcher reaps one. |
+| `schedule_seconds` | `300` | What the CronJob schedule means in seconds, for the dispatcher heartbeat. |
+| `job_template` | `""` | The Job pod shape as JSON. The Helm chart renders it. |
+| `scrub_environment` | `true` | An ephemeral worker drops the platform credentials from its environment. |
+
+The chart writes every one of these into the ConfigMap in cronjob mode, so a values file is
+where they change. `job_template` is a JSON object with `image`, `imagePullPolicy`,
+`serviceAccountName`, `envFrom`, `resources`, `securityContext`, `podSecurityContext`,
+`nodeSelector`, `tolerations`, `affinity`, and `varPath`, and the dispatcher fills the
+arguments, the labels, and the name.
 
 ## AWS endpoints
 

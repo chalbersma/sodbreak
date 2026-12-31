@@ -20,4 +20,5 @@ Submodules
    sodbreak.loop.rebase
    sodbreak.loop.rejections
    sodbreak.loop.scoring_requests
+   sodbreak.loop.spend
    sodbreak.loop.stages

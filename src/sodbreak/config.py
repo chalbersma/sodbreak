@@ -41,7 +41,7 @@ from pydantic_settings import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Collection, Iterator, Mapping
 
     from sodbreak.models.project import ProjectConfig
 
@@ -109,6 +109,8 @@ SECRET_FIELD_NAMES: frozenset[str] = frozenset(
         "jira_token",
         "github_token",
         "bitbucket_token",
+        "forge_deploy_key",
+        "forge_known_hosts",
         "web_secret_key",
         "oidc_client_secret",
         "api_token_key",
@@ -125,6 +127,20 @@ PROJECT_SECRET_FIELDS: dict[str, str] = {
     "JIRA_TOKEN": "jira_token",
     "GITHUB_TOKEN": "github_token",
     "BITBUCKET_TOKEN": "bitbucket_token",
+    "FORGE_DEPLOY_KEY": "forge_deploy_key",
+    "FORGE_KNOWN_HOSTS": "forge_known_hosts",
+}
+
+#: The project secret names that reach the repository, and what each one covers. The
+#: project settings page and the secrets table both read this, so the two say the same
+#: thing about a name.
+FORGE_SECRET_ROLES: dict[str, str] = {
+    "GITHUB_TOKEN": "git over HTTPS and the GitHub API",
+    "BITBUCKET_TOKEN": "git over HTTPS and the Bitbucket API",
+    "FORGE_DEPLOY_KEY": "git over SSH",
+    "FORGE_KNOWN_HOSTS": "the SSH host keys of a self hosted forge",
+    "JIRA_USER": "Jira",
+    "JIRA_TOKEN": "Jira",
 }
 
 
@@ -734,6 +750,60 @@ class BudgetSettings(BaseModel):
     council_run_usd: float = Field(default=2.0, gt=0.0)
 
 
+class DispatchSettings(BaseModel):
+    """The CronJob that starts one ephemeral worker Job per unit of outstanding work.
+
+    ``sodbreak dispatch`` runs once per schedule, lists what every enabled project has
+    waiting, and starts one Kubernetes Job per unit, each running ``sodbreak worker`` with
+    one unit flag and ``--ephemeral``. See :mod:`sodbreak.worker.dispatch`.
+
+    :attr:`job_template` is the Job's pod shape as JSON: the image, the service account,
+    the resources, the security context, and the ``envFrom`` that hands the ConfigMap and
+    the Secret to the container. The Helm chart renders it into the ConfigMap, so every
+    deployment detail stays in values rather than in Python. The dispatcher fills the
+    arguments, the labels, and the name.
+
+    :attr:`scrub_environment` makes an ephemeral worker drop the platform credentials from
+    its own process environment once its clients hold them, so an Act agent running in the
+    pod with the local sandbox inherits the sandbox secrets and nothing else.
+    """
+
+    namespace: str = Field(
+        default="", description="Where the Jobs run. Empty reads the pod's own namespace."
+    )
+    max_jobs: int = Field(default=4, ge=1, description="Jobs in flight across every project.")
+    max_jobs_per_project: int = Field(
+        default=2,
+        ge=1,
+        description="Jobs in flight for one project, unless the project record sets its own.",
+    )
+    job_deadline_seconds: int = Field(
+        default=7200,
+        ge=60,
+        description="activeDeadlineSeconds on every Job. Keep it above jira.lease_seconds.",
+    )
+    keep_finished_seconds: int = Field(
+        default=3600,
+        ge=0,
+        description="ttlSecondsAfterFinished on every Job, and when the dispatcher reaps one.",
+    )
+    schedule_seconds: int = Field(
+        default=300,
+        ge=60,
+        description=(
+            "How often the CronJob runs. The dispatcher heartbeat reads it as its interval."
+        ),
+    )
+    job_template: str = Field(
+        default="",
+        description="The Job pod shape as JSON. The chart renders it. Empty runs nothing.",
+    )
+    scrub_environment: bool = Field(
+        default=True,
+        description="An ephemeral worker drops the platform credentials from its environment.",
+    )
+
+
 class StorageSettings(BaseModel):
     """The DynamoDB table and the object store bucket.
 
@@ -1313,6 +1383,7 @@ class Settings(BaseSettings):
     forge: ForgeSettings = Field(default_factory=ForgeSettings)
     act: ActSettings = Field(default_factory=ActSettings)
     worker: WorkerSettings = Field(default_factory=WorkerSettings)
+    dispatch: DispatchSettings = Field(default_factory=DispatchSettings)
     budget: BudgetSettings = Field(default_factory=BudgetSettings)
     storage: StorageSettings = Field(default_factory=StorageSettings)
     web: WebSettings = Field(default_factory=WebSettings)
@@ -1331,6 +1402,12 @@ class Settings(BaseSettings):
     jira_token: SecretStr | None = None
     github_token: SecretStr | None = None
     bitbucket_token: SecretStr | None = None
+    # An SSH private key for git alone, PEM text. The forge API still needs a token, so a
+    # deploy key always pairs with one. A project usually supplies it as FORGE_DEPLOY_KEY.
+    forge_deploy_key: SecretStr | None = None
+    # known_hosts lines for a self hosted forge. github.com and bitbucket.org ship with
+    # the package, so a hosted forge needs none.
+    forge_known_hosts: SecretStr | None = None
     web_secret_key: SecretStr | None = None
     # The OIDC client secret, for the login code exchange.
     oidc_client_secret: SecretStr | None = None
@@ -1345,6 +1422,9 @@ class Settings(BaseSettings):
     # the container as an environment variable and every record the run writes is redacted
     # against it.
     _sandbox_env: dict[str, SecretStr] = PrivateAttr(default_factory=dict)
+    # Which kinds of run each sandbox secret reaches, by name. A name absent here reaches
+    # every run. See `sodbreak.models.project.SecretUse`.
+    _sandbox_uses: dict[str, frozenset[str]] = PrivateAttr(default_factory=dict)
 
     @classmethod
     def settings_customise_sources(
@@ -1434,28 +1514,45 @@ class Settings(BaseSettings):
                 return candidate.get_secret_value()
         return None
 
-    def sandbox_values(self) -> dict[str, str]:
+    def sandbox_values(self, use: str | None = None) -> dict[str, str]:
         """Reveal the secrets marked for the Act sandbox.
 
         Two callers read this, and nothing else should. :func:`sodbreak.act.harness
         .sandbox_capability` hands each value to the container as an environment variable,
         and :class:`sodbreak.act.redaction.Redactor` learns what to strip from every record.
 
+        :param use: The kind of run the sandbox is for, one of
+            :class:`~sodbreak.models.project.SecretUse`. A secret marked for other runs
+            alone is left out. ``None`` returns every sandbox secret, which is what the
+            redactor wants: it strips a value whichever run it could have reached.
         :returns: The values, by secret name. Empty for a process that runs no project.
         """
-        return {name: value.get_secret_value() for name, value in self._sandbox_env.items()}
+        return {
+            name: value.get_secret_value()
+            for name, value in self._sandbox_env.items()
+            if use is None or name not in self._sandbox_uses or use in self._sandbox_uses[name]
+        }
 
-    def with_sandbox(self, values: Mapping[str, str]) -> Settings:
+    def with_sandbox(
+        self, values: Mapping[str, str], uses: Mapping[str, Collection[str]] | None = None
+    ) -> Settings:
         """Return a copy of these settings that hands the given secrets to the sandbox.
 
         This is the one way the sandbox secrets are set. :meth:`for_project` calls it with
         what the project's owner marked, and a test calls it directly.
 
         :param values: The secrets, by name. An empty value is dropped.
+        :param uses: Which kinds of run each secret reaches, by name. A name absent here
+            reaches every run.
         :returns: A copy carrying the values. The original is unchanged.
         """
         copy = self.model_copy()
         copy._sandbox_env = {name: SecretStr(value) for name, value in values.items() if value}
+        copy._sandbox_uses = {
+            name: frozenset(str(use) for use in kinds)
+            for name, kinds in (uses or {}).items()
+            if name in copy._sandbox_env
+        }
         return copy
 
     def for_project(
@@ -1464,6 +1561,7 @@ class Settings(BaseSettings):
         secrets: Mapping[str, str] | None = None,
         *,
         sandbox: Mapping[str, str] | None = None,
+        sandbox_uses: Mapping[str, Collection[str]] | None = None,
     ) -> Settings:
         """Return a copy of these settings that describes one project.
 
@@ -1486,6 +1584,8 @@ class Settings(BaseSettings):
         :param secrets: The project's decrypted secrets, by name. ``None`` means none.
         :param sandbox: The subset of those the Act sandbox may see, by name. ``None`` means
             none, and a cycle then runs with no project value in its container.
+        :param sandbox_uses: Which kinds of run each sandbox secret reaches, by name. See
+            :meth:`with_sandbox`.
         :returns: A new settings object.
         """
         data = self.model_dump()
@@ -1497,7 +1597,7 @@ class Settings(BaseSettings):
         for name, field in PROJECT_SECRET_FIELDS.items():
             if secrets and secrets.get(name):
                 data[field] = SecretStr(secrets[name])
-        return Settings(**data).with_sandbox(sandbox or {})
+        return Settings(**data).with_sandbox(sandbox or {}, sandbox_uses)
 
 
 def default_config_paths() -> tuple[Path, ...]:

@@ -46,6 +46,7 @@ from sodbreak.cli.common import (
     settings_from_args,
 )
 from sodbreak.forges import ForgeError, GitError, WorkspaceManager, forge_for
+from sodbreak.forges.access import ForgeAccess
 from sodbreak.jira.client import JiraClient, JiraError
 from sodbreak.jira.feedback import FeedbackChannel
 from sodbreak.jira.queue import WorkQueue, worker_id
@@ -54,7 +55,8 @@ from sodbreak.projects.catalog import ProjectCatalog, ProjectError
 from sodbreak.storage import StorageError, blob_store, record_store
 from sodbreak.targets.loader import TargetFileError
 from sodbreak.targets.registry import load_registry
-from sodbreak.worker import ProjectWorker, Worker, WorkerStop
+from sodbreak.worker import ProjectWorker, UnitKind, Worker, WorkerStop, WorkUnit
+from sodbreak.worker.dispatch import scrub_environment
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.act.protocol import ActExecutor
@@ -142,6 +144,43 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         default=None,
         metavar="QUERY",
         help="Poll this JQL query instead of the one composed from jira.epic.",
+    )
+    unit = parser.add_argument_group(
+        "one unit",
+        "Run exactly one named unit of work and exit, which is what an ephemeral job does. "
+        "Each flag needs --project, and the unit is claimed through the normal lease, so two "
+        "jobs started for one unit leave one of them with nothing to do.",
+    )
+    unit.add_argument(
+        "--issue",
+        default=None,
+        metavar="KEY",
+        help="Claim and run this Jira issue, such as SOD-412.",
+    )
+    unit.add_argument(
+        "--ask",
+        default=None,
+        metavar="ID",
+        help="Claim and run this ask, by its id.",
+    )
+    unit.add_argument(
+        "--score",
+        default=None,
+        metavar="TARGET",
+        help="Claim and run this requested score, by its target id, or ALL for a sweep.",
+    )
+    unit.add_argument(
+        "--groom",
+        action="store_true",
+        help="Run the framework groom for the project once, filing what fails.",
+    )
+    unit.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help=(
+            "This process lives for one unit. On a clean exit it removes its own heartbeat, "
+            "so the dashboard reads the dispatcher rather than a stopped job."
+        ),
     )
     parser.add_argument(
         "--poll-seconds",
@@ -263,15 +302,30 @@ def run(args: argparse.Namespace) -> int:
         worker.poll_seconds = args.poll_seconds
 
     max_cycles = args.max_cycles if args.max_cycles is not None else settings.worker.max_cycles
+    unit = _unit(args)
     try:
-        report = asyncio.run(
-            worker.run(
-                max_cycles=max_cycles,
-                max_polls=args.max_polls,
-                stop_when_idle=args.once,
-                jql=args.jql,
+        if unit is not None:
+            # One unit, one project, one exit. The fleet built the member, so the project is
+            # the pinned one and the member carries its queues.
+            member = worker.members[args.project]
+            if args.ephemeral and settings.dispatch.scrub_environment:
+                # Every client holds its credential by now. The Act agent runs in this pod
+                # with the local sandbox, so what stays in the environment is what it reads.
+                removed = scrub_environment()
+                if removed:
+                    print(
+                        f"dropped {len(removed)} credentials from the environment", file=sys.stderr
+                    )
+            report = asyncio.run(member.run(unit=unit, ephemeral=args.ephemeral, jql=args.jql))
+        else:
+            report = asyncio.run(
+                worker.run(
+                    max_cycles=max_cycles,
+                    max_polls=args.max_polls,
+                    stop_when_idle=args.once,
+                    jql=args.jql,
+                )
             )
-        )
     except (ForgeError, GitError, JiraError) as exc:
         # The first poll reaches Jira, and a wrong credential or a wrong product guess fails
         # there rather than in the setup above. That is a configuration problem, so it prints
@@ -282,6 +336,35 @@ def run(args: argparse.Namespace) -> int:
     if report.failed:
         return EXIT_POLICY
     return EXIT_OK
+
+
+def _unit(args: argparse.Namespace) -> WorkUnit | None:
+    """Read the one unit the flags name, or ``None`` for the polling loop.
+
+    :param args: The parsed arguments.
+    :raises ProjectError: A unit flag is given with no ``--project``, or two unit flags
+        are given.
+    :returns: The unit, or ``None``.
+    """
+    named = [
+        (UnitKind.ISSUE, args.issue),
+        (UnitKind.ASK, args.ask),
+        (UnitKind.SCORE, args.score),
+        (UnitKind.GROOM, "groom" if args.groom else None),
+    ]
+    chosen = [(kind, value) for kind, value in named if value]
+    if not chosen:
+        if args.ephemeral:
+            raise ProjectError(
+                "--ephemeral goes with one unit flag: --issue, --ask, --score, or --groom"
+            )
+        return None
+    if len(chosen) > 1:
+        raise ProjectError("name one unit: --issue, --ask, --score, or --groom, not several")
+    if not args.project:
+        raise ProjectError("a unit flag needs --project, because the unit belongs to one project")
+    kind, value = chosen[0]
+    return WorkUnit(kind=kind, id=str(value))
 
 
 def _worker(
@@ -416,6 +499,12 @@ def _project_worker(
     :raises UnreachableRolesError: A configured role has no credential.
     :returns: The project worker.
     """
+    if not args.no_git:
+        # A deploy key beside an HTTPS URL, or on Bitbucket Cloud, fails at the first fetch
+        # or the first push with a message that reads like a bad key. Refuse it here with
+        # the sentence instead, so the fleet sets the project aside and the heartbeat says why.
+        held = {secret.name for secret in catalog.secrets(config).names()}
+        ForgeAccess.resolve(settings, held).require()
     client = JiraClient.from_settings(settings)
     registry = _registry(args, settings)
     return ProjectWorker.from_settings(

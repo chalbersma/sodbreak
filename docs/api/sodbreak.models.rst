@@ -18,6 +18,7 @@ Submodules
    sodbreak.models.plan
    sodbreak.models.project
    sodbreak.models.score
+   sodbreak.models.spend
    sodbreak.models.target
    sodbreak.models.usage
    sodbreak.models.work

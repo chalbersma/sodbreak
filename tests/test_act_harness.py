@@ -1885,3 +1885,48 @@ class TestTheAskInAnErrandPrompt:
     def test_no_ask_renders_no_heading(self) -> None:
         assert "## What the person asked" not in ops_prompt(self.item())
         assert "## What the person asked" not in planning_prompt(self.item(), files_issues=False)
+
+
+class TestTheSandboxUses:
+    """An ops tool's key marked for ops errands alone never enters an Act cycle's container."""
+
+    @pytest.fixture
+    def scoped(self, settings: Settings) -> Settings:
+        return settings.with_sandbox(
+            {
+                "DASHBOARD_KEY": "not-a-real-dashboard-key-1",
+                "SHARED_KEY": "not-a-real-shared-key-2",
+            },
+            {"DASHBOARD_KEY": ["ops"]},
+        )
+
+    def test_a_cycle_container_gets_the_shared_value_alone(
+        self, scoped: Settings, tmp_path: Path
+    ) -> None:
+        capability, _ = sandbox_capability(scoped, tmp_path, use="cycle")
+        args = list(capability.docker_args)
+        assert "SHARED_KEY=not-a-real-shared-key-2" in args
+        assert not any(arg.startswith("DASHBOARD_KEY=") for arg in args)
+
+    def test_an_ops_container_gets_both(self, scoped: Settings, tmp_path: Path) -> None:
+        capability, _ = sandbox_capability(scoped, tmp_path, use="ops")
+        args = list(capability.docker_args)
+        assert "DASHBOARD_KEY=not-a-real-dashboard-key-1" in args
+        assert "SHARED_KEY=not-a-real-shared-key-2" in args
+
+    def test_build_capabilities_defaults_to_a_cycle(self, scoped: Settings, tmp_path: Path) -> None:
+        from sodbreak.act.harness import build_capabilities
+
+        capabilities = build_capabilities(scoped, tmp_path)
+        containers = [c for c in capabilities if hasattr(c, "docker_args")]
+        assert containers
+        assert not any(a.startswith("DASHBOARD_KEY=") for a in containers[0].docker_args)
+
+    def test_the_redactor_still_knows_every_value(self, scoped: Settings) -> None:
+        """A value that could reach any container is stripped from every record."""
+        from sodbreak.act.redaction import Redactor
+
+        redactor = Redactor.from_settings(scoped)
+        text = redactor.text("not-a-real-dashboard-key-1 and not-a-real-shared-key-2")
+        assert "not-a-real-dashboard-key-1" not in text
+        assert "not-a-real-shared-key-2" not in text

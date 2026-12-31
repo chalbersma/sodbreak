@@ -13,6 +13,6 @@ loop runs with no network, no git, and no Jira.
 from __future__ import annotations
 
 from sodbreak.worker.fleet import Worker
-from sodbreak.worker.runner import ProjectWorker, WorkerReport, WorkerStop
+from sodbreak.worker.runner import ProjectWorker, UnitKind, WorkerReport, WorkerStop, WorkUnit
 
-__all__ = ["ProjectWorker", "Worker", "WorkerReport", "WorkerStop"]
+__all__ = ["ProjectWorker", "UnitKind", "WorkUnit", "Worker", "WorkerReport", "WorkerStop"]

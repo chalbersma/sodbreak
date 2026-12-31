@@ -65,6 +65,11 @@ SUBCOMMANDS: tuple[Subcommand, ...] = (
         help="Run one cycle of the loop, read one back, or report its verdicts as SARIF.",
     ),
     Subcommand(
+        name="dispatch",
+        module="dispatch_cmd",
+        help="Start one ephemeral worker Job per unit of outstanding work, once.",
+    ),
+    Subcommand(
         name="llm",
         module="llm_cmd",
         help="List the model backends sodbreak can reach, and check that a run can start.",

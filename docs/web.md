@@ -62,6 +62,12 @@ The badge is there because an empty queue and a dead worker look the same on eve
 page. A work item sitting at `queued` tells you nothing about whether anything will pick it
 up.
 
+In the chart's cronjob mode the heartbeat the badge trusts is the dispatcher's, written once
+per run with the schedule as its interval. A finished Job removes its own record and a dead
+one leaves a `stopped` row, so `down` means the dispatcher stopped running rather than that a
+Job ended. The platform settings page lists every heartbeat, which in that mode is the
+dispatcher and the Jobs in flight. See [the dispatcher](dispatch.md).
+
 The seven words mean seven different things.
 
 `running`
@@ -247,8 +253,9 @@ A requeue
 An ask
 : A run that stopped on a failed check or a token limit is not finished. The cycle page
   carries a form that tells the run what to do next, and the same form asks for a pull
-  request, a report, Jira issues, an ops errand, or a rebase. See the next section and
-  [asks](asks.md).
+  request, a report, Jira issues, an ops errand, or a rebase. The work page adds one more
+  door to the same write: a button that asks for the weekly Jira summary of one week to be
+  posted again. See the next section and [asks](asks.md).
 
 A rejection
 : A cycle delivered the wrong thing. The issue page and the cycle page carry a form that

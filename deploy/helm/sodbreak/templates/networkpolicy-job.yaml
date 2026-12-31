@@ -1,0 +1,45 @@
+{{/*
+What an ephemeral worker Job may reach. The Job pod is the Act sandbox boundary in cronjob
+mode, so the agent's shell runs in it and can open any socket the pod can. This policy
+narrows egress to the stores, DNS, and the destinations `dispatch.networkPolicy.egress`
+lists: the forge, Jira, and the model providers. It is off by default, because a cluster
+with no NetworkPolicy controller would accept the object and enforce nothing, and a policy
+that reads as protection and protects nothing is worse than none.
+
+The selector matches the labels every Job carries, which `sodbreak.worker.dispatch` sets.
+*/}}
+{{- if and .Values.worker.enabled (eq .Values.worker.mode "cronjob") .Values.dispatch.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "sodbreak.fullname" . }}-jobs
+  labels:
+    {{- include "sodbreak.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sodbreak
+      sodbreak.dev/role: unit
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if or .Values.dynamodbLocal.enabled .Values.seaweedfs.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "sodbreak.selectorLabels" . | nindent 14 }}
+    {{- end }}
+    {{- with .Values.dispatch.networkPolicy.egress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

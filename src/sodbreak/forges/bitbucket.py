@@ -220,6 +220,23 @@ class BitbucketForge:
         )
         return self._parse(payload)
 
+    async def repository(self) -> str:
+        """Read the repository, to prove the token reaches it.
+
+        :raises ForgeError: The token cannot see the repository, or it does not exist.
+        :returns: The repository's full name, as the forge spells it.
+        """
+        if self.cloud:
+            path = f"/2.0/repositories/{self.ref.slug()}"
+        else:
+            path = f"/rest/api/1.0/projects/{self.ref.org}/repos/{self.ref.repo}"
+        payload = await self.http.request("GET", path, what=f"reading repository {self.ref.slug()}")
+        if self.cloud:
+            return str(payload.get("full_name") or self.ref.slug())
+        project = payload.get("project") or {}
+        key = project.get("key") if isinstance(project, dict) else None
+        return f"{key or self.ref.org}/{payload.get('slug') or self.ref.repo}"
+
     async def comment(self, number: int, body: str) -> str:
         """Add one comment to a pull request.
 

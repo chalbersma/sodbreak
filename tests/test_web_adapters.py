@@ -48,6 +48,7 @@ from sodbreak.models.score import (
     Scorecard,
     TargetScore,
 )
+from sodbreak.models.spend import DailySpend
 from sodbreak.models.target import EvidenceSpec, Target
 from sodbreak.models.usage import Usage
 from sodbreak.models.work import (
@@ -172,6 +173,18 @@ INSTANCES: dict[type[BaseModel], BaseModel] = {
         note="the parser was rewritten for nothing",
         by="you@example.com",
         at=_NOW,
+    ),
+    DailySpend: DailySpend(
+        project_id="sodbreak",
+        day="2026-12-30",
+        usd=1.25,
+        input_tokens=120_000,
+        output_tokens=9_000,
+        cached_tokens=40_000,
+        requests=42,
+        seconds=612.5,
+        runs={"cycle": 2, "turn": 1},
+        updated_at=_NOW,
     ),
     Lease: Lease(owner="worker-1", acquired_at=_NOW, expires_at=_NOW + dt.timedelta(hours=1)),
     # A running item carries no resolution, so the fixture sets one here rather than in the

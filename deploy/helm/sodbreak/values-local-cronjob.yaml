@@ -1,0 +1,22 @@
+# The local cluster in cronjob mode. Lay this over values-local.yaml:
+#
+#   make deploy-local-cronjob
+#
+# The worker Deployment goes away and the dispatcher CronJob arrives. Each unit of work then
+# runs in its own ephemeral Job, with no docker socket, because the Job pod is the Act sandbox
+# boundary. The schedule is every two minutes here, so a filed issue is picked up quickly on a
+# laptop; a cloud install keeps the five minute default.
+#
+# `make image-load` still builds the sandbox image, and it is unused in this mode. The Job
+# runs the worker image, which carries git and ssh, and the Act agent runs in that pod.
+worker:
+  mode: cronjob
+  dockerSocket:
+    enabled: false
+
+dispatch:
+  schedule: "*/2 * * * *"
+  scheduleSeconds: 120
+  maxJobs: 2
+  maxJobsPerProject: 2
+  keepFinishedSeconds: 900

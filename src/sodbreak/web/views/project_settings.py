@@ -24,7 +24,10 @@ from flask import Blueprint, flash, redirect, render_template, url_for
 from pydantic import ValidationError
 from werkzeug.wrappers import Response
 
-from sodbreak.config import BudgetSettings
+from sodbreak.config import FORGE_SECRET_ROLES
+from sodbreak.forges.access import ForgeAccess, probe_api, probe_git, token_secret_name
+from sodbreak.forges.base import ForgeError, bitbucket_cloud
+from sodbreak.forges.workspace import GitError
 from sodbreak.llm.providers import resolve_providers
 from sodbreak.logging import get_logger
 from sodbreak.models.auth import Role
@@ -34,6 +37,11 @@ from sodbreak.projects.secrets import SecretStoreError
 from sodbreak.web.context import context
 from sodbreak.web.forms import (
     BudgetOverrideForm,
+    DeployKeyForm,
+    ForgeCheckForm,
+    ForgeTokenForm,
+    KnownHostsForm,
+    MaxJobsForm,
     MemberForm,
     ModelOverrideForm,
     ProjectForm,
@@ -46,8 +54,8 @@ from sodbreak.web.forms import (
     TargetOverrideForm,
 )
 from sodbreak.web.scope import scope
-from sodbreak.web.seats import seat_rows
-from sodbreak.web.security import actor, requires
+from sodbreak.web.seats import budget_rows, seat_rows
+from sodbreak.web.security import actor, requires, requires_admin
 
 if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
     from sodbreak.models.score import ProjectState
@@ -185,10 +193,24 @@ def index() -> str:
         override.target_id: override for override in ctx.catalog.target_overrides(config.id)
     }
     secrets = ctx.catalog.secrets(config)
+    names = {secret.name for secret in secrets.names()}
     return render_template(
         "project_settings/index.html",
         config=config,
         project_form=_project_form(config),
+        max_jobs_form=MaxJobsForm(data={"max_jobs": config.max_jobs}),
+        platform_max_jobs=ctx.settings.dispatch.max_jobs_per_project,
+        access=_access(config, names),
+        token_name=token_secret_name(config.forge.kind),
+        bitbucket_cloud=config.forge.kind == "bitbucket" and bitbucket_cloud(config.forge.base_url),
+        self_hosted=bool(config.forge.base_url)
+        and not (config.forge.kind == "bitbucket" and bitbucket_cloud(config.forge.base_url)),
+        held_secrets=names,
+        secret_roles=FORGE_SECRET_ROLES,
+        token_form=ForgeTokenForm(),
+        key_form=DeployKeyForm(),
+        hosts_form=KnownHostsForm(),
+        check_form=ForgeCheckForm(),
         members=sorted(config.acl.items()),
         member_form=MemberForm(),
         revoke_form=RevokeMemberForm(),
@@ -204,9 +226,7 @@ def index() -> str:
         ),
         model_form=ModelOverrideForm(),
         remove_form=RemoveKeyForm(),
-        budget=sorted(config.budget.items()),
-        budget_fields=sorted(BudgetSettings.model_fields),
-        global_budget=ctx.settings.budget,
+        budget_rows=budget_rows(ctx.settings.budget, config.budget),
         budget_form=BudgetOverrideForm(),
         secrets=secrets.names(),
         secrets_enabled=secrets.has_key(),
@@ -215,6 +235,53 @@ def index() -> str:
         queue=_queue_state(),
         pause_form=QueuePauseForm(back="settings"),
     )
+
+
+def _access(config: ProjectConfig, held: set[str]) -> ForgeAccess | None:
+    """Work out which credential reaches the repository, or ``None`` when that fails.
+
+    The derivation reads the secret store. A store that does not answer must not take the
+    whole settings page down with it, so the card says it could not tell rather than 500.
+
+    :param config: The project.
+    :param held: The secret names the project holds.
+    :returns: The picture, or ``None``.
+    """
+    try:
+        return ForgeAccess.resolve(context().catalog.settings_for(config), held)
+    except Exception:
+        LOGGER.warning("the settings page could not resolve the forge access", exc_info=True)
+        return None
+
+
+@bp.route("/max-jobs", methods=["POST"])
+@requires_admin
+def save_max_jobs() -> Response:
+    """Set or clear how many ephemeral worker Jobs this project may run at once.
+
+    An admin's write rather than an owner's, because a Job is cluster capacity every
+    project shares. An empty value clears the override. The dispatcher reads the record on
+    its next run, so nothing restarts.
+
+    :returns: A redirect back to the page.
+    """
+    form = MaxJobsForm()
+    if not form.validate_on_submit():
+        flash("the jobs cap has to be a whole number from 1 to 64, or empty.", "error")
+        return _back()
+    config = scope().project
+    try:
+        updated = context().catalog.update(
+            config.model_copy(update={"max_jobs": form.max_jobs.data}), by=actor()
+        )
+    except ProjectError as exc:
+        flash(_first_line(exc), "error")
+    else:
+        if updated.max_jobs is None:
+            flash(f"{updated.id} reads the platform jobs cap again.", "ok")
+        else:
+            flash(f"{updated.id} may run {updated.max_jobs} jobs at once.", "ok")
+    return _back()
 
 
 @bp.route("/project", methods=["POST"])
@@ -474,11 +541,156 @@ def save_secret() -> Response:
             kind=SecretKind(form.kind.data or "other"),
             expose_to_sandbox=bool(form.expose_to_sandbox.data),
             note=(form.note.data or "").strip(),
+            uses=form.uses(),
         )
     except (SecretStoreError, ValidationError, ValueError) as exc:
         flash(_first_line(exc), "error")
     else:
-        flash(f"{secret.name} is set. Nobody reads it back.", "ok")
+        if secret.expose_to_sandbox and not secret.uses:
+            flash(
+                f"{secret.name} is set and marked for the sandbox, but no run may read it. "
+                "Tick at least one kind of run, or clear the sandbox box.",
+                "error",
+            )
+        else:
+            flash(f"{secret.name} is set. Nobody reads it back.", "ok")
+    return _back()
+
+
+def _set_forge_secret(name: str, value: str, note: str) -> Response:
+    """Write one of the well known repository secrets.
+
+    The three forge forms fix the name on the server, so this is the one write they share.
+    A forge credential is host side, so it never reaches the sandbox.
+
+    :param name: ``GITHUB_TOKEN``, ``BITBUCKET_TOKEN``, ``FORGE_DEPLOY_KEY``, or
+        ``FORGE_KNOWN_HOSTS``.
+    :param value: The secret.
+    :param note: What the secrets table shows beside it.
+    :returns: A redirect back to the page.
+    """
+    store = context().catalog.secrets(scope().project)
+    try:
+        store.set(
+            name,
+            value,
+            by=actor(),
+            kind=SecretKind.CREDENTIAL,
+            expose_to_sandbox=False,
+            note=note,
+        )
+    except (SecretStoreError, ValidationError, ValueError) as exc:
+        flash(_first_line(exc), "error")
+    else:
+        flash(
+            f"{name} is set for this project. Press Check access to prove it reaches the "
+            "repository.",
+            "ok",
+        )
+    return _back()
+
+
+@bp.route("/forge/token", methods=["POST"])
+@requires(Role.OWNER)
+def save_forge_token() -> Response:
+    """Set the repository token for this project alone.
+
+    :returns: A redirect back to the page.
+    """
+    form = ForgeTokenForm()
+    if not form.validate_on_submit():
+        flash("paste the repository token.", "error")
+        return _back()
+    name = token_secret_name(scope().project.forge.kind)
+    return _set_forge_secret(name, form.value.data or "", "repository token, set on the page")
+
+
+@bp.route("/forge/key", methods=["POST"])
+@requires(Role.OWNER)
+def save_deploy_key() -> Response:
+    """Set the SSH deploy key for this project alone.
+
+    :returns: A redirect back to the page.
+    """
+    form = DeployKeyForm()
+    if not form.validate_on_submit():
+        flash("paste the private key.", "error")
+        return _back()
+    config = scope().project
+    if config.forge.kind == "bitbucket" and bitbucket_cloud(config.forge.base_url):
+        flash(
+            "Bitbucket Cloud access keys cannot push, so a deploy key cannot carry a cycle. "
+            "Set a repository access token instead.",
+            "error",
+        )
+        return _back()
+    return _set_forge_secret(
+        "FORGE_DEPLOY_KEY", form.value.data or "", "deploy key, set on the page"
+    )
+
+
+@bp.route("/forge/hosts", methods=["POST"])
+@requires(Role.OWNER)
+def save_known_hosts() -> Response:
+    """Set the SSH host keys of a self hosted forge for this project alone.
+
+    :returns: A redirect back to the page.
+    """
+    form = KnownHostsForm()
+    if not form.validate_on_submit():
+        flash("paste the known_hosts lines.", "error")
+        return _back()
+    return _set_forge_secret(
+        "FORGE_KNOWN_HOSTS", form.value.data or "", "ssh host keys, set on the page"
+    )
+
+
+@bp.route("/forge/check", methods=["POST"])
+@requires(Role.ACTOR)
+def check_forge() -> Response:
+    """Prove the project's credentials reach the repository, and say what each one saw.
+
+    Two probes, two sentences. git asks the remote for the default branch with the
+    project's git credential. The forge API reads the repository with the project's token.
+    A credential that cannot work at all is refused before either probe runs, with the
+    sentence :class:`~sodbreak.forges.access.ForgeAccess` carries.
+
+    :returns: A redirect back to the page.
+    """
+    form = ForgeCheckForm()
+    if not form.validate_on_submit():
+        flash("that form is stale. Reload the page and try again.", "error")
+        return _back()
+    ctx = context()
+    config = scope().project
+    settings = ctx.catalog.settings_for(config)
+    held = {secret.name for secret in ctx.catalog.secrets(config).names()}
+    access = ForgeAccess.resolve(settings, held)
+    for warning in access.warnings:
+        flash(warning, "error")
+    if access.warnings:
+        return _back()
+    try:
+        sha = probe_git(settings)
+    except (ForgeError, GitError) as exc:
+        flash(f"git could not reach {access.clone_url}: {_first_line(exc)}", "error")
+    else:
+        flash(
+            f"git reached {access.clone_url} with the {access.git_credential}. "
+            f"{config.forge.default_branch} is at {sha[:12]}.",
+            "ok",
+        )
+    if access.transport == "local":
+        return _back()
+    try:
+        name = probe_api(settings)
+    except ForgeError as exc:
+        flash(
+            f"the {config.forge.kind} API refused the {access.api_credential}: {_first_line(exc)}",
+            "error",
+        )
+    else:
+        flash(f"the {config.forge.kind} API reached {name} with the {access.api_credential}.", "ok")
     return _back()
 
 

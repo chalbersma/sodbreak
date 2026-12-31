@@ -68,15 +68,17 @@ from sodbreak.storage.keys import (
     WORKER_PARTITION,
     continuation_key,
     cycle_key,
+    worker_key,
     worker_prefix,
 )
 from sodbreak.storage.memory import MemoryRecordStore
 from sodbreak.targets.registry import TargetRegistry
-from sodbreak.worker import ProjectWorker, WorkerReport, WorkerStop
+from sodbreak.worker import ProjectWorker, UnitKind, WorkerReport, WorkerStop, WorkUnit
 from sodbreak.worker import runner as runner_module
 from sodbreak.worker.runner import (
     MAX_PULSE_SECONDS,
     MIN_HEARTBEAT_SECONDS,
+    PollKind,
     heartbeat_interval,
     pulse_interval,
 )
@@ -420,6 +422,26 @@ class FakeQueue:
         self.jqls: list[str | None] = []
         self.held: dict[str, WorkItem] = {}
         self.errands: list[tuple[str, str, list[str]]] = []
+        self.refreshes: list[str | None] = []
+        self.claims: list[str] = []
+
+    def refresh(self, jql: str | None = None) -> list[WorkItem]:
+        """Record a refresh, and change nothing.
+
+        :param jql: The query the worker passed.
+        :returns: The held items.
+        """
+        self.refreshes.append(jql)
+        return list(self.held.values())
+
+    def claim(self, issue_key: str) -> WorkItem | None:
+        """Take one held item by key, the way a pinned run does.
+
+        :param issue_key: The Jira issue key.
+        :returns: The item, or None when nothing is held under that key.
+        """
+        self.claims.append(issue_key)
+        return self.held.get(issue_key)
 
     def stored(self, issue_key: str) -> tuple[WorkItem, int] | None:
         """Read one item the store already holds, with no Jira call.
@@ -2805,3 +2827,268 @@ class TestTheSummaryRows:
         long = "x" * 200
         assert len(runner_module._headline(long)) == runner_module.HEADLINE_CHARS
         assert runner_module._headline(long).endswith("…")
+
+
+class TestTheSummaryAsk:
+    """A person asks for one week's Jira comment again, and the worker posts it from the store."""
+
+    @staticmethod
+    def build() -> tuple[FakeQueue, FakeEngine, SummaryChannel, MemoryRecordStore]:
+        records = MemoryRecordStore()
+        engine = FakeEngine(records=records, cycles={"cy-1": make_cycle()})
+        return FakeQueue(), engine, SummaryChannel(records=records), records
+
+    @staticmethod
+    def ask(records: MemoryRecordStore, message: str) -> Continuation:
+        from sodbreak.models.cycle import AskKind
+
+        pk, sk = cycle_key("cy-1")
+        records.put(Record(pk=pk, sk=sk, kind=RecordKind.CYCLE, data={}))
+        return ContinuationQueue(records=records).ask("cy-1", message, kind=AskKind.SUMMARY)
+
+    @staticmethod
+    def stored(records: MemoryRecordStore) -> Continuation:
+        return ContinuationQueue(records=records).for_cycle("cy-1")[0]
+
+    @staticmethod
+    def put_week(channel: SummaryChannel, week: str) -> None:
+        from sodbreak.models.work import CycleNote, IssueSummary
+
+        note = CycleNote(cycle_id="cy-0", finished_at=dt.datetime.now(tz=dt.UTC), headline="x")
+        channel.records.put(
+            channel._record(IssueSummary(issue_key="SOD-1", week=week, notes=[note]))
+        )
+
+    async def test_a_stored_week_is_posted_and_the_ask_says_so(self) -> None:
+        queue, engine, channel, records = self.build()
+        self.put_week(channel, "2026-W52")
+        await make_worker(queue, engine, summary=channel).run_turn(self.ask(records, "2026-W52"))
+        found = self.stored(records)
+        assert found.status is ContinuationStatus.DONE
+        assert found.result_text.startswith("posted week 2026-W52 with 1 row")
+        assert found.result_text.endswith("no comment, no Jira")
+
+    async def test_an_unshaped_message_means_the_current_week(self) -> None:
+        from sodbreak.jira.summary import week_of
+
+        queue, engine, channel, records = self.build()
+        week = week_of(dt.datetime.now(tz=dt.UTC), channel.timezone)
+        self.put_week(channel, week)
+        await make_worker(queue, engine, summary=channel).run_turn(self.ask(records, "now please"))
+        assert self.stored(records).result_text.startswith(f"posted week {week}")
+
+    async def test_a_week_with_no_rows_fails_with_the_reason(self) -> None:
+        queue, engine, channel, records = self.build()
+        await make_worker(queue, engine, summary=channel).run_turn(self.ask(records, "2030-W01"))
+        found = self.stored(records)
+        assert found.status is ContinuationStatus.FAILED
+        assert found.error is not None
+        assert "no rows for SOD-1 in 2030-W01" in found.error
+
+    async def test_no_summary_row_is_written_about_the_ask_itself(self) -> None:
+        queue, engine, channel, records = self.build()
+        self.put_week(channel, "2026-W52")
+        await make_worker(queue, engine, summary=channel).run_turn(self.ask(records, "2026-W52"))
+        notes = [note for week in channel.weeks("SOD-1") for note in week.notes]
+        assert [note.cycle_id for note in notes] == ["cy-0"]
+
+    async def test_a_worker_with_no_channel_refuses(self) -> None:
+        queue, engine, _channel, records = self.build()
+        await make_worker(queue, engine, summary=None).run_turn(self.ask(records, "2026-W52"))
+        found = self.stored(records)
+        assert found.status is ContinuationStatus.FAILED
+        assert "writes no weekly summary" in (found.error or "")
+
+    async def test_a_channel_that_raises_fails_the_ask_alone(self) -> None:
+        class Refusing(SummaryChannel):
+            def republish(self, issue_key: str, week: str) -> Any:
+                raise RuntimeError("jira refused")
+
+        queue, engine, _channel, records = self.build()
+        channel = Refusing(records=records)
+        await make_worker(queue, engine, summary=channel).run_turn(self.ask(records, "2026-W52"))
+        assert "RuntimeError: jira refused" in (self.stored(records).error or "")
+
+
+class TestTheSpendLedgerHooks:
+    """Every finished run lands on the project's day, and a dry run lands nowhere."""
+
+    @staticmethod
+    def ledger(records: MemoryRecordStore) -> Any:
+        from sodbreak.loop.spend import SpendLedger
+
+        return SpendLedger(records, "SOD")
+
+    async def test_a_cycle_lands_as_one_cycle_run(self) -> None:
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        engine = FakeEngine([make_result()])
+        ledger = self.ledger(records)
+        await make_worker(queue, engine, spend=ledger).run_item(make_item())
+        days = ledger.days()
+        assert len(days) == 1
+        assert days[0].runs == {"cycle": 1}
+
+    async def test_a_turn_lands_as_one_turn_run(self) -> None:
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        engine = FakeEngine(records=records, cycles={"cy-1": make_cycle()}, turns=[make_turn()])
+        ledger = self.ledger(records)
+        await make_worker(queue, engine, spend=ledger).run_turn(ask_turn(records))
+        assert [day.runs for day in ledger.days()] == [{"turn": 1}]
+
+    async def test_a_dry_run_lands_nowhere(self) -> None:
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        engine = FakeEngine([make_result()])
+        ledger = self.ledger(records)
+        await make_worker(queue, engine, spend=ledger, dry_run=True).run_item(make_item())
+        assert ledger.days() == []
+
+    async def test_a_ledger_that_raises_does_not_fail_the_run(self) -> None:
+        class Refusing:
+            def add(self, usage: Any, *, kind: str, at: Any = None) -> Any:
+                raise RuntimeError("ledger down")
+
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        engine = FakeEngine([make_result()])
+        result = await make_worker(queue, engine, spend=Refusing()).run_item(make_item())
+        assert result is not None
+
+
+class TestRunUnit:
+    """An ephemeral worker claims and runs exactly the unit it was started for."""
+
+    @staticmethod
+    def unit(kind: str, value: str) -> Any:
+        from sodbreak.worker.runner import UnitKind, WorkUnit
+
+        return WorkUnit(kind=UnitKind(kind), id=value)
+
+    async def test_a_held_issue_is_claimed_and_run(self) -> None:
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        queue.held["SOD-1"] = make_item()
+        engine = FakeEngine([make_result()])
+        report = WorkerReport()
+        outcome = await make_worker(queue, engine).run_unit(report, self.unit("issue", "SOD-1"))
+        assert outcome.kind is PollKind.ITEM
+        assert queue.claims == ["SOD-1"]
+        assert queue.refreshes == []
+        assert len(report.cycles) == 1
+
+    async def test_an_unseen_issue_is_fetched_first(self) -> None:
+        """The dispatcher may start a Job a second before the record lands."""
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        engine = FakeEngine([make_result()])
+        report = WorkerReport()
+        outcome = await make_worker(queue, engine).run_unit(
+            report, self.unit("issue", "SOD-9"), jql="key = SOD-9"
+        )
+        assert queue.refreshes == ["key = SOD-9"]
+        assert outcome.kind is PollKind.IDLE
+
+    async def test_a_lost_claim_is_nothing_to_do(self) -> None:
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        engine = FakeEngine([make_result()])
+        worker = make_worker(queue, engine, pulse_seconds=30.0)
+        report = await worker.run(unit=self.unit("issue", "SOD-1"))
+        assert report.stop is WorkerStop.NOTHING_TO_DO
+        assert report.cycles == []
+        found = records.get(*worker_key("box-123"))
+        assert found is not None
+        assert found.data["note"] == "nothing_to_do"
+
+    async def test_a_run_unit_reports_unit(self) -> None:
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        queue.held["SOD-1"] = make_item()
+        engine = FakeEngine([make_result()])
+        report = await make_worker(queue, engine).run(unit=self.unit("issue", "SOD-1"))
+        assert report.stop is WorkerStop.UNIT
+        assert report.polls == 1
+
+    async def test_a_paused_queue_runs_nothing(self) -> None:
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        queue.held["SOD-1"] = make_item()
+        engine = FakeEngine([make_result()], paused=True)
+        report = await make_worker(queue, engine).run(unit=self.unit("issue", "SOD-1"))
+        assert report.stop is WorkerStop.PAUSED
+        assert queue.claims == []
+
+    async def test_an_ask_unit_claims_that_ask_alone(self) -> None:
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        engine = FakeEngine(records=records, cycles={"cy-1": make_cycle()}, turns=[make_turn()])
+        pk, sk = cycle_key("cy-1")
+        records.put(Record(pk=pk, sk=sk, kind=RecordKind.CYCLE, data={}))
+        asks = ContinuationQueue(records=records)
+        first = asks.ask("cy-1", "first")
+        report = WorkerReport()
+        outcome = await make_worker(queue, engine).run_unit(report, self.unit("ask", first.id))
+        assert outcome.kind is PollKind.TURN
+        assert len(report.turns) == 1
+        assert asks.for_cycle("cy-1")[0].status is ContinuationStatus.DONE
+
+    async def test_an_unknown_ask_is_idle(self) -> None:
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        engine = FakeEngine(records=records, cycles={"cy-1": make_cycle()})
+        report = WorkerReport()
+        outcome = await make_worker(queue, engine).run_unit(report, self.unit("ask", "c-nope"))
+        assert outcome.kind is PollKind.IDLE
+
+    async def test_a_groom_unit_grooms(self) -> None:
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        engine = FakeEngine(records=records)
+        report = WorkerReport()
+        outcome = await make_worker(queue, engine).run_unit(report, self.unit("groom", "groom"))
+        assert outcome.kind is PollKind.GROOM
+
+
+class TestTheEphemeralHeartbeat:
+    """A finished Job leaves no heartbeat behind, and a dead one leaves its note."""
+
+    async def test_a_clean_exit_removes_the_record(self) -> None:
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        queue.held["SOD-1"] = make_item()
+        engine = FakeEngine([make_result()])
+        worker = make_worker(queue, engine, pulse_seconds=30.0)
+        await worker.run(unit=WorkUnit(kind=UnitKind.ISSUE, id="SOD-1"), ephemeral=True)
+        assert records.get(*worker_key("box-123")) is None
+
+    async def test_a_plain_run_keeps_a_stopped_record(self) -> None:
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        queue.held["SOD-1"] = make_item()
+        engine = FakeEngine([make_result()])
+        worker = make_worker(queue, engine, pulse_seconds=30.0)
+        await worker.run(unit=WorkUnit(kind=UnitKind.ISSUE, id="SOD-1"))
+        found = records.get(*worker_key("box-123"))
+        assert found is not None
+        assert found.data["state"] == "stopped"
+        assert found.data["note"] == "unit"
+
+    async def test_a_death_keeps_the_record_even_when_ephemeral(self) -> None:
+        records = MemoryRecordStore()
+        queue = FakeQueue(records=records)
+        queue.held["SOD-1"] = make_item()
+
+        class Dying(FakeQueue):
+            def claim(self, issue_key: str) -> WorkItem | None:
+                raise RuntimeError("the disk is gone")
+
+        queue = Dying(records=records)
+        engine = FakeEngine([make_result()])
+        worker = make_worker(queue, engine, pulse_seconds=30.0)
+        with pytest.raises(RuntimeError):
+            await worker.run(unit=WorkUnit(kind=UnitKind.ISSUE, id="SOD-1"), ephemeral=True)
+        found = records.get(*worker_key("box-123"))
+        assert found is not None
+        assert "the disk is gone" in found.data["note"]

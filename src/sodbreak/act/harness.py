@@ -766,7 +766,7 @@ def repair_prompt(
 
 
 def sandbox_capability(
-    settings: Settings, root: Path, *, read_only: bool = False
+    settings: Settings, root: Path, *, read_only: bool = False, use: str | None = None
 ) -> tuple[Any, str]:
     """Build the workspace capability, and say which path the tools see.
 
@@ -812,16 +812,22 @@ def sandbox_capability(
     variable at all, because the agent then runs in this process's own environment and
     nothing here should widen that.
 
+    A secret also names the kinds of run it reaches, so an ops tool's key marked for ops
+    errands alone never enters an Act cycle's container. ``use`` says which kind this
+    container is for, and :meth:`~sodbreak.config.Settings.sandbox_values` filters on it.
+
     :param settings: The resolved settings.
     :param root: The working tree on the host.
     :param read_only: Mount the working tree read only. See above.
+    :param use: The kind of run, one of :class:`~sodbreak.models.project.SecretUse`.
+        ``None`` hands over every sandbox secret.
     :raises SandboxUnavailableError: The Kubernetes extra is not installed.
     :returns: The capability, and the path the tools work against.
     """
     from pydantic_ai.capabilities import LocalWorkspace
 
     act = settings.act
-    exposed = settings.sandbox_values()
+    exposed = settings.sandbox_values(use)
     if act.sandbox is Sandbox.LOCAL:
         LOGGER.warning(
             "act.sandbox is local, so the agent runs with no isolation. Use docker or "
@@ -1013,6 +1019,7 @@ def build_capabilities(
     run_id: str = "",
     checks: RepoChecks | None = None,
     read_only: bool = False,
+    use: str = "cycle",
 ) -> list[Any]:
     """Compose the capability list one Act run carries.
 
@@ -1058,7 +1065,7 @@ def build_capabilities(
     from pydantic_ai_harness.require_verification import RequireVerification
 
     act = settings.act
-    workspace, work_dir = sandbox_capability(settings, root, read_only=read_only)
+    workspace, work_dir = sandbox_capability(settings, root, read_only=read_only, use=use)
     found = RepoChecks() if checks is None else checks
     capabilities: list[Any] = [
         workspace,

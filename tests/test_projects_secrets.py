@@ -153,3 +153,36 @@ class TestRotation:
         SecretStore(records=records, project_id="beta", key=key).set("X", "b", by="a@b.c")
         assert SecretStore(records=records, project_id="alpha", key=key).reveal("X") == "a"
         assert SecretStore(records=records, project_id="beta", key=key).reveal("X") == "b"
+
+
+class TestTheRunKinds:
+    """A secret says which runs reach it, and an older record reaches every run."""
+
+    def test_the_default_is_every_kind(self, store: SecretStore) -> None:
+        from sodbreak.models.project import SecretUse
+
+        secret = store.set("A_KEY", VALUE, by="a@b.c", expose_to_sandbox=True)
+        assert secret.uses == list(SecretUse)
+        assert secret.reaches("cycle") and secret.reaches("ops") and secret.reaches("planning")
+
+    def test_a_named_kind_is_stored_sorted_and_deduplicated(self, store: SecretStore) -> None:
+        from sodbreak.models.project import SecretUse
+
+        secret = store.set(
+            "A_KEY", VALUE, by="a@b.c", expose_to_sandbox=True, uses=["ops", "ops", "cycle"]
+        )
+        assert secret.uses == [SecretUse.CYCLE, SecretUse.OPS]
+        assert secret.reaches("ops")
+        assert not secret.reaches("planning")
+
+    def test_a_host_secret_reaches_no_sandbox(self, store: SecretStore) -> None:
+        secret = store.set("JIRA_TOKEN", VALUE, by="a@b.c", uses=["ops"])
+        assert not secret.reaches("ops")
+
+    def test_a_record_with_no_uses_reads_as_every_run(self, store: SecretStore) -> None:
+        from sodbreak.models.project import ProjectSecret
+
+        older = ProjectSecret(
+            project_id="p", name="OLD", ciphertext="x", expose_to_sandbox=True, uses=[]
+        )
+        assert older.reaches("cycle") and older.reaches("ops")

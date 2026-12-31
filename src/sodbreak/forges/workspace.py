@@ -57,6 +57,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -67,10 +69,12 @@ from pydantic import BaseModel, Field, SecretStr
 
 from sodbreak.forges.base import (
     TOKEN_VARIABLES,
+    ForgeAuthError,
     ForgeError,
     RepoRef,
     bitbucket_cloud,
     guard_branch,
+    shipped_known_hosts,
     token_value,
 )
 
@@ -82,10 +86,12 @@ if TYPE_CHECKING:  # pragma: no cover - import only for the type checker
 __all__ = [
     "CLONE_HOSTS",
     "DATA_CENTER_GIT_PREFIX",
+    "DATA_CENTER_SSH_PORT",
     "DEFAULT_GIT_USERNAME",
     "GITHUB_API_PREFIX",
     "GIT_USERNAMES",
     "SCRATCH_DIR",
+    "SSH_HOSTS",
     "TOKEN_ENV",
     "Commit",
     "GitError",
@@ -95,6 +101,8 @@ __all__ = [
     "credential_helper",
     "repo_url_for",
     "run_git",
+    "ssh_command",
+    "uses_ssh",
 ]
 
 LOGGER = logging.getLogger(__name__)
@@ -132,6 +140,56 @@ DATA_CENTER_GIT_PREFIX = "/scm"
 #: correct ``forge.base_url`` carries the path, and a clone URL must drop it again.
 #: :func:`repo_url_for` strips it for the ``github`` kind alone.
 GITHUB_API_PREFIX = "/api/v3"
+
+#: Where each hosted forge serves git over SSH, as the host part of ``git@<host>:``.
+SSH_HOSTS = {"github": "github.com", "bitbucket": "bitbucket.org"}
+
+#: The port Bitbucket Data Center serves git over SSH on. The HTTPS site and the SSH
+#: service are two listeners, and the clone URL has to carry the second one.
+DATA_CENTER_SSH_PORT = 7999
+
+#: An ``scp`` style git URL, such as ``git@github.com:acme/widgets.git``. The ``ssh://``
+#: form is matched separately.
+_SCP_URL = re.compile(r"^[\w.-]+@[\w.-]+:")
+
+
+def uses_ssh(url: str) -> bool:
+    """Report whether git would reach a URL over SSH.
+
+    :param url: What git clones.
+    :returns: True for ``ssh://`` and for the ``user@host:path`` form.
+    """
+    return url.startswith("ssh://") or bool(_SCP_URL.match(url))
+
+
+def ssh_command(key: Path, known_hosts: Path) -> str:
+    """Build the ``GIT_SSH_COMMAND`` that uses one deploy key and nothing else.
+
+    ``IdentitiesOnly`` keeps the host's own keys and agent out of it, so the worker
+    authenticates as the deploy key or not at all. ``StrictHostKeyChecking=yes`` with a
+    private ``known_hosts`` file means an unknown host fails rather than being learned.
+    ``BatchMode`` stops ssh from ever waiting on a prompt, which is the SSH twin of
+    ``GIT_TERMINAL_PROMPT=0``.
+
+    :param key: The private key file.
+    :param known_hosts: The ``known_hosts`` file.
+    :returns: The command, shell quoted.
+    """
+    return " ".join(
+        [
+            "ssh",
+            "-i",
+            shlex.quote(str(key)),
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            f"UserKnownHostsFile={shlex.quote(str(known_hosts))}",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "BatchMode=yes",
+        ]
+    )
 
 
 def credential_helper(username: str) -> str:
@@ -283,7 +341,7 @@ class Workspace:
     name: str
 
 
-def repo_url_for(ref: RepoRef, configured: str = "") -> str:
+def repo_url_for(ref: RepoRef, configured: str = "", *, ssh: bool = False) -> str:
     """Return the URL git should clone.
 
     Four shapes exist, and ``forge.base_url`` picks between them. That value is the API
@@ -305,9 +363,16 @@ def repo_url_for(ref: RepoRef, configured: str = "") -> str:
     reach this URL at all. GitHub Enterprise Server serves its API under ``/api/v3`` and
     its git at the root, so a correct base URL carries a path that a clone URL must drop.
 
+    With ``ssh`` the same four shapes come out over SSH instead, which is what a deploy key
+    needs: ``git@github.com:<org>/<repo>.git``, ``git@bitbucket.org:<org>/<repo>.git``,
+    ``git@<host>:<org>/<repo>.git`` for GitHub Enterprise, and
+    ``ssh://git@<host>:7999/<project>/<repo>.git`` for Bitbucket Data Center, whose SSH
+    service listens on its own port.
+
     :param ref: The repository.
     :param configured: ``forge.repo_url``. A value here wins, so a test can point at a
         scratch repository on disk and reach no network.
+    :param ssh: Build the SSH form. A configured value still wins.
     :raises GitError: Nothing is configured and the kind has no hosted default.
     :returns: A URL or a local path that git accepts.
     """
@@ -320,11 +385,29 @@ def repo_url_for(ref: RepoRef, configured: str = "") -> str:
     self_hosted = bool(ref.base_url) and not (
         ref.kind == "bitbucket" and bitbucket_cloud(ref.base_url)
     )
+    if ssh:
+        return _ssh_url(ref, self_hosted=self_hosted)
     host = ref.base_url.rstrip("/") if self_hosted else CLONE_HOSTS[ref.kind]
     if ref.kind == "github":
         host = host.removesuffix(GITHUB_API_PREFIX)
     prefix = DATA_CENTER_GIT_PREFIX if ref.kind == "bitbucket" and self_hosted else ""
     return f"{host}{prefix}/{ref.org}/{ref.repo}.git"
+
+
+def _ssh_url(ref: RepoRef, *, self_hosted: bool) -> str:
+    """Build the SSH clone URL for one repository.
+
+    :param ref: The repository.
+    :param self_hosted: Whether ``base_url`` names a host of its own.
+    :returns: The URL.
+    """
+    if not self_hosted:
+        return f"git@{SSH_HOSTS[ref.kind]}:{ref.org}/{ref.repo}.git"
+    host = ref.base_url.rstrip("/").removesuffix(GITHUB_API_PREFIX)
+    host = re.sub(r"^https?://", "", host).split("/", 1)[0]
+    if ref.kind == "bitbucket":
+        return f"ssh://git@{host}:{DATA_CENTER_SSH_PORT}/{ref.org}/{ref.repo}.git"
+    return f"git@{host}:{ref.org}/{ref.repo}.git"
 
 
 def commit_message(
@@ -385,6 +468,21 @@ def commit_message(
     return "\n\n".join(blocks)
 
 
+def _write_private(path: Path, text: str) -> None:
+    """Write a file nobody else can read, replacing what was there.
+
+    :param path: The file.
+    :param text: Its content.
+    """
+    if path.exists() and path.read_text(encoding="utf-8") == text:
+        path.chmod(0o600)
+        return
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    path.chmod(0o600)
+
+
 def run_git(
     arguments: Sequence[str],
     *,
@@ -437,6 +535,12 @@ class WorkspaceManager:
     :ivar committer_name: Who the commits name as the author.
     :ivar committer_email: The address the commits carry. The identity passes through ``git
         -c``, so no global or repository git configuration changes.
+    :ivar deploy_key: An SSH private key for git alone. It authenticates an SSH
+        ``repo_url`` and nothing else. The forge API keeps using :attr:`token`.
+    :ivar known_hosts: The ``known_hosts`` lines ssh verifies the forge against. The
+        package ships the hosted forges, and a project adds a self hosted one.
+    :ivar key_dir: Where the key and the hosts file are written for ssh to read. One
+        private directory per mirror, removed by :meth:`close`.
     """
 
     ref: RepoRef
@@ -447,6 +551,9 @@ class WorkspaceManager:
     git_username: str = DEFAULT_GIT_USERNAME
     committer_name: str = "sodbreak"
     committer_email: str = "sodbreak@sodbreak.invalid"
+    deploy_key: SecretStr | None = None
+    known_hosts: str = ""
+    key_dir: Path = field(default_factory=lambda: Path("var/keys"))
 
     @classmethod
     def from_settings(
@@ -454,9 +561,16 @@ class WorkspaceManager:
     ) -> WorkspaceManager:
         """Build the manager from the resolved settings.
 
+        A deploy key picks the SSH clone URL when ``forge.repo_url`` is empty, so an owner
+        who sets ``FORGE_DEPLOY_KEY`` and nothing else gets a working SSH clone. A
+        configured ``repo_url`` still wins, and :meth:`check` then refuses a key beside an
+        HTTPS URL rather than ignoring one of them.
+
         :param settings: The resolved settings.
         :param token: The forge credential. ``None`` reads the one that matches
             ``forge.kind``, so a GitHub repository uses the GitHub token.
+        :raises ForgeAuthError: The credentials and the URL cannot work together. See
+            :meth:`check`.
         :returns: The manager.
         """
         forge = settings.forge
@@ -470,16 +584,98 @@ class WorkspaceManager:
         )
         if token is None:
             token = settings.bitbucket_token if forge.kind == "bitbucket" else settings.github_token
-        return cls(
+        deploy_key = settings.forge_deploy_key
+        extra_hosts = (
+            settings.forge_known_hosts.get_secret_value() if settings.forge_known_hosts else ""
+        )
+        manager = cls(
             ref=ref,
-            repo_url=repo_url_for(ref, forge.repo_url),
+            repo_url=repo_url_for(ref, forge.repo_url, ssh=deploy_key is not None),
             mirror_root=forge.mirror_root,
             worktree_root=forge.worktree_root,
             token=token,
             git_username=forge.git_username or GIT_USERNAMES.get(forge.kind, DEFAULT_GIT_USERNAME),
             committer_name=forge.committer_name,
             committer_email=forge.committer_email,
+            deploy_key=deploy_key,
+            known_hosts=shipped_known_hosts() + (extra_hosts.strip() + "\n" if extra_hosts else ""),
+            key_dir=forge.mirror_root.parent / "keys",
         )
+        manager.check()
+        return manager
+
+    def check(self) -> None:
+        """Refuse a credential that cannot work with this URL, with a sentence.
+
+        Three pairings fail in ways git reports badly. A deploy key beside an HTTPS URL is
+        never used, and git then asks for a token that may not exist. A deploy key on
+        Bitbucket Cloud can fetch and never push, because Cloud access keys are read only,
+        so the cycle dies at its first push with a permissions error that reads like a
+        wrong key. And an SSH URL on a forge whose API needs a token still needs that
+        token for the pull request, which is a separate credential and not this one's
+        business, so that case is left to the forge client.
+
+        :raises ForgeAuthError: One of the first two pairings.
+        """
+        if self.deploy_key is None:
+            return
+        if not self.uses_ssh():
+            raise ForgeAuthError(
+                f"FORGE_DEPLOY_KEY is set, but the clone URL is {self.repo_url}, which is not "
+                "SSH. Clear forge.repo_url so the key picks the SSH form, set it to the SSH "
+                "form yourself, or remove the key."
+            )
+        if self.ref.kind == "bitbucket" and bitbucket_cloud(self.ref.base_url):
+            raise ForgeAuthError(
+                "Bitbucket Cloud access keys cannot push, so a deploy key cannot carry a "
+                "cycle. Set a repository access token as BITBUCKET_TOKEN instead and remove "
+                "FORGE_DEPLOY_KEY."
+            )
+
+    def uses_ssh(self) -> bool:
+        """Report whether git reaches this repository over SSH.
+
+        :returns: True for an SSH clone URL.
+        """
+        return uses_ssh(self.repo_url)
+
+    @property
+    def key_path(self) -> Path:
+        """Return the private directory the key and the hosts file are written to.
+
+        :returns: The path, which may not exist yet.
+        """
+        return self.key_dir / self.ref.mirror_name()
+
+    def _ssh_env(self) -> dict[str, str]:
+        """Write the deploy key for ssh and point git at it.
+
+        The key is written once per manager, to a directory nobody else can read, and
+        rewritten whenever its content changed, so a rotated secret takes effect on the
+        next git command. The files are mode 0600 in a 0700 directory, which is what ssh
+        insists on before it will read a key at all.
+
+        :returns: ``GIT_SSH_COMMAND``, or an empty mapping when no deploy key is set.
+        """
+        if self.deploy_key is None or not self.uses_ssh():
+            return {}
+        root = self.key_path
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        root.chmod(0o700)
+        key_text = self.deploy_key.get_secret_value().strip() + "\n"
+        key_file = root / "id"
+        hosts_file = root / "known_hosts"
+        _write_private(key_file, key_text)
+        _write_private(hosts_file, self.known_hosts or shipped_known_hosts())
+        return {"GIT_SSH_COMMAND": ssh_command(key_file, hosts_file)}
+
+    def close(self) -> None:
+        """Remove the key directory, if one was written.
+
+        The fleet calls this when it drops or rebuilds a project, so a removed or rotated
+        deploy key does not linger on disk.
+        """
+        shutil.rmtree(self.key_path, ignore_errors=True)
 
     @property
     def mirror_path(self) -> Path:
@@ -513,8 +709,11 @@ class WorkspaceManager:
         as a bad token, and the real cause is often a token in the other forge's variable.
 
         :raises ForgeAuthError: The configured token is empty.
-        :returns: The token under :data:`TOKEN_ENV`, or an empty mapping.
+        :returns: The token under :data:`TOKEN_ENV`, ``GIT_SSH_COMMAND`` for a deploy key,
+            or an empty mapping.
         """
+        if self.uses_ssh():
+            return self._ssh_env()
         if not self._needs_credentials():
             return {}
         variable = TOKEN_VARIABLES.get(self.ref.kind, "")
@@ -559,8 +758,39 @@ class WorkspaceManager:
                 cwd=path,
             )
             run_git(["config", "gc.auto", "0"], cwd=path)
+        elif run_git(["remote", "get-url", "origin"], cwd=path) != self.repo_url:
+            # Two projects on one repository share this mirror, and one of them may have
+            # moved to SSH for a deploy key. The mirror follows whoever fetches, so the
+            # credential this manager holds is the one git uses.
+            LOGGER.info("the mirror for %s now fetches from %s", self.ref.slug(), self.repo_url)
+            run_git(["remote", "set-url", "origin", self.repo_url], cwd=path)
         self.refresh()
         return path
+
+    def probe(self) -> str:
+        """Ask the remote for the default branch, with this manager's credential.
+
+        This touches no mirror and no worktree. It is what the settings page runs when a
+        person presses Check access, so a wrong token or a key the forge does not know
+        shows up as one sentence there rather than at the first cycle.
+
+        :raises GitError: The remote refused, or the default branch is not there.
+        :returns: The sha the default branch points at.
+        """
+        output = run_git(
+            [
+                *self._auth_arguments(),
+                "ls-remote",
+                self.repo_url,
+                f"refs/heads/{self.ref.default_branch}",
+            ],
+            env=self._git_env(),
+        )
+        if not output:
+            raise GitError(
+                f"{self.repo_url} answered, but holds no branch {self.ref.default_branch!r}"
+            )
+        return output.split()[0]
 
     def refresh(self) -> None:
         """Fetch the remote branches and prune the ones that went away.

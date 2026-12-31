@@ -42,7 +42,7 @@ an absolute path in two files, so a `gitdir:` pointer written under one path is 
 under the other. The next cycle then reports `not a git repository` and refuses the worktree
 it wrote itself.
 */}}
-{{- if .Values.worker.enabled }}
+{{- if and .Values.worker.enabled (eq .Values.worker.mode "deployment") }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

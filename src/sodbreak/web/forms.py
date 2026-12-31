@@ -27,7 +27,7 @@ from wtforms import (
     TextAreaField,
 )
 from wtforms.fields.choices import SelectChoice
-from wtforms.validators import DataRequired, Length, NumberRange
+from wtforms.validators import DataRequired, Length, NumberRange, Optional
 
 from sodbreak.loop.continuations import MAX_MESSAGE
 from sodbreak.models.cycle import AskKind
@@ -230,6 +230,93 @@ class BudgetOverrideForm(FlaskForm):
     save = SubmitField("Set the ceiling")
 
 
+class MaxJobsForm(FlaskForm):
+    """Set how many ephemeral worker Jobs the dispatcher may run for one project at once.
+
+    A platform admin's field. A Job is cluster capacity every project shares, so an owner
+    raising it would take slots from the others. An empty value clears the override and the
+    project reads ``dispatch.max_jobs_per_project`` again.
+    """
+
+    max_jobs = IntegerField(
+        "Jobs at once",
+        validators=[Optional(), NumberRange(min=1, max=64)],
+        description="Leave empty to read the platform default.",
+    )
+    save = SubmitField("Set the jobs cap")
+
+
+class SummaryForm(FlaskForm):
+    """Ask the worker to post the weekly Jira comment for one week again.
+
+    The choices are the weeks the store holds for the issue plus the current one, and the
+    view fills them, so the form itself validates no choice. The worker reads the week off
+    the ask message and treats anything unshaped as the current week.
+    """
+
+    week = SelectField(
+        "Week",
+        validate_choice=False,
+        description="The ISO week to post. The current week is first.",
+    )
+    post = SubmitField("Post the weekly summary")
+
+
+class ForgeTokenForm(FlaskForm):
+    """Set the repository token for this project alone.
+
+    The name is fixed by ``forge.kind`` on the server, so an owner pastes a value and never
+    has to know that the secret is called ``GITHUB_TOKEN`` or ``BITBUCKET_TOKEN``.
+    """
+
+    value = PasswordField(
+        "Repository token",
+        validators=[DataRequired()],
+        description=(
+            "A token scoped to this repository: a GitHub fine grained token with contents "
+            "and pull requests write, a Bitbucket repository access token, or a Data Center "
+            "HTTP access token. It carries git over HTTPS and the pull request API."
+        ),
+    )
+    save = SubmitField("Set the repository token")
+
+
+class DeployKeyForm(FlaskForm):
+    """Set the SSH deploy key for this project alone."""
+
+    value = TextAreaField(
+        "Deploy key",
+        validators=[DataRequired()],
+        render_kw={"rows": 6, "cols": 72, "spellcheck": "false"},
+        description=(
+            "The private key, as the PEM text, with write access on the repository. It "
+            "carries git over SSH alone. The pull request API still uses a token."
+        ),
+    )
+    save = SubmitField("Set the deploy key")
+
+
+class KnownHostsForm(FlaskForm):
+    """Set the SSH host keys of a self hosted forge for this project alone."""
+
+    value = TextAreaField(
+        "Known hosts",
+        validators=[DataRequired()],
+        render_kw={"rows": 3, "cols": 72, "spellcheck": "false"},
+        description=(
+            "known_hosts lines for the forge host, as ssh-keyscan prints them. github.com "
+            "and bitbucket.org ship with sodbreak and need none."
+        ),
+    )
+    save = SubmitField("Set the known hosts")
+
+
+class ForgeCheckForm(FlaskForm):
+    """Prove the project's credentials reach the repository."""
+
+    check = SubmitField("Check access")
+
+
 class SecretForm(FlaskForm):
     """Set one project secret. The value is never shown again."""
 
@@ -259,8 +346,33 @@ class SecretForm(FlaskForm):
         "Reach the Act sandbox as an environment variable",
         description="Leave this off for a credential the host side uses.",
     )
+    use_cycle = BooleanField(
+        "Act cycles",
+        default=True,
+        description="The Act stage, its repair pass, a requested turn, and a rebase.",
+    )
+    use_ops = BooleanField("Ops errands", default=True, description="An sb:ops run.")
+    use_planning = BooleanField(
+        "Report and ticket errands",
+        default=True,
+        description="An sb:report or sb:ticket run, and the report and tickets asks.",
+    )
     note = StringField("Note", validators=[Length(max=200)])
     save = SubmitField("Set the secret")
+
+    def uses(self) -> list[str]:
+        """Return the run kinds the boxes name.
+
+        :returns: The ``SecretUse`` values ticked, in enum order.
+        """
+        from sodbreak.models.project import SecretUse
+
+        ticked = {
+            SecretUse.CYCLE: self.use_cycle.data,
+            SecretUse.OPS: self.use_ops.data,
+            SecretUse.PLANNING: self.use_planning.data,
+        }
+        return [use.value for use, on in ticked.items() if on]
 
 
 class SecretNameForm(FlaskForm):
@@ -398,6 +510,7 @@ ASK_KIND_LABELS: tuple[tuple[AskKind, str], ...] = (
     (AskKind.REPORT, "Write a report on this issue"),
     (AskKind.TICKETS, "File Jira issues for this topic"),
     (AskKind.OPS, "Run an ops errand with this application"),
+    (AskKind.SUMMARY, "Post the weekly Jira summary again, for the week in the message"),
     (AskKind.REBASE, "Rebase the branch onto the default branch"),
 )
 

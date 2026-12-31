@@ -37,6 +37,7 @@ __all__ = [
     "ProjectSecret",
     "Rejection",
     "SecretKind",
+    "SecretUse",
     "TargetOverride",
     "rejection_lines",
 ]
@@ -81,6 +82,15 @@ class ProjectConfig(BaseModel):
     budget: dict[str, Any] = Field(
         default_factory=dict,
         description="Budget fields this project changes. It overlays the global table.",
+    )
+    max_jobs: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "How many ephemeral worker Jobs the dispatcher may run for this project at "
+            "once. None reads dispatch.max_jobs_per_project. A platform admin sets it, "
+            "because a Job is cluster capacity every project shares."
+        ),
     )
     disabled_targets: list[str] = Field(
         default_factory=list,
@@ -183,6 +193,25 @@ class SecretKind(enum.StrEnum):
     OTHER = "other"
 
 
+class SecretUse(enum.StrEnum):
+    """Which kind of run may read a sandbox secret.
+
+    A project talks to several tools, and not every run should see every one. An ops errand
+    that reads a third party dashboard needs that tool's key, and an Act cycle that delivers
+    a pull request must not, because a value the agent can read is a value a pull request
+    can carry out of the system. So a secret marked for the sandbox also says which runs it
+    reaches, and the sandbox for any other run never holds it.
+
+    ``CYCLE`` covers the Act stage, its repair pass, a requested turn, and a rebase, which all
+    edit the repository. ``OPS`` covers an ops errand. ``PLANNING`` covers a report and a
+    tickets errand, which read the repository and write to Jira.
+    """
+
+    CYCLE = "cycle"
+    OPS = "ops"
+    PLANNING = "planning"
+
+
 class ProjectSecret(BaseModel):
     """One encrypted value a project owns.
 
@@ -191,7 +220,9 @@ class ProjectSecret(BaseModel):
 
     :attr:`expose_to_sandbox` lets the value reach an Act sandbox as an environment variable.
     Leave it off for a credential the host side uses, such as a forge token, because the
-    agent never needs it.
+    agent never needs it. :attr:`uses` then says which runs' sandboxes get it. A record an
+    older build wrote names none, which reads as every run, so nothing an owner set before
+    the field existed stops reaching the sandbox it reached.
     """
 
     project_id: str = Field(min_length=1)
@@ -199,10 +230,23 @@ class ProjectSecret(BaseModel):
     ciphertext: str = Field(min_length=1)
     kind: SecretKind = SecretKind.OTHER
     expose_to_sandbox: bool = False
+    uses: list[SecretUse] = Field(
+        default_factory=lambda: list(SecretUse),
+        description="The runs whose sandbox may read this. Empty means every run.",
+    )
     note: str = Field(default="", description="What the value is for, in one line.")
     set_by: str = ""
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+    def reaches(self, use: SecretUse | str) -> bool:
+        """Say whether one kind of run's sandbox may read this secret.
+
+        :param use: The run kind.
+        :returns: True when the secret is marked for the sandbox and names that use, or
+            names none at all.
+        """
+        return self.expose_to_sandbox and (not self.uses or SecretUse(use) in self.uses)
 
 
 class TargetOverride(BaseModel):

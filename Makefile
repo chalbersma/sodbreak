@@ -333,6 +333,18 @@ define forward-config
 $(if $($(1)),--set-string config.$(1)="$$$(1)")
 endef
 
+# The four PWD values only make knows. values-local.yaml explains why the worker Deployment
+# needs the host checkout's var/ at the same path inside the pod. They belong to deployment
+# mode alone: a Job in cronjob mode has an emptyDir at /app/var and no host path at all, so
+# deploy-local-cronjob empties this variable and the chart defaults (var/mirrors and
+# var/worktrees, relative to /app) apply. Leaving them in place sent a Job to a laptop path
+# that does not exist in its pod, and the run failed before it could clone anything.
+LOCAL_PATHS ?= \
+	--set-string worker.hostPaths[0].path="$(PWD)/var" \
+	--set-string worker.hostPaths[0].mountPath="$(PWD)/var" \
+	--set-string config.SODBREAK_FORGE_MIRROR_ROOT="$(PWD)/var/mirrors" \
+	--set-string config.SODBREAK_FORGE_WORKTREE_ROOT="$(PWD)/var/worktrees"
+
 .PHONY: deploy-local
 deploy-local: ## Install or upgrade the release in the local cluster
 	# Every credential comes from the shell direnv loaded, through --set-string, so no value
@@ -353,11 +365,8 @@ deploy-local: ## Install or upgrade the release in the local cluster
 	# has no reason to repeat.
 	@$(HELM) upgrade --install $(RELEASE) $(CHART) \
 		--kube-context $(KUBE_CONTEXT) --namespace $(NAMESPACE) --create-namespace \
-		--values $(CHART)/values-local.yaml --wait --timeout 10m \
-		--set-string worker.hostPaths[0].path="$(PWD)/var" \
-		--set-string worker.hostPaths[0].mountPath="$(PWD)/var" \
-		--set-string config.SODBREAK_FORGE_MIRROR_ROOT="$(PWD)/var/mirrors" \
-		--set-string config.SODBREAK_FORGE_WORKTREE_ROOT="$(PWD)/var/worktrees" \
+		--values $(CHART)/values-local.yaml $(EXTRA_VALUES) --wait --timeout 10m \
+		$(LOCAL_PATHS) \
 		$(call forward-secret,SODBREAK_WEB_SECRET_KEY) \
 		$(call forward-secret,SODBREAK_API_TOKEN_KEY) \
 		$(call forward-secret,SODBREAK_SECRETS_KEY) \
@@ -404,6 +413,26 @@ deploy-local: ## Install or upgrade the release in the local cluster
 	@echo
 	@echo "  reach the dashboard with: make port-forward"
 	@echo "  the worker still runs the old image. See: make restart-worker"
+
+.PHONY: deploy-local-cronjob
+deploy-local-cronjob: ## Install or upgrade the release in cronjob mode, with ephemeral worker Jobs
+	# The same install as deploy-local with a second values file laid over it. That file
+	# turns the worker Deployment off and the dispatcher CronJob on, drops the docker
+	# socket, and sets the Act sandbox to local, because the Job pod is the boundary.
+	#
+	# LOCAL_PATHS is emptied on purpose. The Job pods hold an emptyDir at /app/var, so the
+	# mirror and worktree roots stay at the chart defaults rather than a laptop path.
+	@$(MAKE) --no-print-directory deploy-local \
+		EXTRA_VALUES="--values $(CHART)/values-local-cronjob.yaml" LOCAL_PATHS=
+
+.PHONY: dispatch-once
+dispatch-once: ## Run the dispatcher once against the local cluster and print what it would start
+	$(KUBECTL) create job --from=cronjob/$(RELEASE)-dispatch dispatch-manual-$$(date +%s)
+	@echo "  watch it with: make k8s-jobs"
+
+.PHONY: k8s-jobs
+k8s-jobs: ## List the ephemeral worker Jobs and the dispatcher runs
+	$(KUBECTL) get jobs -l app.kubernetes.io/name=sodbreak -o wide
 
 .PHONY: restart-worker
 restart-worker: ## Replace the worker pod, which ends the cycle it is running

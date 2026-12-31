@@ -1,0 +1,79 @@
+{{/*
+The dispatcher. In `worker.mode: cronjob` there is no long lived worker. This CronJob runs
+`sodbreak dispatch` on a schedule, and one run starts one Kubernetes Job per unit of
+outstanding work: a waiting ask, a claimable issue, a requested score, or a groom. Each Job
+runs `sodbreak worker --project <id> --ephemeral` with one unit flag, claims its unit through
+the ordinary lease, and exits. See docs/dispatch.md.
+
+`concurrencyPolicy: Forbid` because two dispatcher runs at once would race on the Job list.
+The lease would still hold, so the race costs a duplicate Job rather than a duplicate cycle,
+but the simplest answer is one run at a time. `startingDeadlineSeconds` lets a run that
+missed its slot by a little still start, and drops one that missed by most of a period.
+
+The Job shape the dispatcher creates comes from the ConfigMap as
+SODBREAK_DISPATCH__JOB_TEMPLATE, rendered from `dispatch.job` and the shared values, so every
+deployment detail stays in this chart rather than in Python. The Jobs mount no docker socket
+and no service account token: the Job pod is the Act sandbox boundary, which is what
+`SODBREAK_ACT__SANDBOX=local` in the ConfigMap means in this mode.
+
+The dispatcher needs RBAC to create Jobs, which rbac-dispatch.yaml grants. The web process
+and the worker Deployment never needed any, so cronjob mode is the first thing in this chart
+that does.
+*/}}
+{{- if and .Values.worker.enabled (eq .Values.worker.mode "cronjob") }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "sodbreak.fullname" . }}-dispatch
+  labels:
+    {{- include "sodbreak.labels" . | nindent 4 }}
+    app.kubernetes.io/component: dispatch
+spec:
+  schedule: {{ .Values.dispatch.schedule | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: {{ .Values.dispatch.startingDeadlineSeconds }}
+  successfulJobsHistoryLimit: {{ .Values.dispatch.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.dispatch.failedJobsHistoryLimit }}
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "sodbreak.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: dispatch
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: {{ .Values.dispatch.runDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "sodbreak.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: dispatch
+          annotations:
+            checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+            checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        spec:
+          {{- include "sodbreak.podCommon" . | nindent 10 }}
+          restartPolicy: Never
+          volumes:
+            - name: tmp
+              emptyDir: {}
+          {{- if .Values.storageInit.enabled }}
+          initContainers:
+            {{- include "sodbreak.storageInit" . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: dispatch
+              image: {{ include "sodbreak.workerImage" . }}
+              {{- include "sodbreak.containerCommon" . | nindent 14 }}
+              securityContext:
+                {{- toYaml .Values.containerSecurityContext | nindent 16 }}
+              # The image sets a CMD and no ENTRYPOINT, so `args` alone would be exec'd as
+              # the program. The command has to name the binary.
+              command:
+                - sodbreak
+                - dispatch
+                - --text-logs
+              volumeMounts:
+                {{- include "sodbreak.tmpMount" . | nindent 16 }}
+              resources:
+                {{- toYaml .Values.dispatch.resources | nindent 16 }}
+{{- end }}

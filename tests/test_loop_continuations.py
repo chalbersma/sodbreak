@@ -515,3 +515,32 @@ class TestWhatAnErrandAskDelivered:
         done = queue.finish(claimed, turn=2)
         assert done.result_key == ""
         assert done.filed_issue_keys == []
+
+
+class TestClaimOne:
+    """An ephemeral worker takes the one ask it was started for, through the same lease."""
+
+    def test_the_named_ask_is_claimed(self, queue: ContinuationQueue) -> None:
+        first = queue.ask(CYCLE, MESSAGE)
+        seed_cycle(queue.records, "cy-other")
+        second = queue.ask("cy-other", MESSAGE)
+        claimed = queue.claim_one(second.id, by="job-1")
+        assert claimed is not None
+        assert claimed.id == second.id
+        assert claimed.claimed_by == "job-1"
+        assert [ask.id for ask in queue.waiting()] == [first.id]
+
+    def test_an_unknown_id_claims_nothing(self, queue: ContinuationQueue) -> None:
+        queue.ask(CYCLE, MESSAGE)
+        assert queue.claim_one("c-nope", by="job-1") is None
+        assert len(queue.waiting()) == 1
+
+    def test_a_refused_ask_stays_queued(self, queue: ContinuationQueue) -> None:
+        ask = queue.ask(CYCLE, MESSAGE)
+        assert queue.claim_one(ask.id, by="job-1", accept=lambda _ask: False) is None
+        assert [one.id for one in queue.waiting()] == [ask.id]
+
+    def test_a_second_claim_of_the_same_ask_finds_nothing(self, queue: ContinuationQueue) -> None:
+        ask = queue.ask(CYCLE, MESSAGE)
+        assert queue.claim_one(ask.id, by="job-1") is not None
+        assert queue.claim_one(ask.id, by="job-2") is None

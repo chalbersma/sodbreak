@@ -17,6 +17,7 @@ agent cannot talk its way past it, because no prompt reaches it.
 
 from __future__ import annotations
 
+from importlib import resources
 from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field, SecretStr
@@ -35,6 +36,7 @@ __all__ = [
     "bitbucket_cloud",
     "guard_branch",
     "raise_for_status",
+    "shipped_known_hosts",
     "token_value",
 ]
 
@@ -49,6 +51,21 @@ TOKEN_VARIABLES = {
     "github": "SODBREAK_GITHUB_TOKEN",
     "bitbucket": "SODBREAK_BITBUCKET_TOKEN",
 }
+
+
+def shipped_known_hosts() -> str:
+    """Return the ``known_hosts`` lines the package ships.
+
+    They cover ``github.com`` and ``bitbucket.org``, read from each forge's own publication
+    over HTTPS, so a deploy key on a hosted forge verifies the host with no secret of its
+    own. A self hosted forge is not here. Its owner supplies its lines as
+    ``FORGE_KNOWN_HOSTS``, and sodbreak never falls back to accepting an unknown host.
+
+    :returns: The lines, comments dropped, ending in a newline.
+    """
+    text = resources.files("sodbreak.forges").joinpath("known_hosts").read_text(encoding="utf-8")
+    lines = [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
+    return "\n".join(lines) + "\n"
 
 
 def bitbucket_cloud(base_url: str) -> bool:
@@ -274,6 +291,14 @@ class Forge(Protocol):
         :param number: The pull request id.
         :param body: The comment text, as markdown.
         :returns: The comment id the forge assigned, as a string.
+        """
+        ...
+
+    async def repository(self) -> str:
+        """Read the repository, to prove the credential reaches it.
+
+        :raises ForgeError: The credential cannot see the repository.
+        :returns: The repository's full name, as the forge spells it.
         """
         ...
 

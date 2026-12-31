@@ -1536,3 +1536,53 @@ class TestRejections:
         )
         other = StoreReader(records=records, blobs=blobs, project_id="other", pass_level=4)
         assert other.rejections(ISSUE_KEY) == []
+
+
+class TestSummaries:
+    """The work page lists the stored weeks, newest first, and nothing from another project."""
+
+    @staticmethod
+    def put_week(records: MemoryRecordStore, week: str, issue_key: str = ISSUE_KEY) -> None:
+        from sodbreak.models.work import IssueSummary
+        from sodbreak.storage.keys import summary_key
+
+        pk, sk = summary_key(issue_key, week)
+        records.put(
+            Record(
+                pk=pk,
+                sk=sk,
+                kind=RecordKind.SUMMARY,
+                data=IssueSummary(issue_key=issue_key, week=week).model_dump(mode="json"),
+            )
+        )
+
+    def test_an_item_with_none_reads_empty(self, seeded: StoreReader) -> None:
+        assert seeded.summaries(ISSUE_KEY) == []
+
+    def test_they_come_back_newest_first(
+        self, seeded: StoreReader, records: MemoryRecordStore
+    ) -> None:
+        self.put_week(records, "2026-W51")
+        self.put_week(records, "2026-W52")
+        assert [one.week for one in seeded.summaries(ISSUE_KEY)] == ["2026-W52", "2026-W51"]
+
+    def test_an_unknown_item_reads_empty(
+        self, seeded: StoreReader, records: MemoryRecordStore
+    ) -> None:
+        self.put_week(records, "2026-W52", issue_key="OTHER-1")
+        assert seeded.summaries("OTHER-1") == []
+
+
+class TestSpend:
+    def test_the_reader_returns_the_projects_recent_days(
+        self, seeded: StoreReader, records: MemoryRecordStore
+    ) -> None:
+        from sodbreak.loop.spend import SpendLedger
+        from sodbreak.models.usage import Usage
+
+        SpendLedger(records, PROJECT_ID).add(Usage(usd=1.5, requests=1), kind="cycle")
+        SpendLedger(records, "other").add(Usage(usd=9.0, requests=1), kind="cycle")
+        days = seeded.spend(30)
+        assert len(days) == 1
+        assert days[0].usd == 1.5
+        assert days[0].project_id == PROJECT_ID

@@ -14,6 +14,7 @@ Partition key          Sort key                       Holds
 ``PROJECT#<id>``       ``TARGET#<target_id>``         One target's state and last score
 ``PROJECT#<id>``       ``TICKET#<target_id>``         One framework issue, drafted or filed
 ``PROJECT#<id>``       ``SCORE#<target_id>``          One score a person asked for
+``PROJECT#<id>``       ``SPEND#<YYYY-MM-DD>``         What the project spent on one UTC day
 ``USER#<user_id>``     ``META``                       One user and the platform admin flag
 ``USER#<user_id>``     ``SESSION#<session_id>``       One browser session
 ``USER#<user_id>``     ``TOKEN#<jti>``                One API token's revocation record
@@ -90,6 +91,8 @@ __all__ = [
     "scorecard_blob_key",
     "session_key",
     "session_prefix",
+    "spend_key",
+    "spend_prefix",
     "stage_key",
     "stage_prefix",
     "summary_key",
@@ -161,6 +164,26 @@ def project_secret_key(project_id: str, name: str) -> tuple[str, str]:
     :returns: The partition key and the sort key.
     """
     return f"PROJECT{SEPARATOR}{project_id}", f"SECRET{SEPARATOR}{name}"
+
+
+def spend_key(project_id: str, day: str) -> tuple[str, str]:
+    """Return the key of what one project spent on one UTC day.
+
+    The day sorts as text, so a range query over the prefix reads a month in order.
+
+    :param project_id: The project id.
+    :param day: The day, as ``YYYY-MM-DD``.
+    :returns: The partition key and the sort key.
+    """
+    return f"PROJECT{SEPARATOR}{project_id}", f"SPEND{SEPARATOR}{day}"
+
+
+def spend_prefix() -> str:
+    """Return the sort key prefix that selects a project's daily spend.
+
+    :returns: The prefix a query passes as ``sk_prefix``.
+    """
+    return f"SPEND{SEPARATOR}"
 
 
 def project_secret_prefix() -> str:

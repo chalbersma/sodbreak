@@ -18,6 +18,8 @@ from test_web_api import DEV_USER, make_app
 from test_web_reader import PROJECT_ID, TARGET_IDS, make_registry, seed
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from flask import Flask
     from flask.testing import FlaskClient
 
@@ -82,6 +84,19 @@ def client(app: Flask) -> FlaskClient:
 
 def catalog_of(app: Flask) -> Any:
     return app.extensions[EXTENSION_KEY].catalog
+
+
+def models_card(body: str) -> str:
+    """Return the Models section of the page alone.
+
+    The budget table carries the same badges, so a count over the whole page would mix the
+    two.
+
+    :param body: The page.
+    :returns: The markup between the Models heading and the Budget heading.
+    """
+    start = body.index("<h2>Models</h2>")
+    return body[start : body.index("<h2>Budget</h2>", start)]
 
 
 def post(client: FlaskClient, path: str, **data: str) -> Any:
@@ -216,8 +231,9 @@ class TestModelsAndBudget:
         for role, model in platform.items():
             assert f"<td>{role}</td>" in body
             assert f"<code>{model}</code>" in body
-        assert body.count("platform default</span>") == len(platform)
-        assert "this project</span>" not in body
+        card = models_card(body)
+        assert card.count("platform default</span>") == len(platform)
+        assert "this project</span>" not in card
 
     def test_the_table_says_whether_each_seat_can_start(
         self, app: Flask, client: FlaskClient
@@ -242,10 +258,11 @@ class TestModelsAndBudget:
         role, default = next(iter(sorted(platform.items())))
         post(client, "models", role=role, model="test:override")
         body = client.get(SETTINGS).text
-        assert "this project</span>" in body
-        assert "<code>test:override</code>" in body
-        assert f"platform default: <code>{default}</code>" in body
-        assert body.count("platform default</span>") == len(platform) - 1
+        card = models_card(body)
+        assert "this project</span>" in card
+        assert "<code>test:override</code>" in card
+        assert f"platform default: <code>{default}</code>" in card
+        assert card.count("platform default</span>") == len(platform) - 1
 
     def test_an_override_for_a_role_the_platform_lacks_still_lists(
         self, client: FlaskClient
@@ -262,6 +279,30 @@ class TestModelsAndBudget:
         assert catalog_of(app).settings_for(PROJECT_ID).models["actor"] == "test"
         post(client, "models/remove", key="actor")
         assert catalog_of(app).require(PROJECT_ID).models == {}
+
+    def test_every_budget_field_lists_as_a_platform_default(
+        self, app: Flask, client: FlaskClient
+    ) -> None:
+        """The same shape as the seats table, so an owner reads every ceiling in one place."""
+        from sodbreak.config import BudgetSettings
+
+        body = client.get(SETTINGS).text
+        platform = catalog_of(app).settings_for(PROJECT_ID).budget
+        for name in BudgetSettings.model_fields:
+            assert f"<code>{name}</code>" in body
+        assert str(platform.max_cycle_usd) in body
+        assert "Tokens one Act turn a person asked for may use" in body
+        assert body.count("platform default</span>") >= len(BudgetSettings.model_fields)
+
+    def test_a_budget_override_reads_as_this_project_beside_the_default(
+        self, app: Flask, client: FlaskClient
+    ) -> None:
+        default = catalog_of(app).settings_for(PROJECT_ID).budget.max_cycle_usd
+        post(client, "budget", key="max_cycle_usd", value="3")
+        body = client.get(SETTINGS).text
+        assert "this project</span>" in body
+        assert f"platform default: {default}" in body
+        assert 'name="key" value="max_cycle_usd"' in body
 
     def test_a_budget_override_sets_and_removes(self, app: Flask, client: FlaskClient) -> None:
         post(client, "budget", key="max_cycle_usd", value="3")
@@ -330,3 +371,187 @@ class TestTheQueueSwitch:
         )
         assert response.headers["Location"].endswith(SETTINGS)
         assert "Resume the queue" in client.get(SETTINGS).text
+
+
+class TestForgeAccess:
+    """The card says which credential reaches the repository, and proves it on request."""
+
+    @staticmethod
+    def scratch(tmp_path: Path) -> Path:
+        import subprocess
+
+        repo = tmp_path / "upstream"
+        repo.mkdir()
+        for arguments in (
+            ["init", "--quiet", "--initial-branch=main", "."],
+            ["config", "user.email", "test@example.invalid"],
+            ["config", "user.name", "sodbreak test"],
+            ["config", "commit.gpgsign", "false"],
+        ):
+            subprocess.run(["git", *arguments], cwd=repo, check=True, capture_output=True)
+        (repo / "README.md").write_text("# upstream\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "--quiet", "-m", "chore: first"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        return repo
+
+    def test_the_card_names_both_rows_and_the_gap(self, client: FlaskClient) -> None:
+        """The test platform holds no forge token, so both rows read none and the card says so."""
+        body = client.get(SETTINGS).text
+        assert "Forge access" in body
+        assert "pull requests, through the github API" in body
+        assert 'tag bad">cannot start' in body
+        assert "Check access" in body
+        assert 'name="value"' in body
+
+    def test_the_token_form_fixes_the_name(self, app: Flask, client: FlaskClient) -> None:
+        post(client, "forge/token", value="not-a-real-token-value")
+        store = catalog_of(app).secrets(PROJECT_ID)
+        assert store.reveal("GITHUB_TOKEN") == "not-a-real-token-value"
+        body = client.get(SETTINGS).text
+        assert "repository token, set on the page" in body
+        assert "git over HTTPS and the GitHub API" in body
+        assert "not-a-real-token-value" not in body
+        assert body.count("this project</span>") >= 2
+
+    def test_a_deploy_key_lands_and_picks_ssh(self, app: Flask, client: FlaskClient) -> None:
+        post(client, "forge/token", value="not-a-real-token-value")
+        post(client, "forge/key", value="-----BEGIN OPENSSH PRIVATE KEY-----\nnope\n-----END-----")
+        assert catalog_of(app).secrets(PROJECT_ID).get("FORGE_DEPLOY_KEY") is not None
+        body = client.get(SETTINGS).text
+        assert "git, over ssh" in body
+        assert "project deploy key" in body
+        assert "git over SSH" in body
+
+    def test_a_deploy_key_is_refused_on_bitbucket_cloud(
+        self, app: Flask, client: FlaskClient
+    ) -> None:
+        catalog = catalog_of(app)
+        config = catalog.require(PROJECT_ID)
+        catalog.update(
+            config.model_copy(
+                update={"forge": config.forge.model_copy(update={"kind": "bitbucket"})}
+            ),
+            by="test",
+        )
+        body = client.get(SETTINGS).text
+        assert "read only" in body
+        assert 'action="/p/sodbreak/settings/forge/key"' not in body
+        post(client, "forge/key", value="nope")
+        assert catalog.secrets(PROJECT_ID).get("FORGE_DEPLOY_KEY") is None
+        assert "cannot push" in client.get(SETTINGS).text
+
+    def test_a_self_hosted_forge_offers_the_hosts_form(
+        self, app: Flask, client: FlaskClient
+    ) -> None:
+        catalog = catalog_of(app)
+        config = catalog.require(PROJECT_ID)
+        catalog.update(
+            config.model_copy(
+                update={
+                    "forge": config.forge.model_copy(
+                        update={"base_url": "https://git.example.invalid"}
+                    )
+                }
+            ),
+            by="test",
+        )
+        assert "FORGE_KNOWN_HOSTS" in client.get(SETTINGS).text
+        post(client, "forge/hosts", value="git.example.invalid ssh-ed25519 AAAA")
+        assert catalog.secrets(PROJECT_ID).reveal("FORGE_KNOWN_HOSTS").startswith("git.example")
+
+    def test_check_access_reaches_a_local_repository(
+        self, app: Flask, client: FlaskClient, tmp_path: Path
+    ) -> None:
+        catalog = catalog_of(app)
+        config = catalog.require(PROJECT_ID)
+        catalog.update(
+            config.model_copy(
+                update={
+                    "forge": config.forge.model_copy(
+                        update={"repo_url": str(self.scratch(tmp_path))}
+                    )
+                }
+            ),
+            by="test",
+        )
+        body = client.get(SETTINGS).text
+        assert "git, over local" in body
+        assert 'tag bad">cannot start' not in body
+        post(client, "forge/check", check="Check access")
+        body = client.get(SETTINGS).text
+        assert "git reached" in body
+        assert "main is at" in body
+
+    def test_check_access_refuses_a_broken_pairing_first(self, client: FlaskClient) -> None:
+        """No probe runs against a credential the picture already says cannot work."""
+        post(client, "forge/check", check="Check access")
+        body = client.get(SETTINGS).text
+        assert "No github token is set" in body
+        assert "git reached" not in body
+
+
+class TestTheSecretRunKinds:
+    def test_the_form_narrows_the_runs(self, app: Flask, client: FlaskClient) -> None:
+        from sodbreak.models.project import SecretUse
+
+        post(
+            client,
+            "secrets",
+            name="DASHBOARD_KEY",
+            value="not-a-real-dashboard-key",
+            kind="other",
+            expose_to_sandbox="y",
+            use_ops="y",
+        )
+        secret = catalog_of(app).secrets(PROJECT_ID).get("DASHBOARD_KEY")
+        assert secret is not None
+        assert secret.uses == [SecretUse.OPS]
+        body = client.get(SETTINGS).text
+        assert '<span class="tag ok">ops</span>' in body
+        assert '<span class="tag ok">cycle</span>' not in body
+
+    def test_a_sandbox_secret_with_no_run_is_flagged(self, client: FlaskClient) -> None:
+        post(
+            client,
+            "secrets",
+            name="LONELY_KEY",
+            value="not-a-real-lonely-key",
+            kind="other",
+            expose_to_sandbox="y",
+        )
+        assert "no run may read it" in client.get(SETTINGS).text
+
+    def test_a_host_secret_shows_no_runs(self, client: FlaskClient) -> None:
+        post(
+            client, "secrets", name="JIRA_TOKEN", value="not-a-real-token-value", kind="credential"
+        )
+        body = client.get(SETTINGS).text
+        assert "every run" not in body
+
+
+class TestTheJobsCap:
+    """How many ephemeral Jobs a project may run at once, an admin's field."""
+
+    def test_the_card_reads_the_platform_default(self, client: FlaskClient) -> None:
+        body = client.get(SETTINGS).text
+        assert "jobs at once" in body
+        assert 'action="/p/sodbreak/settings/max-jobs"' in body
+
+    def test_an_admin_sets_and_clears_it(self, app: Flask, client: FlaskClient) -> None:
+        post(client, "max-jobs", max_jobs="3")
+        assert catalog_of(app).require(PROJECT_ID).max_jobs == 3
+        body = client.get(SETTINGS).text
+        assert "may run 3 jobs at once" in body
+        assert "platform default: 2" in body
+        post(client, "max-jobs", max_jobs="")
+        assert catalog_of(app).require(PROJECT_ID).max_jobs is None
+
+    def test_a_bad_value_is_refused(self, app: Flask, client: FlaskClient) -> None:
+        post(client, "max-jobs", max_jobs="0")
+        assert catalog_of(app).require(PROJECT_ID).max_jobs is None
+        assert "whole number" in client.get(SETTINGS).text

@@ -279,6 +279,10 @@ class TestRoles:
                 continue
             rule = rule_for(app, endpoint)
             assert rule is not None
+            if rule.admin:
+                # The spend endpoint is the platform's, not the project's. The admin walk
+                # below covers it.
+                continue
             required = rule.role_for("GET")
             allowed = (200, 404) if required is None or Role.WATCHER.covers(required) else (403,)
             response = client.get(url, headers=headers)
