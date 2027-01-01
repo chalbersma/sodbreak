@@ -1383,6 +1383,31 @@ class TestEveryBranchOfAnIssue:
     ) -> None:
         assert manager.issue_commits("SOD-9") == []
 
+    def test_a_merged_branch_still_yields_the_commits_it_added(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """A merged pull request must not make the week forget the work."""
+        push_to_origin(upstream, "sodbreak/sod-1/default", "a.txt", "a\n", "feat: a")
+        push_to_origin(upstream, "sodbreak/sod-1/default", "b.txt", "b\n", "feat: b")
+        commit_file(upstream, "main.txt", "m\n", "docs: on main meanwhile")
+        git("merge", "--no-ff", "--no-edit", "sodbreak/sod-1/default", cwd=upstream)
+        manager.ensure_mirror()
+        found = manager.branch_commits("sodbreak/sod-1/default")
+        assert [commit.subject for commit in found] == ["feat: a", "feat: b"]
+        assert [commit.subject for commit in manager.issue_commits("SOD-1")] == [
+            "feat: a",
+            "feat: b",
+        ]
+
+    def test_a_fast_forwarded_branch_reads_as_empty(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """No merge commit means no way to tell the branch's commits from main's own."""
+        push_to_origin(upstream, "sodbreak/sod-1/default", "a.txt", "a\n", "feat: a")
+        git("merge", "--ff-only", "sodbreak/sod-1/default", cwd=upstream)
+        manager.ensure_mirror()
+        assert manager.branch_commits("sodbreak/sod-1/default") == []
+
     def test_add_takes_the_bare_legacy_branch_when_origin_holds_it(
         self, manager: WorkspaceManager, upstream: Path
     ) -> None:

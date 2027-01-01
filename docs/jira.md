@@ -406,6 +406,14 @@ A rebase rewrites every sha. The week keeps one row per commit anyway, because a
 matched by its author time, author email, and subject as well as by its sha, and a match
 under a new sha replaces the stored sha in place.
 
+A merged pull request does not make the week forget the work. A branch with nothing beyond
+the default branch is looked for on the default branch's first parent line: the merge commit
+whose second parent is the branch tip brought it in, and the range between its two parents is
+what the branch added. A squash merge leaves the branch unmerged in git's eyes, so the plain
+read still holds for it. A fast forward merge leaves no merge commit and no way to tell the
+branch's commits from the default branch's own, so such a branch reads as empty; the rows the
+week gathered before the merge stay.
+
 An issue an older build worked on holds the bare `{prefix}{key}`, with no leaf. Git cannot
 hold `x` and `x/default` at the same time, one being a file and the other a directory under
 `refs/heads`, so the two are never siblings. Such an issue keeps the bare branch for as long

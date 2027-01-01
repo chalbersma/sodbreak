@@ -218,6 +218,11 @@ _COMMIT_TEMPLATE = (
 )
 
 
+#: How many merge commits back along the default branch :meth:`WorkspaceManager.branch_commits`
+#: looks for the one that merged a branch. A repository merging a pull request an hour keeps a
+#: year in reach, and the read is one ``rev-list`` with no tree access.
+_MERGE_SEARCH_DEPTH = 5000
+
 #: The line starts git writes into a file it could not merge.
 _CONFLICT_MARKERS = ("<<<<<<< ", "=======", ">>>>>>> ")
 
@@ -1253,7 +1258,16 @@ class WorkspaceManager:
         return tips
 
     def branch_commits(self, branch: str) -> list[Commit]:
-        """List the commits one origin branch holds beyond the default branch.
+        """List the commits one origin branch added, merged or not.
+
+        The plain answer is what the branch holds beyond the default branch. The moment its
+        pull request merges that answer is empty, and the week would forget the work, so a
+        branch with nothing beyond the default branch is looked for on the default branch's
+        first parent line: the merge commit whose second parent is the branch tip brought
+        the branch in, and the range between its two parents is what the branch added. A
+        squash merge leaves the branch unmerged in git's eyes, so the plain answer still
+        holds for it. A fast forward merge leaves no merge commit and no way to tell the
+        branch's commits from the default branch's, so such a branch reads as empty.
 
         Call :meth:`ensure_mirror` or :meth:`refresh` first, so the mirror holds what origin
         holds. Each commit carries the branch it was read from.
@@ -1264,10 +1278,36 @@ class WorkspaceManager:
         ref = f"refs/remotes/origin/{branch}"
         if not self._ref_exists(ref):
             return []
-        output = self._git(
-            "log", "--reverse", f"--format={_COMMIT_TEMPLATE}", f"{self.base_ref()}..{ref}"
-        )
+        span = f"{self.base_ref()}..{ref}"
+        output = self._git("log", "--reverse", f"--format={_COMMIT_TEMPLATE}", span)
+        if not output.strip():
+            merged = self._merged_span(ref)
+            if merged is not None:
+                output = self._git("log", "--reverse", f"--format={_COMMIT_TEMPLATE}", merged)
         return [commit.model_copy(update={"branch": branch}) for commit in _parse_commits(output)]
+
+    def _merged_span(self, ref: str) -> str | None:
+        """Find the range a merged branch added, from the merge commit that brought it in.
+
+        :param ref: The branch's remote tracking ref.
+        :returns: ``first_parent..second_parent`` of the merge commit on the default
+            branch's first parent line whose second parent is the branch tip, or ``None``
+            when no such merge exists, which a fast forward leaves behind.
+        """
+        tip = self._git("rev-parse", ref)
+        listed = self._git(
+            "rev-list",
+            "--first-parent",
+            "--merges",
+            "--parents",
+            f"--max-count={_MERGE_SEARCH_DEPTH}",
+            self.base_ref(),
+        )
+        for line in listed.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[2] == tip:
+                return f"{parts[1]}..{parts[2]}"
+        return None
 
     def issue_commits(self, issue_key: str) -> list[Commit]:
         """List every commit on every branch of one issue, whoever made it.
