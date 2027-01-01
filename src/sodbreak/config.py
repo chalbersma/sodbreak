@@ -53,6 +53,7 @@ __all__ = [
     "DEFAULT_CONFIG_PATHS",
     "DEFAULT_TIMEZONE",
     "ISSUE_KEY_PATTERN",
+    "PROCESS_FORGE_FIELDS",
     "PROJECT_SECRET_FIELDS",
     "SECRET_FIELD_NAMES",
     "ActSettings",
@@ -130,6 +131,12 @@ PROJECT_SECRET_FIELDS: dict[str, str] = {
     "FORGE_DEPLOY_KEY": "forge_deploy_key",
     "FORGE_KNOWN_HOSTS": "forge_known_hosts",
 }
+
+#: The ``[forge]`` fields that describe the running process rather than the project: where
+#: it keeps the bare mirrors and the worktrees. :meth:`Settings.for_project` keeps the
+#: process's own values for these whatever the project record holds, and the catalog leaves
+#: them at their defaults when it seeds a record from the settings.
+PROCESS_FORGE_FIELDS = ("mirror_root", "worktree_root")
 
 #: The project secret names that reach the repository, and what each one covers. The
 #: project settings page and the secrets table both read this, so the two say the same
@@ -1602,7 +1609,14 @@ class Settings(BaseSettings):
         data = self.model_dump()
         data["project"] = {"id": config.id, **config.rules.model_dump()}
         data["jira"] = config.jira.model_dump()
-        data["forge"] = config.forge.model_dump()
+        data["forge"] = {
+            **config.forge.model_dump(),
+            # Where this process keeps its mirrors and worktrees is a fact about the
+            # process, not the project. A record seeded on a laptop, or by a worker with a
+            # host mount, carries that machine's paths, and a Job on a fresh pod must not
+            # try to create them.
+            **{name: data["forge"][name] for name in PROCESS_FORGE_FIELDS},
+        }
         data["models"] = {**self.models, **config.models}
         data["budget"] = {**self.budget.model_dump(), **config.budget}
         for name, field in PROJECT_SECRET_FIELDS.items():

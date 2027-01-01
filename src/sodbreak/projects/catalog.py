@@ -35,6 +35,7 @@ import hashlib
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from sodbreak.config import PROCESS_FORGE_FIELDS, ForgeSettings
 from sodbreak.logging import get_logger
 from sodbreak.models.auth import Role, normalize_user_id
 from sodbreak.models.project import ProjectConfig, TargetOverride
@@ -324,7 +325,11 @@ class ProjectCatalog:
         return ProjectConfig(
             id=self.settings.project.id,
             jira=self.settings.jira,
-            forge=self.settings.forge,
+            # The mirror and worktree roots describe this process, not the project, so the
+            # record keeps the defaults rather than a laptop path. See PROCESS_FORGE_FIELDS.
+            forge=self.settings.forge.model_copy(
+                update={name: getattr(ForgeSettings(), name) for name in PROCESS_FORGE_FIELDS}
+            ),
             rules=self.settings.project.model_dump(exclude={"id"}),
         )
 

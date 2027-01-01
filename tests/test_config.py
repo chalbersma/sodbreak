@@ -29,6 +29,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sodbreak.config import (
     DEFAULT_CONFIG_PATHS,
     DEFAULT_TIMEZONE,
+    PROCESS_FORGE_FIELDS,
     PROJECT_SECRET_FIELDS,
     SECRET_FIELD_NAMES,
     ActSettings,
@@ -1194,6 +1195,25 @@ class TestForProject:
 
     def test_every_mapped_secret_names_a_real_field(self) -> None:
         assert set(PROJECT_SECRET_FIELDS.values()) <= SECRET_FIELD_NAMES
+
+    def test_the_process_keeps_its_own_mirror_and_worktree_roots(
+        self, no_config_file: Path
+    ) -> None:
+        """A record seeded on a laptop carries that laptop's paths, and a Job must not."""
+        config = self.config(
+            forge={
+                "org": "alpha-org",
+                "repo": "alpha-repo",
+                "kind": "bitbucket",
+                "mirror_root": "/Users/somebody/src/sodbreak/var/mirrors",
+                "worktree_root": "/Users/somebody/src/sodbreak/var/worktrees",
+            }
+        )
+        resolved = self.base().for_project(config)
+        assert resolved.forge.kind == "bitbucket"
+        assert str(resolved.forge.mirror_root) == "var/mirrors"
+        assert str(resolved.forge.worktree_root) == "var/worktrees"
+        assert set(PROCESS_FORGE_FIELDS) <= set(ForgeSettings.model_fields)
 
     def test_the_original_settings_do_not_change(self, no_config_file: Path) -> None:
         base = self.base()

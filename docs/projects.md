@@ -26,6 +26,13 @@ The catalog refuses two things with a sentence.
   and the repository to `local/repo` when both are empty, so two such projects would share one
   mirror on disk. Two projects naming the same repository share a mirror on purpose.
 
+Two `[forge]` values never come from the record: `mirror_root` and `worktree_root`. They say
+where this process keeps its bare mirrors and its worktrees, which is a fact about the
+process and not about the project. A record seeded on a laptop, or by a worker that ran with
+a host mount, would otherwise carry that machine's paths to every ephemeral Job, which has an
+empty directory of its own. The seed leaves them at their defaults, and
+`Settings.for_project` keeps the running process's values whatever the record holds.
+
 ## URLs
 
 Every project page sits under `/p/<project_id>/`, and every project API path under

@@ -351,6 +351,16 @@ class TestConfigFromSettings:
         assert config.rules.maturity == 2
         assert catalog.get("alpha") is None
 
+    def test_the_record_leaves_the_process_paths_at_their_defaults(
+        self, catalog: ProjectCatalog
+    ) -> None:
+        """A laptop's mirror path on the record would send every Job to a path it lacks."""
+        catalog.settings.forge.mirror_root = Path("/Users/somebody/var/mirrors")
+        catalog.settings.forge.worktree_root = Path("/Users/somebody/var/worktrees")
+        config = catalog.config_from_settings()
+        assert str(config.forge.mirror_root) == "var/mirrors"
+        assert str(config.forge.worktree_root) == "var/worktrees"
+
 
 class TestTheFingerprint:
     """The fleet rebuilds a project when this changes and leaves it alone when it does not."""
