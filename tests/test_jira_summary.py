@@ -522,6 +522,10 @@ class TestTheCommentBody:
     def test_no_branches_prints_no_block(self) -> None:
         assert "Branches" not in comment_body(a_summary())
 
+    def test_a_deleted_branch_is_named_without_a_link(self) -> None:
+        week = a_summary(branches=[BranchLine(branch=SIBLING, commits=2, deleted=True)])
+        assert f"* {SIBLING} (merged and deleted): 2 commits" in comment_body(week)
+
     def test_a_commit_row_names_the_person_and_the_branch(self) -> None:
         body = comment_body(a_summary(a_commit_note()))
         assert f"* (commit 0123456 by A Person on {SIBLING}) fix: by hand" in body
@@ -1600,6 +1604,27 @@ class TestGatheringCommits:
             "[Pull request|https://forge.example.invalid/pull/7]"
         ) in body
         assert f"* [{SIBLING}|https://forge.example.invalid/tree/{SIBLING}]: 1 commit" in body
+
+    async def test_a_deleted_branch_gets_no_forge_link(self, channel: SummaryChannel) -> None:
+        channel.branch_url = lambda branch: f"https://forge.example.invalid/tree/{branch}"
+        channel.commits_for = lambda _key: [
+            a_commit(sha="a" * 40, branch=BRANCH, email=OWN_EMAIL),
+            Commit(
+                sha="b" * 40,
+                author="A Person",
+                email="a@example.invalid",
+                authored_at=MONDAY,
+                subject="fix: gone",
+                branch="sodbreak/sod-412/gone",
+                branch_deleted=True,
+            ),
+        ]
+        found = await channel.record(a_cycle(), an_item("cy-0001"))
+        assert found is not None
+        lines = {line.branch: line for line in found.branches}
+        assert lines[BRANCH].url and lines[BRANCH].deleted is False
+        assert lines["sodbreak/sod-412/gone"].url == ""
+        assert lines["sodbreak/sod-412/gone"].deleted is True
 
     async def test_a_week_started_for_an_old_commit_counts_the_cycles_before_it(
         self, channel: SummaryChannel

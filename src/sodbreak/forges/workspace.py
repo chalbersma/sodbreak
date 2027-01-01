@@ -223,6 +223,15 @@ _COMMIT_TEMPLATE = (
 #: year in reach, and the read is one ``rev-list`` with no tree access.
 _MERGE_SEARCH_DEPTH = 5000
 
+#: How a merge commit's subject names the branch it merged, for the three writers that make
+#: one: Bitbucket, GitHub, and git itself. A deleted branch leaves nothing else behind, so
+#: the subject is how the weekly summary finds its commits after the forge removed it.
+_MERGE_SUBJECTS = (
+    re.compile(r"^Merged in (\S+) \(pull request #\d+\)"),
+    re.compile(r"^Merge pull request #\d+ from [^/\s]+/(\S+)"),
+    re.compile(r"^Merge branch '([^']+)'"),
+)
+
 #: The line starts git writes into a file it could not merge.
 _CONFLICT_MARKERS = ("<<<<<<< ", "=======", ">>>>>>> ")
 
@@ -327,6 +336,13 @@ class Commit(BaseModel):
     branch: str = Field(
         default="",
         description="The branch the commit was read from, when a branch wide read set it.",
+    )
+    branch_deleted: bool = Field(
+        default=False,
+        description=(
+            "The branch no longer exists on origin and the commit was read through the merge "
+            "commit that brought it into the default branch."
+        ),
     )
 
     def short_sha(self) -> str:
@@ -1267,7 +1283,9 @@ class WorkspaceManager:
         the branch in, and the range between its two parents is what the branch added. A
         squash merge leaves the branch unmerged in git's eyes, so the plain answer still
         holds for it. A fast forward merge leaves no merge commit and no way to tell the
-        branch's commits from the default branch's, so such a branch reads as empty.
+        branch's commits from the default branch's, so such a branch reads as empty. A
+        branch the forge deleted after the merge is not here at all; :meth:`issue_commits`
+        finds it by the branch name in the merge commit's subject.
 
         Call :meth:`ensure_mirror` or :meth:`refresh` first, so the mirror holds what origin
         holds. Each commit carries the branch it was read from.
@@ -1285,6 +1303,38 @@ class WorkspaceManager:
             if merged is not None:
                 output = self._git("log", "--reverse", f"--format={_COMMIT_TEMPLATE}", merged)
         return [commit.model_copy(update={"branch": branch}) for commit in _parse_commits(output)]
+
+    def _merged_branches(self) -> dict[str, str]:
+        """Read every branch a merge commit on the default branch says it merged.
+
+        One ``rev-list`` along the first parent line, bounded by :data:`_MERGE_SEARCH_DEPTH`,
+        and the subject of each merge parsed against :data:`_MERGE_SUBJECTS`. A branch merged
+        more than once keeps the newest merge, which is the first one the walk meets.
+
+        :returns: Branch name to the ``first_parent..second_parent`` range of its merge.
+        """
+        listed = self._git(
+            "rev-list",
+            "--first-parent",
+            "--merges",
+            f"--max-count={_MERGE_SEARCH_DEPTH}",
+            f"--format=%P{_FIELD_SEPARATOR}%s",
+            self.base_ref(),
+        )
+        merged: dict[str, str] = {}
+        for line in listed.splitlines():
+            if line.startswith("commit ") or _FIELD_SEPARATOR not in line:
+                continue
+            parents, _, subject = line.partition(_FIELD_SEPARATOR)
+            shas = parents.split()
+            if len(shas) < 2:
+                continue
+            for pattern in _MERGE_SUBJECTS:
+                match = pattern.match(subject.strip())
+                if match:
+                    merged.setdefault(match.group(1), f"{shas[0]}..{shas[1]}")
+                    break
+        return merged
 
     def _merged_span(self, ref: str) -> str | None:
         """Find the range a merged branch added, from the merge commit that brought it in.
@@ -1336,6 +1386,13 @@ class WorkspaceManager:
             for name in listed.splitlines()
             if name and is_issue_branch(name, issue_key, prefix)
         ]
+        # A branch the forge deleted after its merge is gone from origin, and its merge
+        # commit on the default branch still names it. Those read through the merge.
+        gone = {
+            name: span
+            for name, span in self._merged_branches().items()
+            if name not in branches and is_issue_branch(name, issue_key, prefix)
+        }
 
         def rank(name: str) -> tuple[int, str]:
             if name == f"{stem}/{DEFAULT_BRANCH_LEAF}":
@@ -1352,6 +1409,13 @@ class WorkspaceManager:
                     continue
                 seen.add(commit.sha)
                 found.append(commit)
+        for name in sorted(gone, key=rank):
+            output = self._git("log", "--reverse", f"--format={_COMMIT_TEMPLATE}", gone[name])
+            for commit in _parse_commits(output):
+                if commit.sha in seen:
+                    continue
+                seen.add(commit.sha)
+                found.append(commit.model_copy(update={"branch": name, "branch_deleted": True}))
         floor = datetime.min.replace(tzinfo=UTC)
         found.sort(key=lambda commit: commit.authored_at or floor)
         return found

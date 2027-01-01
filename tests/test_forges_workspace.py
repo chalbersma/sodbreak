@@ -1399,6 +1399,39 @@ class TestEveryBranchOfAnIssue:
             "feat: b",
         ]
 
+    def test_a_branch_deleted_after_its_merge_is_read_through_the_merge_subject(
+        self, manager: WorkspaceManager, upstream: Path
+    ) -> None:
+        """Bitbucket and GitHub delete a merged branch, and the merge commit still names it."""
+        push_to_origin(upstream, "sodbreak/sod-1/jane", "a.txt", "a\n", "fix: a")
+        push_to_origin(upstream, "sodbreak/sod-1/jane", "b.txt", "b\n", "fix: b")
+        push_to_origin(upstream, "sodbreak/sod-2/x", "c.txt", "c\n", "feat: other issue")
+        git("merge", "--no-ff", "--no-edit", "sodbreak/sod-1/jane", cwd=upstream)
+        git("merge", "--no-ff", "--no-edit", "sodbreak/sod-2/x", cwd=upstream)
+        git("branch", "-D", "sodbreak/sod-1/jane", cwd=upstream)
+        git("branch", "-D", "sodbreak/sod-2/x", cwd=upstream)
+        found = manager.issue_commits("SOD-1")
+        assert [(c.subject, c.branch, c.branch_deleted) for c in found] == [
+            ("fix: a", "sodbreak/sod-1/jane", True),
+            ("fix: b", "sodbreak/sod-1/jane", True),
+        ]
+
+    def test_the_merge_subjects_of_both_forges_are_read(self, manager: WorkspaceManager) -> None:
+        from sodbreak.forges.workspace import _MERGE_SUBJECTS
+
+        subjects = {
+            "Merged in sodbreak/is-5317-fix (pull request #26)": "sodbreak/is-5317-fix",
+            "Merge pull request #7 from acme/sodbreak/sod-1/jane": "sodbreak/sod-1/jane",
+            "Merge branch 'sodbreak/sod-1/jane'": "sodbreak/sod-1/jane",
+            "Merge branch 'sodbreak/sod-1/jane' into main": "sodbreak/sod-1/jane",
+        }
+        for subject, branch in subjects.items():
+            found = next(
+                (p.match(subject).group(1) for p in _MERGE_SUBJECTS if p.match(subject)), None
+            )
+            assert found == branch, subject
+        assert not any(p.match("feat: an ordinary commit") for p in _MERGE_SUBJECTS)
+
     def test_a_fast_forwarded_branch_reads_as_empty(
         self, manager: WorkspaceManager, upstream: Path
     ) -> None:

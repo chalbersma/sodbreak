@@ -414,6 +414,13 @@ read still holds for it. A fast forward merge leaves no merge commit and no way 
 branch's commits from the default branch's own, so such a branch reads as empty; the rows the
 week gathered before the merge stay.
 
+A branch the forge deleted after its merge is read the same way, found by name. Bitbucket
+writes `Merged in <branch> (pull request #N)`, GitHub writes `Merge pull request #N from
+<owner>/<branch>`, and git writes `Merge branch '<branch>'`; the gather reads the merge
+commits on the default branch's first parent line, matches the branch name to the issue, and
+takes the range between the two parents. The Branches block names such a branch with
+`(merged and deleted)` and offers no link, because the page is gone.
+
 An issue an older build worked on holds the bare `{prefix}{key}`, with no leaf. Git cannot
 hold `x` and `x/default` at the same time, one being a file and the other a directory under
 `refs/heads`, so the two are never siblings. Such an issue keeps the bare branch for as long
