@@ -972,12 +972,15 @@ class BranchLine(BaseModel):
     :ivar commits: How many commits the branch holds beyond the default branch.
     :ivar pull_request_url: The pull request opened from it, when the week knows one.
     :ivar url: Where a person reads the branch on the forge. Empty when unknown.
+    :ivar deleted: The forge removed the branch after its merge. Its commits were read
+        through the merge commit, and no link is offered because the page is gone.
     """
 
     branch: str = Field(min_length=1)
     commits: int = Field(default=0, ge=0)
     pull_request_url: str | None = None
     url: str = Field(default="")
+    deleted: bool = Field(default=False)
 
 
 class IssueSummary(BaseModel):

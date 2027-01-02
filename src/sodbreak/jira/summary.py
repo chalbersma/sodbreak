@@ -276,6 +276,8 @@ def comment_body(summary: IssueSummary, *, chart: str = "") -> str:
         lines += ["", "*Branches:*"]
         for line in branches:
             name = f"[{line.branch}|{line.url}]" if line.url else line.branch
+            if line.deleted:
+                name += " (merged and deleted)"
             text = f"* {name}: {_plural(line.commits, 'commit')}"
             if line.pull_request_url:
                 text += f", [Pull request|{line.pull_request_url}]"
@@ -766,9 +768,11 @@ class SummaryChannel:
         :returns: The lines, sorted by branch name.
         """
         counts: dict[str, int] = {}
+        alive: dict[str, bool] = {}
         for commit in commits:
             if commit.branch:
                 counts[commit.branch] = counts.get(commit.branch, 0) + 1
+                alive[commit.branch] = alive.get(commit.branch, False) or not commit.branch_deleted
         pulls: dict[str, str] = {}
         known = [*weeks, *self.weeks(issue_key)]
         for week in known:
@@ -780,7 +784,10 @@ class SummaryChannel:
                 branch=branch,
                 commits=count,
                 pull_request_url=pulls.get(branch),
-                url=self.branch_url(branch) if self.branch_url is not None else "",
+                url=self.branch_url(branch)
+                if self.branch_url is not None and alive[branch]
+                else "",
+                deleted=not alive[branch],
             )
             for branch, count in counts.items()
         ]
